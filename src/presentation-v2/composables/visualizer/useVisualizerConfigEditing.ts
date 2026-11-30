@@ -35,7 +35,6 @@ type SourceDataKey = 'note' | 'initNode' | 'insertNode' | 'updateNode' | 'delete
 type UpdateConfigKey = 'contextDepth' | 'updateFrequency' | 'batchSize' | 'groupId' | 'skipFloors' | 'sendLatestRows' | 'sendRowsSqlTemplate';
 type PlacementKey = 'entryPlacement' | 'extraIndexPlacement' | 'fixedEntryPlacement' | 'fixedIndexPlacement';
 type GlobalPlacementKey = 'readableEntryPlacement' | 'wrapperPlacement';
-type ExtraIndexMode = 'both' | 'index_only';
 
 export interface VisualizerPlacementDraft {
   position: string;
@@ -175,6 +174,7 @@ export function useVisualizerConfigEditing() {
   const extraIndexModeOptions = [
     { value: 'both', label: '原条目和索引条目都保留' },
     { value: 'index_only', label: '仅放到索引条目' },
+    { value: 'hidden', label: '不写入世界书正文' },
   ];
 
   function markDirty(): void {
@@ -373,7 +373,8 @@ export function useVisualizerConfigEditing() {
     });
   }
 
-  function setExtraIndexColumnMode(column: string, mode: ExtraIndexMode): void {
+  function setExtraIndexColumnMode(column: string, mode: unknown): void {
+    if (mode !== 'index_only' && mode !== 'both' && mode !== 'hidden') return;
     withExportConfig(config => {
       const header = stringValue(column);
       const columns = Array.isArray(config.extraIndexColumns) ? [...config.extraIndexColumns] : [];
@@ -383,7 +384,7 @@ export function useVisualizerConfigEditing() {
         ...(config.extraIndexColumnModes && typeof config.extraIndexColumnModes === 'object'
           ? config.extraIndexColumnModes
           : {}),
-        [header]: mode === 'index_only' ? 'index_only' : 'both',
+        [header]: mode,
       };
     });
   }

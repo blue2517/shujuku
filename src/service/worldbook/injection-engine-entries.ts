@@ -10,9 +10,10 @@ import { ensureExportConfigDefaults_ACU, normalizePlacementConfig_ACU, getFixedP
 import { buildUsedOrderSet_ACU, allocOrder_ACU, allocConsecutiveOrderBlock_ACU } from './injection-engine-order';
 import { getInjectionTargetLorebook_ACU, getIsolationPrefix_ACU } from './injection-engine-state';
 import { getSheetColumnProjection_ACU } from '../../shared/ddl-utils';
+import { getWorldbookBodyColumns_ACU } from '../../shared/worldbook-columns';
 
 function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[][] } {
-    const visibleColumns = getSheetColumnProjection_ACU(table).visibleColumns.filter(column => column.sourceIndex > 0);
+    const visibleColumns = getWorldbookBodyColumns_ACU(table);
     return {
         headers: visibleColumns.map(column => column.header),
         rows: table.content.slice(1).map((row: any[]) => visibleColumns.map(column => row[column.sourceIndex])),
@@ -198,9 +199,8 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
             summaryCfg.fixedEntryPlacement,
             getFixedPlacementDefaultsForTable_ACU(summaryTable?.name || '总结表').entry
         );
-        const headers = projectedSummary.headers;
-        const keywordColumnIndex = headers.indexOf('编码索引');
-        if (keywordColumnIndex === -1) {
+        const keywordColumn = getSheetColumnProjection_ACU(summaryTable).visibleColumns.find(column => column.header === '编码索引');
+        if (!keywordColumn) {
             logError_ACU('Cannot find "编码索引" column in 总结表. Cannot process summary entries.');
             return;
         }
@@ -211,7 +211,7 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
         const sharedSummaryDataOrder = allocOrder_ACU(usedOrders, summaryFixedPlacement.order, 1, 99999);
         
         summaryRows.forEach((row: any, i: number) => {
-            const keywordsRaw = row[keywordColumnIndex];
+            const keywordsRaw = summaryTable.content[i + 1][keywordColumn.sourceIndex];
             if (!keywordsRaw) return; // Skip if no keywords
 
             const keywords = splitKeywordsByComma_ACU(keywordsRaw);
@@ -311,8 +311,9 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
         }
 
         const headers = projectedPersons.headers;
-        const nameColumnIndex = headers.indexOf('姓名') !== -1 ? headers.indexOf('姓名') : headers.indexOf('角色名');
-        if (nameColumnIndex === -1) {
+        const sourceColumns = getSheetColumnProjection_ACU(importantPersonsTable).visibleColumns;
+        const nameColumn = sourceColumns.find(column => column.header === '姓名') ?? sourceColumns.find(column => column.header === '角色名');
+        if (!nameColumn) {
             logError_ACU('Cannot find "姓名" or "角色名" column in 重要人物表. Cannot process person entries.');
             return;
         }
@@ -342,7 +343,7 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
         };
 
         personRows.forEach((row: any, i: number) => {
-            const personName = row[nameColumnIndex];
+            const personName = importantPersonsTable.content[i + 1][nameColumn.sourceIndex];
             if (!personName) return;
             personNames.push(personName);
 
@@ -381,7 +382,7 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
 
         // 2.2 准备要创建的索引条目
         let indexContent = "# 以下是之前剧情中登场过的角色\n\n";
-        indexContent += `| ${headers[nameColumnIndex]} |\n|---|\n` + personNames.map(name => `| ${name} |`).join('\n');
+        if (headers.includes(nameColumn.header)) indexContent += `| ${nameColumn.header} |\n|---|\n` + personNames.map(name => `| ${name} |`).join('\n');
         // indexContent 已是纯文本，由 Wrapper 条目包裹
 
         const indexEntryData: Record<string, any> = {

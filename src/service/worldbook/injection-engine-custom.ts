@@ -333,13 +333,14 @@ import { projectFlightModeHiddenChronicleRows_ACU } from '../flight-mode/flight-
               const entryPlacement = normalizePlacementConfig_ACU(config.entryPlacement, DEFAULT_ENTRY_PLACEMENT_ACU);
               const extraIndexPlacement = normalizePlacementConfig_ACU(config.extraIndexPlacement, DEFAULT_EXTRA_INDEX_PLACEMENT_ACU);
               const visibleColumns = getSheetColumnProjection_ACU(table).visibleColumns.filter(column => column.sourceIndex > 0);
-              const headers: string[] = visibleColumns.map(column => column.header);
-              const rows = table.content.slice(1).map((row: any[]) => visibleColumns.map(column => row[column.sourceIndex]));
-              const hasAnyNonEmptyExportCell_ACU = (row: any[]) => Array.isArray(row) && row.some((cell: any) => {
-                  const text = cell === null || cell === undefined ? '' : String(cell);
-                  return text.trim() !== '';
-              });
-              const effectiveRows = rows.filter(hasAnyNonEmptyExportCell_ACU);
+              const bodyColumns = visibleColumns.filter(column => config.extraIndexColumnModes?.[column.header] !== 'hidden');
+              const headers = bodyColumns.map(column => column.header);
+              const sourceRows: any[][] = table.content.slice(1);
+              const effectiveSourceRows = sourceRows.filter(row => visibleColumns.some(column =>
+                  String(row[column.sourceIndex] ?? '').trim() !== '',
+              ));
+              const projectBodyRow = (row: any[]) => bodyColumns.map(column => row[column.sourceIndex]);
+              const effectiveRows = effectiveSourceRows.map(projectBodyRow);
               const extraIndexSpec = resolveExtraIndexSpec_ACU(
                   config,
                   headers,
@@ -363,7 +364,8 @@ import { projectFlightModeHiddenChronicleRows_ACU } from '../flight-mode/flight-
               if (effectiveRows.length === 0 && !hasExtraIndex && !sqlInjectionTemplate) return; // 仅存在空白行且无模板时不注入任何表格相关条目
 
               // [新增] 如果主条目禁用但索引条目启用，只处理索引条目
-              if (mainEntryDisabled && hasExtraIndex) {
+              if (mainEntryDisabled) {
+                  if (!hasExtraIndex) return;
                   // 只导出索引条目
                   const extraBlock = buildExtraIndexEntryBlock_ACU({
                       exportPrefix,
@@ -476,10 +478,9 @@ import { projectFlightModeHiddenChronicleRows_ACU } from '../flight-mode/flight-
                       if (config.keywords) {
                           const keywordList = splitKeywordsByComma_ACU(config.keywords);
                           keywordList.forEach((k: string) => {
-                              const colIndex = headers.indexOf(k);
-                              if (colIndex !== -1) {
-                                  const rawRowData = rows[i] || [];
-                                  const cellContent = rawRowData[colIndex];
+                              const column = visibleColumns.find(column => column.header === k);
+                              if (column) {
+                                  const cellContent = effectiveSourceRows[i][column.sourceIndex];
                                   if (cellContent) { keys.push(...splitKeywordsByComma_ACU(cellContent)); }
                               } else { keys.push(k); }
                           });
@@ -629,7 +630,7 @@ import { projectFlightModeHiddenChronicleRows_ACU } from '../flight-mode/flight-
                       mergedEntriesMap[mergeKey].tableHeaders = [];
                   }
                   mergedEntriesMap[mergeKey].tableHeaders.push({ name: tableName, headers: headers });
-                  const rowsOnly = rows.map((row: any[]) => `| ${row.join(' | ')} |`).join('\n');
+                  const rowsOnly = sourceRows.map(projectBodyRow).map((row: any[]) => `| ${row.join(' | ')} |`).join('\n');
                   mergedEntriesMap[mergeKey].tableContents.push(rowsOnly);
                   
                   if (config.preventRecursion === false) {

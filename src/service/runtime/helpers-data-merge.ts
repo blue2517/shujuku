@@ -22,7 +22,7 @@ import { migrateLegacyStorageToV2OnLoad_ACU } from '../table/storage-v2-migratio
 import { runTableWriteTransaction_ACU } from '../table/table-write-transaction';
 import { normalizeCanonicalTableRows_ACU } from '../../shared/canonical-row-normalizer';
 import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../../shared/stable-row-id-allocator';
-import { getSheetColumnProjection_ACU } from '../../shared/ddl-utils';
+import { getWorldbookBodyColumns_ACU } from '../../shared/worldbook-columns';
 import { canonicalizeDisplayName_ACU } from '../../shared/sheet-identity';
 import { applyGuideMetadataToSheet_ACU, isSameSheetHeader_ACU } from '../template/guide-metadata-overlay';
 import { repairLegacyAutoMergedRowTails_ACU } from '../../shared/canonical-row-normalizer';
@@ -566,7 +566,7 @@ export function migrateContentNullToRowId(data: Record<string, any> | null): Rec
 
         // All other tables, including '全局数据表', are added to the readable text
         readableText += `# ${table.name}\n\n`;
-        const visibleColumns = getSheetColumnProjection_ACU(table).visibleColumns.filter(column => column.sourceIndex > 0);
+        const visibleColumns = getWorldbookBodyColumns_ACU(table);
         const headers = visibleColumns.map(column => column.header);
         if (headers.length > 0) {
             readableText += `| ${headers.join(' | ')} |\n`;

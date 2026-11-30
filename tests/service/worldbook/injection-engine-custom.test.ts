@@ -243,6 +243,31 @@ describe('updateCustomTableExports_ACU', () => {
 
   // ═══ 整表导出 ═══
   describe('整表导出', () => {
+    it.each([
+      { splitByRow: true, extraIndexEnabled: true },
+      { splitByRow: true, extraIndexEnabled: false },
+      { splitByRow: false, extraIndexEnabled: true },
+      { splitByRow: false, extraIndexEnabled: false },
+    ])('列仅用于触发，排除两处正文 %j', async ({ splitByRow, extraIndexEnabled }) => {
+      const config = {
+        enabled: true, entryName: '角色表', entryType: 'keyword', keywords: '姓名,触发关键词',
+        splitByRow, extraIndexEnabled, extraIndexEntryName: '角色索引',
+        extraIndexColumns: ['姓名', '触发关键词'], extraIndexColumnModes: { 触发关键词: 'hidden' },
+      };
+      const sheet = {
+        name: '角色表', exportConfig: config,
+        content: [['', '姓名', '触发关键词', '阵营'], ['', '', '', ''], ['', '林舟', '阿舟，小林', '同盟']],
+      };
+      mockGetSortedSheetKeys.mockReturnValue(['sheet_0']);
+      mockEnsureExportConfigDefaults.mockReturnValueOnce(config as any);
+      await updateCustomTableExports_ACU({ sheet_0: sheet });
+      const entries = mockCreateLorebookEntries.mock.calls.flatMap(call => call[1] as any[]);
+      expect(entries.some(entry => entry.content.includes('同盟'))).toBe(true);
+      expect(entries.some(entry => entry.comment.includes('角色索引'))).toBe(extraIndexEnabled);
+      for (const entry of entries) expect(entry.content).not.toMatch(/触发关键词|阿舟|小林/);
+      if (splitByRow) expect(entries.find(entry => entry.content.includes('同盟'))?.keys).toEqual(['林舟', '阿舟', '小林']);
+    });
+
     it('创建自定义导出条目', async () => {
       const mergedData: any = {
         sheet_0: {

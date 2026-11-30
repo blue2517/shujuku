@@ -13,6 +13,7 @@ import { classifyLorebookReadError_ACU, summarizeStrictLorebookReadError_ACU as 
 import { resolveLorebookReadTargets_ACU } from './read-scope';
 import { consumeLastMergeQuarantinedSheetKeys_ACU, consumeLastMergeWarnings_ACU, formatJsonToReadable_ACU, maybeLiftWorldbookSuppression_ACU, mergeAllIndependentTables_ACU, shouldSuppressWorldbookInjection_ACU } from '../runtime/helpers-remaining';
 import { normalizeCanonicalTableRows_ACU, repairLegacyAutoMergedRowTails_ACU } from '../../shared/canonical-row-normalizer';
+import { getWorldbookBodyColumns_ACU } from '../../shared/worldbook-columns';
 import { getSheetColumnProjection_ACU } from '../../shared/ddl-utils';
 import { persistNullRowCleanupShards_ACU, type NullRowCleanupPersistStatus_ACU } from '../table/storage-frame-v2-persist';
 import { allocConsecutiveOrderBlock_ACU, applyPlacementToEntry_ACU, buildDefaultGlobalInjectionConfig_ACU, buildUsedOrderSet_ACU, ensureExportConfigDefaults_ACU, ensureGlobalInjectionConfigDefaults_ACU, getEntryOrderNumber_ACU, getFixedPlacementDefaultsForTable_ACU, getInjectionTargetLorebook_ACU, getIsolationPrefix_ACU, isEntryPlacementMatched_ACU, normalizeLorebookPosition_ACU, normalizePlacementConfig_ACU, updateCustomTableExports_ACU, updateImportantPersonsRelatedEntries_ACU, updateOutlineTableEntry_ACU, updateSummaryTableEntries_ACU } from './injection-engine';
@@ -304,8 +305,7 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
                 // 有总结表数据时，正常创建或更新 MemoryStart/MemoryEnd 条目
                 // 准备总结表表头内容
                 let summaryHeaderContent = '';
-                const summaryHeaders = getSheetColumnProjection_ACU(summaryTable).visibleColumns
-                    .filter(column => column.sourceIndex > 0)
+                const summaryHeaders = getWorldbookBodyColumns_ACU(summaryTable)
                     .map(column => column.header);
                 if (summaryHeaders.length > 0) {
                     summaryHeaderContent = `# ${summaryTable.name}\n\n| ${summaryHeaders.join(' | ')} |\n|${summaryHeaders.map(() => '---').join('|')}|`;

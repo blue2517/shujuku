@@ -53600,6 +53600,11 @@ $CONTENT
             || !tagData._acu_storage_mode;
     }
 
+    function getWorldbookBodyColumns_ACU(table) {
+        const modes = table.exportConfig?.extraIndexColumnModes;
+        return getSheetColumnProjection_ACU(table).visibleColumns.filter(column => column.sourceIndex > 0 && modes?.[column.header] !== 'hidden');
+    }
+
     /**
      * service/template/guide-metadata-overlay.ts — guide 元数据投影纯函数
      *
@@ -54211,7 +54216,7 @@ $CONTENT
             }
             // All other tables, including '全局数据表', are added to the readable text
             readableText += `# ${table.name}\n\n`;
-            const visibleColumns = getSheetColumnProjection_ACU(table).visibleColumns.filter(column => column.sourceIndex > 0);
+            const visibleColumns = getWorldbookBodyColumns_ACU(table);
             const headers = visibleColumns.map(column => column.header);
             if (headers.length > 0) {
                 readableText += `| ${headers.join(' | ')} |\n`;
@@ -59932,7 +59937,7 @@ $CONTENT
      * 从 injection-engine.ts 拆出
      */
     function projectWorldbookTable_ACU(table) {
-        const visibleColumns = getSheetColumnProjection_ACU(table).visibleColumns.filter(column => column.sourceIndex > 0);
+        const visibleColumns = getWorldbookBodyColumns_ACU(table);
         return {
             headers: visibleColumns.map(column => column.header),
             rows: table.content.slice(1).map((row) => visibleColumns.map(column => row[column.sourceIndex])),
@@ -60101,9 +60106,8 @@ $CONTENT
             }
             const summaryCfg = ensureExportConfigDefaults_ACU(summaryTable?.exportConfig, summaryTable?.name || '总结表');
             const summaryFixedPlacement = normalizePlacementConfig_ACU(summaryCfg.fixedEntryPlacement, getFixedPlacementDefaultsForTable_ACU(summaryTable?.name || '总结表').entry);
-            const headers = projectedSummary.headers;
-            const keywordColumnIndex = headers.indexOf('编码索引');
-            if (keywordColumnIndex === -1) {
+            const keywordColumn = getSheetColumnProjection_ACU(summaryTable).visibleColumns.find(column => column.header === '编码索引');
+            if (!keywordColumn) {
                 logError_ACU('Cannot find "编码索引" column in 总结表. Cannot process summary entries.');
                 return;
             }
@@ -60112,7 +60116,7 @@ $CONTENT
             // 注意：MemoryStart / MemoryEnd 的"3深度成组"会在 updateReadableLorebookEntry_ACU 中统一对齐并保证连续
             const sharedSummaryDataOrder = allocOrder_ACU(usedOrders, summaryFixedPlacement.order, 1, 99999);
             summaryRows.forEach((row, i) => {
-                const keywordsRaw = row[keywordColumnIndex];
+                const keywordsRaw = summaryTable.content[i + 1][keywordColumn.sourceIndex];
                 if (!keywordsRaw)
                     return; // Skip if no keywords
                 const keywords = splitKeywordsByComma_ACU(keywordsRaw);
@@ -60197,8 +60201,9 @@ $CONTENT
                 return; // 如果没有人物，删除后直接返回
             }
             const headers = projectedPersons.headers;
-            const nameColumnIndex = headers.indexOf('姓名') !== -1 ? headers.indexOf('姓名') : headers.indexOf('角色名');
-            if (nameColumnIndex === -1) {
+            const sourceColumns = getSheetColumnProjection_ACU(importantPersonsTable).visibleColumns;
+            const nameColumn = sourceColumns.find(column => column.header === '姓名') ?? sourceColumns.find(column => column.header === '角色名');
+            if (!nameColumn) {
                 logError_ACU('Cannot find "姓名" or "角色名" column in 重要人物表. Cannot process person entries.');
                 return;
             }
@@ -60227,7 +60232,7 @@ $CONTENT
                 return [...new Set(keys)];
             };
             personRows.forEach((row, i) => {
-                const personName = row[nameColumnIndex];
+                const personName = importantPersonsTable.content[i + 1][nameColumn.sourceIndex];
                 if (!personName)
                     return;
                 personNames.push(personName);
@@ -60261,7 +60266,8 @@ $CONTENT
             personEntriesToCreate.unshift(personsHeaderEntryData);
             // 2.2 准备要创建的索引条目
             let indexContent = "# 以下是之前剧情中登场过的角色\n\n";
-            indexContent += `| ${headers[nameColumnIndex]} |\n|---|\n` + personNames.map(name => `| ${name} |`).join('\n');
+            if (headers.includes(nameColumn.header))
+                indexContent += `| ${nameColumn.header} |\n|---|\n` + personNames.map(name => `| ${name} |`).join('\n');
             // indexContent 已是纯文本，由 Wrapper 条目包裹
             const indexEntryData = {
                 comment: PERSON_INDEX_COMMENT,
@@ -71925,8 +71931,7 @@ $CONTENT
                     // 有总结表数据时，正常创建或更新 MemoryStart/MemoryEnd 条目
                     // 准备总结表表头内容
                     let summaryHeaderContent = '';
-                    const summaryHeaders = getSheetColumnProjection_ACU(summaryTable).visibleColumns
-                        .filter(column => column.sourceIndex > 0)
+                    const summaryHeaders = getWorldbookBodyColumns_ACU(summaryTable)
                         .map(column => column.header);
                     if (summaryHeaders.length > 0) {
                         summaryHeaderContent = `# ${summaryTable.name}\n\n| ${summaryHeaders.join(' | ')} |\n|${summaryHeaders.map(() => '---').join('|')}|`;
@@ -82288,13 +82293,12 @@ $CONTENT
                 const entryPlacement = normalizePlacementConfig_ACU(config.entryPlacement, DEFAULT_ENTRY_PLACEMENT_ACU);
                 const extraIndexPlacement = normalizePlacementConfig_ACU(config.extraIndexPlacement, DEFAULT_EXTRA_INDEX_PLACEMENT_ACU);
                 const visibleColumns = getSheetColumnProjection_ACU(table).visibleColumns.filter(column => column.sourceIndex > 0);
-                const headers = visibleColumns.map(column => column.header);
-                const rows = table.content.slice(1).map((row) => visibleColumns.map(column => row[column.sourceIndex]));
-                const hasAnyNonEmptyExportCell_ACU = (row) => Array.isArray(row) && row.some((cell) => {
-                    const text = cell === null || cell === undefined ? '' : String(cell);
-                    return text.trim() !== '';
-                });
-                const effectiveRows = rows.filter(hasAnyNonEmptyExportCell_ACU);
+                const bodyColumns = visibleColumns.filter(column => config.extraIndexColumnModes?.[column.header] !== 'hidden');
+                const headers = bodyColumns.map(column => column.header);
+                const sourceRows = table.content.slice(1);
+                const effectiveSourceRows = sourceRows.filter(row => visibleColumns.some(column => String(row[column.sourceIndex] ?? '').trim() !== ''));
+                const projectBodyRow = (row) => bodyColumns.map(column => row[column.sourceIndex]);
+                const effectiveRows = effectiveSourceRows.map(projectBodyRow);
                 const extraIndexSpec = resolveExtraIndexSpec_ACU(config, headers, effectiveRows, config.entryName || tableName || '表格');
                 const mainHeaders = extraIndexSpec ? extraIndexSpec.mainCols : headers;
                 const mainRows = extraIndexSpec ? extraIndexSpec.mainRows : effectiveRows;
@@ -82310,7 +82314,9 @@ $CONTENT
                 if (effectiveRows.length === 0 && !hasExtraIndex && !sqlInjectionTemplate)
                     return; // 仅存在空白行且无模板时不注入任何表格相关条目
                 // [新增] 如果主条目禁用但索引条目启用，只处理索引条目
-                if (mainEntryDisabled && hasExtraIndex) {
+                if (mainEntryDisabled) {
+                    if (!hasExtraIndex)
+                        return;
                     // 只导出索引条目
                     const extraBlock = buildExtraIndexEntryBlock_ACU({
                         exportPrefix,
@@ -82418,10 +82424,9 @@ $CONTENT
                         if (config.keywords) {
                             const keywordList = splitKeywordsByComma_ACU(config.keywords);
                             keywordList.forEach((k) => {
-                                const colIndex = headers.indexOf(k);
-                                if (colIndex !== -1) {
-                                    const rawRowData = rows[i] || [];
-                                    const cellContent = rawRowData[colIndex];
+                                const column = visibleColumns.find(column => column.header === k);
+                                if (column) {
+                                    const cellContent = effectiveSourceRows[i][column.sourceIndex];
                                     if (cellContent) {
                                         keys.push(...splitKeywordsByComma_ACU(cellContent));
                                     }
@@ -82565,7 +82570,7 @@ $CONTENT
                         mergedEntriesMap[mergeKey].tableHeaders = [];
                     }
                     mergedEntriesMap[mergeKey].tableHeaders.push({ name: tableName, headers: headers });
-                    const rowsOnly = rows.map((row) => `| ${row.join(' | ')} |`).join('\n');
+                    const rowsOnly = sourceRows.map(projectBodyRow).map((row) => `| ${row.join(' | ')} |`).join('\n');
                     mergedEntriesMap[mergeKey].tableContents.push(rowsOnly);
                     if (config.preventRecursion === false) {
                         mergedEntriesMap[mergeKey].preventRecursion = false;
@@ -151387,6 +151392,7 @@ Expected function or array of functions, received type ${typeof value}.`
         const extraIndexModeOptions = [
             { value: 'both', label: '原条目和索引条目都保留' },
             { value: 'index_only', label: '仅放到索引条目' },
+            { value: 'hidden', label: '不写入世界书正文' },
         ];
         function markDirty() {
             visualizer.setDirty(true);
@@ -151587,6 +151593,8 @@ Expected function or array of functions, received type ${typeof value}.`
             });
         }
         function setExtraIndexColumnMode(column, mode) {
+            if (mode !== 'index_only' && mode !== 'both' && mode !== 'hidden')
+                return;
             withExportConfig(config => {
                 const header = stringValue(column);
                 const columns = Array.isArray(config.extraIndexColumns) ? [...config.extraIndexColumns] : [];
@@ -151597,7 +151605,7 @@ Expected function or array of functions, received type ${typeof value}.`
                     ...(config.extraIndexColumnModes && typeof config.extraIndexColumnModes === 'object'
                         ? config.extraIndexColumnModes
                         : {}),
-                    [header]: mode === 'index_only' ? 'index_only' : 'both',
+                    [header]: mode,
                 };
             });
         }
@@ -157773,6 +157781,9 @@ Expected function or array of functions, received type ${typeof value}.`
             const extraIndexColumnModes = computed(() => exportConfig.value.extraIndexColumnModes && typeof exportConfig.value.extraIndexColumnModes === 'object'
                 ? exportConfig.value.extraIndexColumnModes
                 : {});
+            function isColumnModeEnabled(header) {
+                return extraIndexColumns.value.includes(header) || extraIndexColumnModes.value[header] === 'hidden';
+            }
             const specialIndexLabel = computed(() => {
                 const info = config.specialIndex.value;
                 if (info.index < 0)
@@ -157793,14 +157804,14 @@ Expected function or array of functions, received type ${typeof value}.`
             function validateDDL() {
                 ddlValidation.value = config.validateDDL();
             }
-            const __returned__ = { config, ddlValidation, sqlInjectionTemplatePlaceholder, updateConfig, sourceData, sendRowsSqlTemplatePlaceholder, exportConfig, extraIndexColumns, extraIndexColumnModes, specialIndexLabel, isSplitKeywordExport, filterColumnOptions, validateDDL, AcuBadge, AcuButton, AcuCheckbox, AcuFormRow, AcuIconButton, AcuInput, AcuPanel, AcuSelect, AcuTextarea, PlacementEditor };
+            const __returned__ = { config, ddlValidation, sqlInjectionTemplatePlaceholder, updateConfig, sourceData, sendRowsSqlTemplatePlaceholder, exportConfig, extraIndexColumns, extraIndexColumnModes, isColumnModeEnabled, specialIndexLabel, isSplitKeywordExport, filterColumnOptions, validateDDL, AcuBadge, AcuButton, AcuCheckbox, AcuFormRow, AcuIconButton, AcuInput, AcuPanel, AcuSelect, AcuTextarea, PlacementEditor };
             Object.defineProperty(__returned__, '__isScriptSetup', { enumerable: false, value: true });
             return __returned__;
         }
     });
 
-    injectSfcStyle("\n.acu-viz-config[data-v-c0a36bff] {\r\n  min-width: 0;\r\n  display: grid;\r\n  gap: 12px;\n}\n.acu-viz-config__grid[data-v-c0a36bff] {\r\n  min-width: 0;\r\n  display: grid;\r\n  grid-template-columns: repeat(2, minmax(0, 1fr));\r\n  gap: 10px;\n}\n.acu-viz-config__grid--three[data-v-c0a36bff] {\r\n  grid-template-columns: repeat(3, minmax(0, 1fr));\n}\n.acu-viz-config__columns[data-v-c0a36bff],\r\n.acu-viz-config__prompts[data-v-c0a36bff],\r\n.acu-viz-config__toggles[data-v-c0a36bff],\r\n.acu-viz-config__subsection[data-v-c0a36bff],\r\n.acu-viz-config__column-modes[data-v-c0a36bff] {\r\n  min-width: 0;\r\n  display: grid;\r\n  gap: 10px;\n}\n.acu-viz-config__columns[data-v-c0a36bff] {\r\n  margin-top: 12px;\n}\n.acu-viz-config__column-operation[data-v-c0a36bff] {\r\n  display: flex;\r\n  justify-content: flex-end;\r\n  padding-top: 2px;\n}\n.acu-viz-config__column-row[data-v-c0a36bff] {\r\n  min-width: 0;\r\n  display: grid;\r\n  grid-template-columns: 42px minmax(0, 1fr) auto;\r\n  align-items: center;\r\n  gap: 8px;\r\n  padding: 8px;\r\n  border: 1px solid var(--acu-border);\r\n  border-radius: var(--acu-radius-sm);\r\n  background: var(--acu-bg-0);\n}\n.acu-viz-config__column-index[data-v-c0a36bff] {\r\n  color: var(--acu-text-3);\r\n  font-family: var(--acu-font-mono);\r\n  font-size: var(--acu-font-size-body, 12px);\r\n  text-align: right;\n}\n.acu-viz-config__empty[data-v-c0a36bff],\r\n.acu-viz-config__hint[data-v-c0a36bff] {\r\n  margin: 0;\r\n  color: var(--acu-text-2);\r\n  font-size: var(--acu-font-size-body-lg, 13px);\r\n  line-height: 1.55;\n}\n.acu-viz-config__inline-actions[data-v-c0a36bff],\r\n.acu-viz-config__column-mode[data-v-c0a36bff] {\r\n  min-width: 0;\r\n  display: flex;\r\n  align-items: center;\r\n  flex-wrap: wrap;\r\n  gap: 8px;\n}\n.acu-viz-config__inline-actions[data-v-c0a36bff] {\r\n  margin-top: 10px;\n}\n.acu-viz-config__ddl[data-v-c0a36bff] {\r\n  font-family: var(--acu-font-mono);\n}\n.acu-viz-config__column-mode[data-v-c0a36bff] {\r\n  padding: 8px;\r\n  border: 1px solid var(--acu-border);\r\n  border-radius: var(--acu-radius-sm);\r\n  background: var(--acu-bg-0);\n}\n.acu-viz-config__column-mode[data-v-c0a36bff] .acu-checkbox {\r\n  flex: 1 1 220px;\n}\n.acu-viz-config__column-mode[data-v-c0a36bff] .acu-select {\r\n  flex: 1 1 260px;\n}\n@media (max-width: 860px) {\n.acu-viz-config__grid[data-v-c0a36bff],\r\n  .acu-viz-config__grid--three[data-v-c0a36bff] {\r\n    grid-template-columns: 1fr;\n}\n}\n@media (max-width: 767px) {\n.acu-viz-config__column-operation[data-v-c0a36bff] {\r\n    justify-content: stretch;\n}\n.acu-viz-config__column-operation[data-v-c0a36bff] .acu-btn {\r\n    width: 100%;\n}\n}\n@media (max-width: 520px) {\n.acu-viz-config__column-row[data-v-c0a36bff] {\r\n    grid-template-columns: 34px minmax(0, 1fr) auto;\r\n    padding: 7px;\n}\n}\r\n", "src/presentation-v2/surfaces/visualizer/VisualizerConfigPanels.vue#style-0-c0a36bff");
-    var VisualizerConfigPanels_vue_vue_type_style_index_0_scoped_c0a36bff_lang = null;
+    injectSfcStyle("\n.acu-viz-config[data-v-ceecc1d9] {\n  min-width: 0;\n  display: grid;\n  gap: 12px;\n}\n.acu-viz-config__grid[data-v-ceecc1d9] {\n  min-width: 0;\n  display: grid;\n  grid-template-columns: repeat(2, minmax(0, 1fr));\n  gap: 10px;\n}\n.acu-viz-config__grid--three[data-v-ceecc1d9] {\n  grid-template-columns: repeat(3, minmax(0, 1fr));\n}\n.acu-viz-config__columns[data-v-ceecc1d9],\n.acu-viz-config__prompts[data-v-ceecc1d9],\n.acu-viz-config__toggles[data-v-ceecc1d9],\n.acu-viz-config__subsection[data-v-ceecc1d9],\n.acu-viz-config__column-modes[data-v-ceecc1d9] {\n  min-width: 0;\n  display: grid;\n  gap: 10px;\n}\n.acu-viz-config__columns[data-v-ceecc1d9] {\n  margin-top: 12px;\n}\n.acu-viz-config__column-operation[data-v-ceecc1d9] {\n  display: flex;\n  justify-content: flex-end;\n  padding-top: 2px;\n}\n.acu-viz-config__column-row[data-v-ceecc1d9] {\n  min-width: 0;\n  display: grid;\n  grid-template-columns: 42px minmax(0, 1fr) auto;\n  align-items: center;\n  gap: 8px;\n  padding: 8px;\n  border: 1px solid var(--acu-border);\n  border-radius: var(--acu-radius-sm);\n  background: var(--acu-bg-0);\n}\n.acu-viz-config__column-index[data-v-ceecc1d9] {\n  color: var(--acu-text-3);\n  font-family: var(--acu-font-mono);\n  font-size: var(--acu-font-size-body, 12px);\n  text-align: right;\n}\n.acu-viz-config__empty[data-v-ceecc1d9],\n.acu-viz-config__hint[data-v-ceecc1d9] {\n  margin: 0;\n  color: var(--acu-text-2);\n  font-size: var(--acu-font-size-body-lg, 13px);\n  line-height: 1.55;\n}\n.acu-viz-config__inline-actions[data-v-ceecc1d9],\n.acu-viz-config__column-mode[data-v-ceecc1d9] {\n  min-width: 0;\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 8px;\n}\n.acu-viz-config__inline-actions[data-v-ceecc1d9] {\n  margin-top: 10px;\n}\n.acu-viz-config__ddl[data-v-ceecc1d9] {\n  font-family: var(--acu-font-mono);\n}\n.acu-viz-config__column-mode[data-v-ceecc1d9] {\n  padding: 8px;\n  border: 1px solid var(--acu-border);\n  border-radius: var(--acu-radius-sm);\n  background: var(--acu-bg-0);\n}\n.acu-viz-config__column-mode[data-v-ceecc1d9] .acu-checkbox {\n  flex: 1 1 220px;\n}\n.acu-viz-config__column-mode[data-v-ceecc1d9] .acu-select {\n  flex: 1 1 260px;\n}\n@media (max-width: 860px) {\n.acu-viz-config__grid[data-v-ceecc1d9],\n  .acu-viz-config__grid--three[data-v-ceecc1d9] {\n    grid-template-columns: 1fr;\n}\n}\n@media (max-width: 767px) {\n.acu-viz-config__column-operation[data-v-ceecc1d9] {\n    justify-content: stretch;\n}\n.acu-viz-config__column-operation[data-v-ceecc1d9] .acu-btn {\n    width: 100%;\n}\n}\n@media (max-width: 520px) {\n.acu-viz-config__column-row[data-v-ceecc1d9] {\n    grid-template-columns: 34px minmax(0, 1fr) auto;\n    padding: 7px;\n}\n}\n", "src/presentation-v2/surfaces/visualizer/VisualizerConfigPanels.vue#style-0-ceecc1d9");
+    var VisualizerConfigPanels_vue_vue_type_style_index_0_scoped_ceecc1d9_lang = null;
 
     const _hoisted_1$5 = {
 	class: "acu-viz-config",
@@ -158289,7 +158300,7 @@ Expected function or array of functions, received type ${typeof value}.`
 											key: `extra-index-column-${column.columnIndex}`,
 											class: "acu-viz-config__column-mode"
 										}, [createVNode($setup["AcuCheckbox"], {
-											"model-value": $setup.extraIndexColumns.includes(column.header),
+											"model-value": $setup.isColumnModeEnabled(column.header),
 											label: column.header,
 											"onUpdate:modelValue": (value) => $setup.config.setExtraIndexColumn(column.header, value)
 										}, null, 8, [
@@ -158298,10 +158309,10 @@ Expected function or array of functions, received type ${typeof value}.`
 											"onUpdate:modelValue"
 										]), createVNode($setup["AcuSelect"], {
 											size: "sm",
-											disabled: !$setup.extraIndexColumns.includes(column.header),
-											"model-value": $setup.extraIndexColumnModes[column.header] === "index_only" ? "index_only" : "both",
+											disabled: !$setup.isColumnModeEnabled(column.header),
+											"model-value": $setup.extraIndexColumnModes[column.header] || "both",
 											options: $setup.config.extraIndexModeOptions,
-											"onUpdate:modelValue": (value) => $setup.config.setExtraIndexColumnMode(column.header, value === "index_only" ? "index_only" : "both")
+											"onUpdate:modelValue": (value) => $setup.config.setExtraIndexColumnMode(column.header, value)
 										}, null, 8, [
 											"disabled",
 											"model-value",
@@ -158381,7 +158392,7 @@ Expected function or array of functions, received type ${typeof value}.`
 		})) : createCommentVNode("v-if", true)
 	]);
     }
-    var VisualizerConfigPanels = /*#__PURE__*/ _export_sfc(_sfc_main$5, [["render", _sfc_render$5], ["__scopeId", "data-v-c0a36bff"]]);
+    var VisualizerConfigPanels = /*#__PURE__*/ _export_sfc(_sfc_main$5, [["render", _sfc_render$5], ["__scopeId", "data-v-ceecc1d9"]]);
 
     var _sfc_main$4 = /*@__PURE__*/ defineComponent({
         __name: 'VisualizerGlobalInjectionPanels',

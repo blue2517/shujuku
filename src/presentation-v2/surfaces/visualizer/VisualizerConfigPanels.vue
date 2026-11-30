@@ -374,16 +374,16 @@
                 class="acu-viz-config__column-mode"
               >
                 <AcuCheckbox
-                  :model-value="extraIndexColumns.includes(column.header)"
+                  :model-value="isColumnModeEnabled(column.header)"
                   :label="column.header"
                   @update:model-value="value => config.setExtraIndexColumn(column.header, value)"
                 />
                 <AcuSelect
                   size="sm"
-                  :disabled="!extraIndexColumns.includes(column.header)"
-                  :model-value="extraIndexColumnModes[column.header] === 'index_only' ? 'index_only' : 'both'"
+                  :disabled="!isColumnModeEnabled(column.header)"
+                  :model-value="extraIndexColumnModes[column.header] || 'both'"
                   :options="config.extraIndexModeOptions"
-                  @update:model-value="value => config.setExtraIndexColumnMode(column.header, value === 'index_only' ? 'index_only' : 'both')"
+                  @update:model-value="value => config.setExtraIndexColumnMode(column.header, value)"
                 />
               </article>
             </div>
@@ -511,6 +511,10 @@ const extraIndexColumnModes = computed<Record<string, string>>(() =>
     ? exportConfig.value.extraIndexColumnModes
     : {},
 );
+
+function isColumnModeEnabled(header: string): boolean {
+  return extraIndexColumns.value.includes(header) || extraIndexColumnModes.value[header] === 'hidden';
+}
 
 const specialIndexLabel = computed(() => {
   const info = config.specialIndex.value;
