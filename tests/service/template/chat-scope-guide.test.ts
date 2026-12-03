@@ -458,6 +458,120 @@ describe('setChatSheetGuideDataForIsolationKey_ACU', () => {
     const builderInput = mockBuildChatTemplateScopeStateFromCurrent.mock.calls[0][0];
     expect(builderInput.guideData).toBe(firstMsg._acu_sheet_guide.tags[''].data);
   });
+
+  it('syncTemplateScope 时剥离 templateSource 中的实时聊天行且不修改调用方对象', () => {
+    const firstMsg: any = {};
+    mockGetChatFirstLayerMessage.mockReturnValue(firstMsg);
+    mockGetChatArray.mockReturnValue([firstMsg]);
+    mockGetChatSheetGuideContainer.mockReturnValue({ version: 2, tags: {} });
+    mockGetCurrentChatTemplateScopeState.mockReturnValue(null);
+    mockBuildChatTemplateScopeStateFromCurrent.mockClear();
+    mockBuildChatTemplateScopeStateFromCurrent.mockReturnValue({ mode: 'chat_override', templateStr: '{}' });
+    mockSetCurrentChatTemplateScopeState.mockReturnValue({ mode: 'chat_override', templateStr: '{}' });
+
+    const callerTemplateSource = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_0: {
+        uid: 'sheet_0',
+        name: '主角信息',
+        content: [['row_id', '姓名'], ['1', '徐羽']],
+        _seedRows: [['1', '旧种子']],
+        sourceData: {},
+        updateConfig: {},
+      },
+    };
+    const guideData = {
+      sheet_0: { uid: 'sheet_0', name: '主角信息', content: [['row_id', '姓名']], sourceData: {}, updateConfig: {} },
+    };
+
+    const result = setChatSheetGuideDataForIsolationKey_ACU('', guideData, {
+      syncTemplateScope: true,
+      templateSource: callerTemplateSource,
+    });
+
+    expect(result).toBe(true);
+    const builderInput = mockBuildChatTemplateScopeStateFromCurrent.mock.calls[0][0];
+    expect(builderInput.templateSource.sheet_0.content).toEqual([['row_id', '姓名']]);
+    expect(builderInput.templateSource.sheet_0._seedRows).toBeUndefined();
+    expect(callerTemplateSource.sheet_0.content).toEqual([['row_id', '姓名'], ['1', '徐羽']]);
+  });
+
+  it('syncTemplateScope 时保留 guideData 中的合法 seedRows 到同步的 templateSource 并剥离实时聊天行', () => {
+    const firstMsg: any = {};
+    mockGetChatFirstLayerMessage.mockReturnValue(firstMsg);
+    mockGetChatArray.mockReturnValue([firstMsg]);
+    mockGetChatSheetGuideContainer.mockReturnValue({ version: 2, tags: {} });
+    mockGetCurrentChatTemplateScopeState.mockReturnValue(null);
+    mockBuildChatTemplateScopeStateFromCurrent.mockClear();
+    mockBuildChatTemplateScopeStateFromCurrent.mockReturnValue({ mode: 'chat_override', templateStr: '{}' });
+    mockSetCurrentChatTemplateScopeState.mockReturnValue({ mode: 'chat_override', templateStr: '{}' });
+
+    const callerTemplateSource = {
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_0: {
+        uid: 'sheet_0',
+        name: '主角信息',
+        content: [['row_id', '姓名'], ['1', '徐羽'], ['2', 'Caster']],
+        sourceData: {},
+        updateConfig: {},
+      },
+    };
+    const guideData = {
+      sheet_0: {
+        uid: 'sheet_0',
+        name: '主角信息',
+        content: [['row_id', '姓名']],
+        _seedRows: [['1', '初始角色']],
+        sourceData: {},
+        updateConfig: {},
+      },
+    };
+
+    const result = setChatSheetGuideDataForIsolationKey_ACU('', guideData, {
+      syncTemplateScope: true,
+      templateSource: callerTemplateSource,
+    });
+
+    expect(result).toBe(true);
+    const builderInput = mockBuildChatTemplateScopeStateFromCurrent.mock.calls[0][0];
+    expect(builderInput.templateSource.sheet_0.content).toEqual([['row_id', '姓名'], ['1', '初始角色']]);
+  });
+
+  it('syncTemplateScope 未传 templateSource 时清洗旧 scope templateStr 中的残留实时行', () => {
+    const firstMsg: any = {};
+    mockGetChatFirstLayerMessage.mockReturnValue(firstMsg);
+    mockGetChatArray.mockReturnValue([firstMsg]);
+    mockGetChatSheetGuideContainer.mockReturnValue({ version: 2, tags: {} });
+    mockGetCurrentChatTemplateScopeState.mockReturnValue({
+      mode: 'chat_override',
+      templateStr: JSON.stringify({
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_0: {
+          uid: 'sheet_0',
+          name: '主角信息',
+          content: [['row_id', '姓名'], ['1', '污染残留行']],
+          sourceData: {},
+          updateConfig: {},
+        },
+      }),
+    });
+    mockBuildChatTemplateScopeStateFromCurrent.mockClear();
+    mockBuildChatTemplateScopeStateFromCurrent.mockReturnValue({ mode: 'chat_override', templateStr: '{}' });
+    mockSetCurrentChatTemplateScopeState.mockReturnValue({ mode: 'chat_override', templateStr: '{}' });
+
+    const guideData = {
+      sheet_0: { uid: 'sheet_0', name: '主角信息', content: [['row_id', '姓名']], sourceData: {}, updateConfig: {} },
+    };
+
+    const result = setChatSheetGuideDataForIsolationKey_ACU('', guideData, {
+      syncTemplateScope: true,
+    });
+
+    expect(result).toBe(true);
+    const builderInput = mockBuildChatTemplateScopeStateFromCurrent.mock.calls[0][0];
+    expect(builderInput.templateSource.sheet_0.content).toEqual([['row_id', '姓名']]);
+    mockGetCurrentChatTemplateScopeState.mockReturnValue(null);
+  });
 });
 
 // ═══ getEffectiveSeedRowsForSheet_ACU ═══

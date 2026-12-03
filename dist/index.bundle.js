@@ -83533,6 +83533,44 @@ $CONTENT
         }
         return null;
     }
+    function buildTemplateSourceAlignedWithGuideSeedRows_ACU(templateSource, normalizedGuide) {
+        let parsed = null;
+        if (typeof templateSource === 'string') {
+            parsed = safeJsonParse_ACU(templateSource, null);
+        }
+        else if (templateSource && typeof templateSource === 'object' && !Array.isArray(templateSource)) {
+            try {
+                parsed = JSON.parse(JSON.stringify(templateSource));
+            }
+            catch (_) {
+                parsed = null;
+            }
+        }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            return materializeDataFromSheetGuide_ACU(normalizedGuide, { includeSeedRows: true });
+        }
+        Object.keys(parsed).forEach((sheetKey) => {
+            if (!sheetKey.startsWith('sheet_'))
+                return;
+            const sheet = parsed[sheetKey];
+            if (!sheet || typeof sheet !== 'object')
+                return;
+            const guideSheet = normalizedGuide?.[sheetKey];
+            const headerRow = Array.isArray(sheet.content?.[0])
+                ? sheet.content[0]
+                : (Array.isArray(guideSheet?.content?.[0]) ? JSON.parse(JSON.stringify(guideSheet.content[0])) : ['row_id']);
+            const rawGuideSeedRows = Array.isArray(guideSheet?.[CHAT_SHEET_GUIDE_SEED_ROWS_FIELD_ACU])
+                ? guideSheet[CHAT_SHEET_GUIDE_SEED_ROWS_FIELD_ACU]
+                : (Array.isArray(guideSheet?._seedRows) ? guideSheet._seedRows : []);
+            const legitimateSeedRows = rawGuideSeedRows.length > 0
+                ? ensureStableRowIdsForSeedRows_ACU(rawGuideSeedRows)
+                : [];
+            sheet.content = [headerRow, ...legitimateSeedRows];
+            delete sheet[CHAT_SHEET_GUIDE_SEED_ROWS_FIELD_ACU];
+            delete sheet._seedRows;
+        });
+        return parsed;
+    }
     function setChatSheetGuideDataForIsolationKey_ACU(isolationKey, guideData, { reason = '', syncTemplateScope = false, templateSource = null, presetName = '', source = '', updatedAt = Date.now() } = {}) {
         const chat = getChatArray_ACU();
         const first = getChatFirstLayerMessage_ACU(chat);
@@ -83565,7 +83603,7 @@ $CONTENT
         setChatSheetGuideContainer_ACU(chat, container);
         if (shouldSyncTemplateScope) {
             const fallbackTemplateSource = existingTemplateScopeState?.templateStr || materializeDataFromSheetGuide_ACU(normalized, { includeSeedRows: true });
-            const resolvedTemplateSource = templateSource || fallbackTemplateSource;
+            const resolvedTemplateSource = buildTemplateSourceAlignedWithGuideSeedRows_ACU(templateSource || fallbackTemplateSource, normalized);
             const currentGlobalPresetName = normalizeTemplatePresetSelectionValue_ACU(getCurrentTemplatePresetName_ACU(settings_ACU, { requireExisting: false }));
             const resolvedPresetName = normalizeTemplatePresetSelectionValue_ACU(presetName || existingTemplateScopeState?.presetName || currentGlobalPresetName);
             const resolvedSource = normalizeChatScopedConfigSource_ACU(source, existingTemplateScopeState?.source || (syncTemplateScope ? 'ui' : 'inherit'));
@@ -152594,7 +152632,7 @@ Expected function or array of functions, received type ${typeof value}.`
                     const existingGuide = getChatSheetGuideDataForIsolationKey_ACU(guideIsolationKey);
                     const guideData = buildChatSheetGuideDataFromData_ACU(orderedData, {
                         preserveSeedRowsFromGuideData: existingGuide,
-                        seedRowsFromTemplateObj: parseTableTemplateJson_ACU({ stripSeedRows: false }),
+                        seedRowsFromTemplateObj: existingGuide ? null : parseTableTemplateJson_ACU({ stripSeedRows: false }),
                         orderedKeys: [...visualizer.sheetOrder],
                     });
                     if (!guideData || !Object.keys(guideData).some(key => key.startsWith('sheet_'))) {
@@ -152925,7 +152963,7 @@ Expected function or array of functions, received type ${typeof value}.`
                 const existingGuide = getChatSheetGuideDataForIsolationKey_ACU(guideIsolationKey);
                 const guideData = buildChatSheetGuideDataFromData_ACU(orderedData, {
                     preserveSeedRowsFromGuideData: existingGuide,
-                    seedRowsFromTemplateObj: parseTableTemplateJson_ACU({ stripSeedRows: false }),
+                    seedRowsFromTemplateObj: existingGuide ? null : parseTableTemplateJson_ACU({ stripSeedRows: false }),
                     orderedKeys: [...visualizer.sheetOrder],
                     ...(schemaOperations.length > 0 ? { schemaOperations } : {}),
                 });

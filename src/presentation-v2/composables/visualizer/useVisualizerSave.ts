@@ -539,7 +539,7 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
         const existingGuide = getChatSheetGuideDataForIsolationKey_ACU(guideIsolationKey);
         const guideData = buildChatSheetGuideDataFromData_ACU(orderedData, {
           preserveSeedRowsFromGuideData: existingGuide,
-          seedRowsFromTemplateObj: parseTableTemplateJson_ACU({ stripSeedRows: false }),
+          seedRowsFromTemplateObj: existingGuide ? null : parseTableTemplateJson_ACU({ stripSeedRows: false }),
           orderedKeys: [...visualizer.sheetOrder],
         });
         if (!guideData || !Object.keys(guideData).some(key => key.startsWith('sheet_'))) {
@@ -869,7 +869,7 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
       const existingGuide = getChatSheetGuideDataForIsolationKey_ACU(guideIsolationKey);
       const guideData = buildChatSheetGuideDataFromData_ACU(orderedData, {
         preserveSeedRowsFromGuideData: existingGuide,
-        seedRowsFromTemplateObj: parseTableTemplateJson_ACU({ stripSeedRows: false }),
+        seedRowsFromTemplateObj: existingGuide ? null : parseTableTemplateJson_ACU({ stripSeedRows: false }),
         orderedKeys: [...visualizer.sheetOrder],
         ...(schemaOperations.length > 0 ? { schemaOperations } : {}),
       });

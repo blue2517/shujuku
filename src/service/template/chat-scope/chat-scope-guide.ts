@@ -385,6 +385,47 @@ export function shouldUseOpeningSeedRows_ACU(): boolean {
       return null;
   }
 
+  function buildTemplateSourceAlignedWithGuideSeedRows_ACU(
+      templateSource: any,
+      normalizedGuide: Record<string, any>,
+  ) {
+      let parsed: any = null;
+      if (typeof templateSource === 'string') {
+          parsed = safeJsonParse_ACU(templateSource, null);
+      } else if (templateSource && typeof templateSource === 'object' && !Array.isArray(templateSource)) {
+          try {
+              parsed = JSON.parse(JSON.stringify(templateSource));
+          } catch (_) {
+              parsed = null;
+          }
+      }
+
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return materializeDataFromSheetGuide_ACU(normalizedGuide, { includeSeedRows: true });
+      }
+
+      Object.keys(parsed).forEach((sheetKey: string) => {
+          if (!sheetKey.startsWith('sheet_')) return;
+          const sheet = parsed[sheetKey];
+          if (!sheet || typeof sheet !== 'object') return;
+          const guideSheet = normalizedGuide?.[sheetKey];
+          const headerRow = Array.isArray(sheet.content?.[0])
+              ? sheet.content[0]
+              : (Array.isArray(guideSheet?.content?.[0]) ? JSON.parse(JSON.stringify(guideSheet.content[0])) : ['row_id']);
+          const rawGuideSeedRows = Array.isArray(guideSheet?.[CHAT_SHEET_GUIDE_SEED_ROWS_FIELD_ACU])
+              ? guideSheet[CHAT_SHEET_GUIDE_SEED_ROWS_FIELD_ACU]
+              : (Array.isArray(guideSheet?._seedRows) ? guideSheet._seedRows : []);
+          const legitimateSeedRows = rawGuideSeedRows.length > 0
+              ? ensureStableRowIdsForSeedRows_ACU(rawGuideSeedRows)
+              : [];
+          sheet.content = [headerRow, ...legitimateSeedRows];
+          delete sheet[CHAT_SHEET_GUIDE_SEED_ROWS_FIELD_ACU];
+          delete sheet._seedRows;
+      });
+
+      return parsed;
+  }
+
   export function setChatSheetGuideDataForIsolationKey_ACU(isolationKey: string, guideData: Record<string, any> | null, { reason = '', syncTemplateScope = false, templateSource = null as any, presetName = '', source = '', updatedAt = Date.now() } = {}) {
       const chat = getChatArray_ACU();
       const first = getChatFirstLayerMessage_ACU(chat);
@@ -415,7 +456,10 @@ export function shouldUseOpeningSeedRows_ACU(): boolean {
       setChatSheetGuideContainer_ACU(chat, container);
       if (shouldSyncTemplateScope) {
           const fallbackTemplateSource = existingTemplateScopeState?.templateStr || materializeDataFromSheetGuide_ACU(normalized, { includeSeedRows: true });
-          const resolvedTemplateSource = templateSource || fallbackTemplateSource;
+          const resolvedTemplateSource = buildTemplateSourceAlignedWithGuideSeedRows_ACU(
+              templateSource || fallbackTemplateSource,
+              normalized,
+          );
           const currentGlobalPresetName = normalizeTemplatePresetSelectionValue_ACU(getCurrentTemplatePresetName_ACU(settings_ACU, { requireExisting: false }));
           const resolvedPresetName = normalizeTemplatePresetSelectionValue_ACU(
               presetName || existingTemplateScopeState?.presetName || currentGlobalPresetName,

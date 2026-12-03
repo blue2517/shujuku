@@ -2239,4 +2239,37 @@ it('成功保存后回填临时行 ID，refresh 失败时不提前回填', async
     expect(serviceMock.persistTableMutationLogBatchV2_ACU).not.toHaveBeenCalled();
     expect(serviceMock.runTableWriteTransaction_ACU).not.toHaveBeenCalled();
   });
+
+  it('当前聊天已存在 guide 时，保存模板不再从 parseTableTemplateJson_ACU 继承 seedRows', async () => {
+    const { useVisualizerStore } = await import('../../../src/presentation-v2/stores/visualizer-store');
+    const { useVisualizerSave } = await import('../../../src/presentation-v2/composables/visualizer/useVisualizerSave');
+    const existingGuide = {
+      mate: { type: 'chatSheets', version: 2 },
+      sheet_test_vz2: {
+        uid: 'sheet_test_vz2',
+        name: '角色状态',
+        content: [['row_id', '姓名', '状态']],
+      },
+    };
+    serviceMock.getChatSheetGuideDataForIsolationKey_ACU.mockReturnValueOnce(existingGuide as any);
+
+    const store = useVisualizerStore();
+    store.loadSnapshot({
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_test_vz2: sheet('旧表名'),
+    }, ['sheet_test_vz2']);
+    store.currentSheet.name = '新表名';
+    store.setDirty(true);
+
+    const saved = await useVisualizerSave().saveTemplateToCurrentChat();
+
+    expect(saved).toBe(true);
+    expect(serviceMock.buildChatSheetGuideDataFromData_ACU).toHaveBeenCalledWith(
+      expect.any(Object),
+      expect.objectContaining({
+        preserveSeedRowsFromGuideData: existingGuide,
+        seedRowsFromTemplateObj: null,
+      }),
+    );
+  });
 });
