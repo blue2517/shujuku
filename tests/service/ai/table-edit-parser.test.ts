@@ -648,4 +648,25 @@ describe('parseAndApplyTableEditsToData_ACU', () => {
       expect(data.sheet_0.content[2][1]).toBe('库丘林,Caster');
     });
   });
+
+  describe('extractTableEditInner_ACU 思考块剥离尖括号', () => {
+    it('忽略 <thinking> 与 <thought> 内部提及的 <tableEdit>（无论 useLastPairOnly true/false）', () => {
+      const onlyThinkingMention = '<thinking>输出时使用 <tableEdit><!-- insertRow(0, {"0":"假数据"}) --></tableEdit> 包裹</thinking>';
+      expect(extractTableEditInner_ACU(onlyThinkingMention, { useLastPairOnly: false })).toBeNull();
+      expect(extractTableEditInner_ACU(onlyThinkingMention, { useLastPairOnly: true })).toBeNull();
+
+      const withRealBlock = [
+        '<thought>示例 <tableEdit><!-- insertRow(0, {"0":"假数据"}) --></tableEdit></thought>',
+        '<tableEdit><!-- insertRow(0, {"0":"真实数据"}) --></tableEdit>',
+        '<thinking>补充校验 <tableEdit>fake</tableEdit></thinking>',
+      ].join('\n');
+
+      const firstMode = extractTableEditInner_ACU(withRealBlock, { useLastPairOnly: false });
+      const lastMode = extractTableEditInner_ACU(withRealBlock, { useLastPairOnly: true });
+      expect(firstMode?.inner).toContain('真实数据');
+      expect(firstMode?.inner).not.toContain('假数据');
+      expect(lastMode?.inner).toContain('真实数据');
+      expect(lastMode?.inner).not.toContain('fake');
+    });
+  });
 });

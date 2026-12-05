@@ -49616,6 +49616,24 @@ $CONTENT
         return jsonClone(source || []);
     }
 
+    const THINKING_BLOCK_RE_ACU = /(<(think|thinking|thought)(?:\s[^<>]*)?(?<!\/)>)([\s\S]*?)(<\/\2\s*>)/gi;
+    /**
+     * 剥离 <think> / <thinking> / <thought> 闭合思考块内部标签的尖括号（保留外层思考标签本身），
+     * 防止思考文本中提及的 <UpdateVariable>、<标签触发>、<tableEdit> 等标签在提取或排除规则中发生跨区误匹配。
+     */
+    function stripAngleBracketsInsideThinkingBlocks_ACU(text) {
+        const source = String(text ?? '');
+        if (!source)
+            return source;
+        return source.replace(THINKING_BLOCK_RE_ACU, (_full, openTag, _tagName, inner, closeTag) => {
+            let cleanedInner = inner;
+            while (/<[^<>]*?>/.test(cleanedInner)) {
+                cleanedInner = cleanedInner.replace(/<([^<>]*?)>/g, '$1');
+            }
+            return `${openTag}${cleanedInner}${closeTag}`;
+        });
+    }
+
     /**
      * service/ai/prompt-builder/table-edit-parser.ts
      * AI 响应表格编辑解析 — <tableEdit> 块提取 + 指令解析 + 编辑应用
@@ -49636,7 +49654,7 @@ $CONTENT
     }
     function extractTableEditInner_ACU(text, options = {}) {
         const { allowNoTableEditTags = true, useLastPairOnly = (settings_ACU?.tableEditLastPairOnly !== false) } = options;
-        const cleaned = normalizeAiResponseForTableEditParsing_ACU(text);
+        const cleaned = stripAngleBracketsInsideThinkingBlocks_ACU(normalizeAiResponseForTableEditParsing_ACU(text));
         if (!cleaned)
             return null;
         if (useLastPairOnly) {
@@ -68161,6 +68179,7 @@ $CONTENT
         const rules = normalizeExcludeRules_ACU(excludeRules, excludeTags);
         if (!result || rules.length === 0)
             return result;
+        result = stripAngleBracketsInsideThinkingBlocks_ACU(result);
         rules.forEach((rule) => {
             result = removeMatchedBoundaries_ACU(result, rule.start, rule.end);
         });
@@ -68191,14 +68210,15 @@ $CONTENT
         const rules = normalizeExtractRules_ACU(extractRules, extractTags);
         if (!source || rules.length === 0)
             return source;
+        const sanitizedSource = stripAngleBracketsInsideThinkingBlocks_ACU(source);
         const parts = [];
         rules.forEach((rule) => {
-            const matched = extractLastMatchedBoundary_ACU(source, rule.start, rule.end);
+            const matched = extractLastMatchedBoundary_ACU(sanitizedSource, rule.start, rule.end);
             if (matched !== null)
                 parts.push(matched);
         });
         if (parts.length === 0)
-            return source;
+            return sanitizedSource;
         return parts.join("\n\n");
     }
     function applyContextTagFilters_ACU(text, { extractTags = "", extractRules = [], excludeTags = "", excludeRules = [], } = {}) {
@@ -68401,7 +68421,8 @@ $CONTENT
         const tagName = String(rawTagName).trim();
         if (!tagName)
             return null;
-        const lower = String(text).toLowerCase();
+        const sanitized = stripAngleBracketsInsideThinkingBlocks_ACU(String(text));
+        const lower = sanitized.toLowerCase();
         const open = `<${tagName.toLowerCase()}>`;
         const close = `</${tagName.toLowerCase()}>`;
         const closeIdx = lower.lastIndexOf(close);
@@ -68411,7 +68432,7 @@ $CONTENT
         if (openIdx === -1)
             return null;
         const contentStart = openIdx + open.length;
-        return String(text).slice(contentStart, closeIdx);
+        return sanitized.slice(contentStart, closeIdx);
     }
     function extractPlotTagsFromResponse_ACU(text, extractTags, extractInjectTags = '') {
         const injectTagNames = String(extractInjectTags || '')
@@ -68470,7 +68491,7 @@ $CONTENT
         const tagName = String(rawTagName).trim();
         if (!tagName)
             return [];
-        const source = String(text);
+        const source = stripAngleBracketsInsideThinkingBlocks_ACU(String(text));
         const lower = source.toLowerCase();
         const open = `<${tagName.toLowerCase()}>`;
         const close = `</${tagName.toLowerCase()}>`;
@@ -68506,7 +68527,7 @@ $CONTENT
         return [...new Set(names)];
     }
     function buildPlotTagMapFromText_ACU(text, requestedTagNames = null) {
-        const sourceText = String(text || '');
+        const sourceText = stripAngleBracketsInsideThinkingBlocks_ACU(String(text || ''));
         const tagMap = new Map();
         if (!sourceText.trim())
             return tagMap;
@@ -95274,10 +95295,11 @@ $CONTENT
                     tableEditText = (extracted.tableEditText || '').trim();
                 }
                 else {
-                    if (!aiResponse || !aiResponse.includes('<tableEdit>') || !aiResponse.includes('</tableEdit>')) {
+                    const sanitizedAiResponse = stripAngleBracketsInsideThinkingBlocks_ACU(aiResponse || '');
+                    if (!sanitizedAiResponse || !sanitizedAiResponse.includes('<tableEdit>') || !sanitizedAiResponse.includes('</tableEdit>')) {
                         throw new ModelOutputRetryError_ACU('AI响应中未找到完整有效的 <tableEdit> 标签');
                     }
-                    tableEditText = (aiResponse.match(/<tableEdit>([\s\S]*?)<\/tableEdit>/i)?.[1] || '').trim();
+                    tableEditText = (sanitizedAiResponse.match(/<tableEdit>([\s\S]*?)<\/tableEdit>/i)?.[1] || '').trim();
                 }
                 if (isSqliteMode() && tableEditText && isSqlContent(tableEditText)) {
                     try {
@@ -102966,7 +102988,7 @@ $CONTENT
             .filter((segment) => segment.content);
     }
     function extractTaggedContent_ACU(text, tagName) {
-        const source = String(text || '');
+        const source = stripAngleBracketsInsideThinkingBlocks_ACU(String(text || ''));
         const pattern = new RegExp(`<${tagName}[^>]*>([\\s\\S]*?)<\\/${tagName}>`, 'i');
         const match = source.match(pattern);
         return match ? String(match[1] || '').trim() : '';

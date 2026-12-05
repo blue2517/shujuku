@@ -309,6 +309,21 @@ describe('processSummaryVectorIndexBeforeGeneration_ACU hybrid retrieval', () =>
     expect(h.enqueueFlush).not.toHaveBeenCalled();
   });
 
+  it('思考块中提及 <keywords> 示例时不会被提前误匹配，仅提取真实 <keywords>', async () => {
+    h.callAI.mockResolvedValue('<thinking>示例 <keywords>dense only</keywords></thinking>\n<keywords>secret relic</keywords>');
+    h.chunks = h.chunks.map((chunk: any) => ({ ...chunk, vector: [0, 1] }));
+    h.config.keywordGenerationEnabled = true;
+    h.config.keywordPromptGroup = [{ role: 'user', content: '$RECENT_CONTEXT\n$USER_INPUT' }];
+    h.config.summaryIndexMinScore = 0.95;
+
+    const result = await processSummaryVectorIndexBeforeGeneration_ACU({ userInput: 'unrelated query', source: 'thinking-keywords-guard' });
+
+    expect(result.success).toBe(true);
+    expect(h.callAI).toHaveBeenCalledTimes(1);
+    expect(result.diagnostics?.keywords).toEqual(['secret relic']);
+    expect(createdContent_ACU()).toContain('old sparse summary');
+  });
+
   it('实时纪要表与索引不一致时交由 UI 走立即构建入口，不再绕过普通重建链路入队', async () => {
     h.summaryTable = { summaryKey: 'summary-source', table: {} };
     h.preparedRows = [

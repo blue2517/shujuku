@@ -3,6 +3,7 @@ import { readIsolatedTagData_ACU } from '../../data/repositories/chat-message-da
 import { commitVectorMetadataPatch_ACU } from './summary-vector-index-chat-commit';
 import { loadVectorIndexRegistry_ACU, readVectorIndexJsonFile_ACU } from '../../data/storage/vector-index-st-files-storage';
 import { logDebug_ACU, logWarn_ACU } from '../../shared/utils';
+import { stripAngleBracketsInsideThinkingBlocks_ACU } from '../../shared/thinking-tag-utils';
 import { normalizeSummaryVectorIndexScope_ACU, normalizeSummaryVectorIsolationKey_ACU } from '../../shared/summary-vector-index-scope';
 import { getChatArray_ACU } from '../chat/chat-service';
 import { callAIWithPreset_ACU } from '../ai/api-call';
@@ -235,7 +236,7 @@ function renderKeywordPromptMessages_ACU(segments: any[], variables: { recentCon
 }
 
 function extractTaggedContent_ACU(text: string, tagName: string): string {
-    const source = String(text || '');
+    const source = stripAngleBracketsInsideThinkingBlocks_ACU(String(text || ''));
     const pattern = new RegExp(`<${tagName}[^>]*>([\\s\\S]*?)<\\/${tagName}>`, 'i');
     const match = source.match(pattern);
     return match ? String(match[1] || '').trim() : '';

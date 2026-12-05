@@ -7,6 +7,9 @@ import {
   normalizeExcludeRules_ACU,
   normalizeExtractRules_ACU,
 } from "../../shared/utils";
+import { stripAngleBracketsInsideThinkingBlocks_ACU } from "../../shared/thinking-tag-utils";
+
+export { stripAngleBracketsInsideThinkingBlocks_ACU };
 
 function extractContextTags_ACU(
   text: string,
@@ -143,6 +146,7 @@ export function applyExcludeRulesToText_ACU(
   const rules = normalizeExcludeRules_ACU(excludeRules, excludeTags);
   if (!result || rules.length === 0) return result;
 
+  result = stripAngleBracketsInsideThinkingBlocks_ACU(result);
   rules.forEach((rule) => {
     result = removeMatchedBoundaries_ACU(result, rule.start, rule.end);
   });
@@ -182,16 +186,17 @@ function applyExtractRulesToText_ACU(
   const rules = normalizeExtractRules_ACU(extractRules, extractTags);
   if (!source || rules.length === 0) return source;
 
+  const sanitizedSource = stripAngleBracketsInsideThinkingBlocks_ACU(source);
   const parts: string[] = [];
   rules.forEach((rule: any) => {
     const matched = extractLastMatchedBoundary_ACU(
-      source,
+      sanitizedSource,
       rule.start,
       rule.end,
     );
     if (matched !== null) parts.push(matched);
   });
-  if (parts.length === 0) return source;
+  if (parts.length === 0) return sanitizedSource;
   return parts.join("\n\n");
 }
 

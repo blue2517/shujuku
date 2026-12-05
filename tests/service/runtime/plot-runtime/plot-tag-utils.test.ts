@@ -77,6 +77,13 @@ describe('extractLastTagContent_ACU', () => {
   it('空标签名返回 null', () => {
     expect(extractLastTagContent_ACU('<plot>内容</plot>', '')).toBeNull();
   });
+  it('忽略思考块内提及的同类标签，仅提取思考块外真实标签，且显式提取思考块本身不受影响', () => {
+    const text = '<thinking>回忆需要输出 <recall>假编码</recall> 和 <plot>假剧情</plot></thinking>\n<recall>真编码</recall>';
+    expect(extractLastTagContent_ACU(text, 'recall')).toBe('真编码');
+    expect(extractLastTagContent_ACU(text, 'plot')).toBeNull();
+    expect(extractLastTagContent_ACU('<thought>草稿 <recall>假</recall></thought>', 'recall')).toBeNull();
+    expect(extractLastTagContent_ACU(text, 'thinking')).toBe('回忆需要输出 recall假编码/recall 和 plot假剧情/plot');
+  });
 });
 
 describe('extractAllTagContents_ACU', () => {
@@ -86,6 +93,23 @@ describe('extractAllTagContents_ACU', () => {
   });
   it('无匹配返回空数组', () => {
     expect(extractAllTagContents_ACU('无标签', 'a')).toEqual([]);
+  });
+  it('忽略思考块内提及的标签', () => {
+    const text = '<think>示例 <plot>草稿</plot></think>\n<plot>正式1</plot><plot>正式2</plot>';
+    expect(extractAllTagContents_ACU(text, 'plot')).toEqual(['正式1', '正式2']);
+  });
+});
+
+describe('buildPlotTagMapFromText_ACU (thinking sanitization)', () => {
+  it('构建标签映射时跳过思考块内提及的标签', () => {
+    const text = '<thinking>参考 <recall>假1</recall> 与 <plot>假2</plot></thinking>\n<recall>真1</recall>';
+    const requestedMap = buildPlotTagMapFromText_ACU(text, ['recall', 'plot']);
+    expect(requestedMap.get('recall')).toEqual(['真1']);
+    expect(requestedMap.has('plot')).toBe(false);
+
+    const autoMap = buildPlotTagMapFromText_ACU(text);
+    expect(autoMap.get('recall')).toEqual(['真1']);
+    expect(autoMap.has('plot')).toBe(false);
   });
 });
 

@@ -13,6 +13,7 @@ import { isSqliteMode } from '../../table/storage-mode';
 import { extractStrictJsonTableFillResponse_ACU } from './strict-json-table-fill';
 import { stripJsonCommentsPreservingStrings_ACU } from '../../../shared/json-helpers';
 import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../../../shared/stable-row-id-allocator';
+import { stripAngleBracketsInsideThinkingBlocks_ACU } from '../../../shared/thinking-tag-utils';
 
   function normalizeAiResponseForTableEditParsing_ACU(text: string) {
     if (typeof text !== 'string') return '';
@@ -27,7 +28,7 @@ import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../..
 
   export function extractTableEditInner_ACU(text: string, options: any = {}) {
     const { allowNoTableEditTags = true, useLastPairOnly = (settings_ACU?.tableEditLastPairOnly !== false) } = options;
-    const cleaned = normalizeAiResponseForTableEditParsing_ACU(text);
+    const cleaned = stripAngleBracketsInsideThinkingBlocks_ACU(normalizeAiResponseForTableEditParsing_ACU(text));
     if (!cleaned) return null;
 
     if (useLastPairOnly) {

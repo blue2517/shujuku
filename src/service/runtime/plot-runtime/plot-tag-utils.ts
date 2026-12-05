@@ -5,6 +5,7 @@
  */
 import { logWarn_ACU } from '../../../shared/utils';
 import { normalizePositiveInteger_ACU } from '../../../shared/utils';
+import { stripAngleBracketsInsideThinkingBlocks_ACU } from '../../../shared/thinking-tag-utils';
 import { getTemplateVariableStores_ACU, setTemplateVariableStores_ACU, parseRandomTags_ACU, replaceRandomVariables_ACU, parseCalcTags_ACU, parseMaxTags_ACU, parseMinTags_ACU, replaceCalcVariables_ACU, replaceMaxVariables_ACU, replaceMinVariables_ACU, parseIfBlockRecursive_ACU, replaceDbSqlVariables } from '../template-vars';
 
   export function getNormalizedPlotMessageRole_ACU(role: string | null) {
@@ -103,7 +104,8 @@ import { getTemplateVariableStores_ACU, setTemplateVariableStores_ACU, parseRand
     const tagName = String(rawTagName).trim();
     if (!tagName) return null;
 
-    const lower = String(text).toLowerCase();
+    const sanitized = stripAngleBracketsInsideThinkingBlocks_ACU(String(text));
+    const lower = sanitized.toLowerCase();
     const open = `<${tagName.toLowerCase()}>`;
     const close = `</${tagName.toLowerCase()}>`;
 
@@ -114,7 +116,7 @@ import { getTemplateVariableStores_ACU, setTemplateVariableStores_ACU, parseRand
     if (openIdx === -1) return null;
 
     const contentStart = openIdx + open.length;
-    return String(text).slice(contentStart, closeIdx);
+    return sanitized.slice(contentStart, closeIdx);
   }
 
   export function extractPlotTagsFromResponse_ACU(text: string, extractTags: string, extractInjectTags: string = '') {
@@ -180,7 +182,7 @@ import { getTemplateVariableStores_ACU, setTemplateVariableStores_ACU, parseRand
     const tagName = String(rawTagName).trim();
     if (!tagName) return [];
 
-    const source = String(text);
+    const source = stripAngleBracketsInsideThinkingBlocks_ACU(String(text));
     const lower = source.toLowerCase();
     const open = `<${tagName.toLowerCase()}>`;
     const close = `</${tagName.toLowerCase()}>`;
@@ -221,7 +223,7 @@ import { getTemplateVariableStores_ACU, setTemplateVariableStores_ACU, parseRand
   }
 
   export function buildPlotTagMapFromText_ACU(text: string, requestedTagNames: string[] | null = null) {
-    const sourceText = String(text || '');
+    const sourceText = stripAngleBracketsInsideThinkingBlocks_ACU(String(text || ''));
     const tagMap = new Map();
     if (!sourceText.trim()) return tagMap;
 

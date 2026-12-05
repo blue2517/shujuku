@@ -33,6 +33,7 @@ import {
 import { getTableDataFingerprint_ACU } from './table-data-upgrade-audit';
 
 import { isSummaryOrOutlineTable_ACU, logDebug_ACU, logError_ACU, logWarn_ACU, parseTableTemplateJson_ACU } from '../../shared/utils';
+import { stripAngleBracketsInsideThinkingBlocks_ACU } from '../../shared/thinking-tag-utils';
 import { startRuntimePerformanceSpan_ACU } from '../../shared/runtime-performance';
 import { createLorebookReadContext_ACU, type LorebookReadContext_ACU } from '../worldbook/read-context';
 
@@ -1029,10 +1030,11 @@ export async function collectGroupFillResponse_ACU(
                 normalizedAiResponse = extracted.normalizedResponse || aiResponse;
                 tableEditText = (extracted.tableEditText || '').trim();
             } else {
-                if (!aiResponse || !aiResponse.includes('<tableEdit>') || !aiResponse.includes('</tableEdit>')) {
+                const sanitizedAiResponse = stripAngleBracketsInsideThinkingBlocks_ACU(aiResponse || '');
+                if (!sanitizedAiResponse || !sanitizedAiResponse.includes('<tableEdit>') || !sanitizedAiResponse.includes('</tableEdit>')) {
                     throw new ModelOutputRetryError_ACU('AI响应中未找到完整有效的 <tableEdit> 标签');
                 }
-                tableEditText = (aiResponse.match(/<tableEdit>([\s\S]*?)<\/tableEdit>/i)?.[1] || '').trim();
+                tableEditText = (sanitizedAiResponse.match(/<tableEdit>([\s\S]*?)<\/tableEdit>/i)?.[1] || '').trim();
             }
             if (isSqliteMode() && tableEditText && isSqlContent(tableEditText)) {
                 try {

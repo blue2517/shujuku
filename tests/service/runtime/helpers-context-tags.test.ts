@@ -141,6 +141,47 @@ describe('applyExcludeRulesToText_ACU', () => {
     });
     expect(result).toBe('前文<thinking>未闭合的思维链...');
   });
+  it('思考块内提及 <UpdateVariable> 等被排除标签时不会跨越思考边界误删后续正文（按 defaults 常见规则顺序）', () => {
+    const text = [
+      '<thinking>',
+      'さらに末尾には`<标签触发>`と`<UpdateVariable>`のルールがある。',
+      '</thinking>',
+      '「好意心领了，学校还有门禁。」<标签触发></标签触发>',
+      '<UpdateVariable>',
+      '<Analysis>diff</Analysis>',
+      '<JSONPatch>[]</JSONPatch>',
+      '</UpdateVariable>',
+      '<StatusPlaceHolderImpl/>',
+    ].join('\n');
+    const result = applyExcludeRulesToText_ACU(text, {
+      excludeRules: [
+        { start: '<UpdateVariable', end: '</UpdateVariable>' },
+        { start: '<thinking', end: '</thinking>' },
+      ],
+    });
+    expect(result).toContain('「好意心领了，学校还有门禁。」<标签触发></标签触发>');
+    expect(result).toContain('<StatusPlaceHolderImpl/>');
+    expect(result).not.toContain('さらに末尾には');
+    expect(result).not.toContain('<UpdateVariable>');
+    expect(result).not.toContain('<Analysis>');
+  });
+  it('多个 <thinking> 块中间存在真实被排除块时，两段思考块与真实块分别清除且保留正文', () => {
+    const text = [
+      '<thinking>参考 <UpdateVariable> 规则</thinking>',
+      '正文A',
+      '<UpdateVariable>变量1</UpdateVariable>',
+      '正文B',
+      '<thinking>再确认 <UpdateVariable> 语法</thinking>',
+      '正文C',
+    ].join('\n');
+    const result = applyExcludeRulesToText_ACU(text, {
+      excludeRules: [
+        { start: '<UpdateVariable', end: '</UpdateVariable>' },
+        { start: '<thinking', end: '</thinking>' },
+      ],
+    });
+    expect(result).toBe('正文A\n\n正文B\n\n正文C');
+  });
 });
 
 describe('applyContextTagFilters_ACU', () => {
@@ -153,6 +194,21 @@ describe('applyContextTagFilters_ACU', () => {
     expect(result).toContain('剧情内容');
     expect(result).not.toContain('系统');
     expect(result).not.toContain('其他内容');
+  });
+  it('思考块中提及 <content> 时不会被提取规则误命中，且提取 <thinking> 本身仍可用', () => {
+    const text = '<thinking>提示里提到了 <content> 标签规范</thinking>\n<content>真正的正文</content>';
+    expect(applyContextTagFilters_ACU(text, {
+      extractRules: [{ start: '<content', end: '</content>' }],
+    })).toBe('<content>真正的正文</content>');
+
+    const onlyThinkingInText = '<thinking>先检查 <content> 再输出</thinking>\n无闭合正文';
+    expect(applyContextTagFilters_ACU(onlyThinkingInText, {
+      extractRules: [{ start: '<content', end: '</content>' }],
+    })).toBe('<thinking>先检查 content 再输出</thinking>\n无闭合正文');
+
+    expect(applyContextTagFilters_ACU(text, {
+      extractRules: [{ start: '<thinking', end: '</thinking>' }],
+    })).toBe('<thinking>提示里提到了 content 标签规范</thinking>');
   });
   it('无规则时返回原文', () => {
     expect(applyContextTagFilters_ACU('原文')).toBe('原文');
