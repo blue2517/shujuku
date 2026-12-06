@@ -575,6 +575,17 @@ export   function loadSettings_ACU() {
               fillMissingOrLegacyDefault_ACU('summaryIndexKeywordMinRows', (defaultVectorMemoryConfig_ACU as any).summaryIndexKeywordMinRows, [100]);
               forceOverride_ACU('summaryIndexKeywordMinRows', (defaultVectorMemoryConfig_ACU as any).summaryIndexKeywordMinRows, [100]);
               fillMissing_ACU('recentFixedExcludeCount', (defaultVectorMemoryConfig_ACU as any).recentFixedExcludeCount ?? 5);
+              if (typeof vectorConfig.recentFixedExcludeExpression !== 'string') {
+                  vectorConfig.recentFixedExcludeExpression = String((defaultVectorMemoryConfig_ACU as any).recentFixedExcludeExpression ?? '');
+                  shouldPersistSettingsAfterLoad_ACU = true;
+              }
+              if (typeof vectorConfig.dynamicContextWindowEnabled !== 'boolean') {
+                  vectorConfig.dynamicContextWindowEnabled = (defaultVectorMemoryConfig_ACU as any).dynamicContextWindowEnabled === true;
+                  shouldPersistSettingsAfterLoad_ACU = true;
+              }
+              fillMissing_ACU('dynamicContextWindowMaxAiRounds', (defaultVectorMemoryConfig_ACU as any).dynamicContextWindowMaxAiRounds ?? 15);
+              fillMissing_ACU('dynamicContextWindowKeepAiRounds', (defaultVectorMemoryConfig_ACU as any).dynamicContextWindowKeepAiRounds ?? 5);
+              fillMissing_ACU('dynamicContextWindowIdleShrinkMinutes', (defaultVectorMemoryConfig_ACU as any).dynamicContextWindowIdleShrinkMinutes ?? 120);
               fillMissing_ACU('summaryIndexRollingDeltaEnabled', (defaultVectorMemoryConfig_ACU as any).summaryIndexRollingDeltaEnabled === true);
               fillMissing_ACU('summaryIndexRollingDeltaFoldThreshold', (defaultVectorMemoryConfig_ACU as any).summaryIndexRollingDeltaFoldThreshold || 15);
               fillMissing_ACU('hybridRetrievalEnabled', (defaultVectorMemoryConfig_ACU as any).hybridRetrievalEnabled !== false);

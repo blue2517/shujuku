@@ -27,6 +27,13 @@ import { preloadSummaryVectorIndexCacheForCurrentChat_ACU } from '../../service/
 import { restoreSummaryVectorIndexFlushQueueForCurrentChat_ACU } from '../../service/vector/summary-vector-index-flush-queue';
 import { topLevelWindow_ACU } from '../../shared/env';
 import { logAutoFillSkip_ACU } from '../../shared/trigger-diagnostics';
+import {
+  applyDynamicContextWindowBeforeGeneration_ACU,
+  armPromptOnlyDynamicContextWindowMask_ACU,
+  disarmPromptOnlyDynamicContextWindowMask_ACU,
+  shouldRunDynamicContextWindowForGeneration_ACU,
+  touchDynamicContextWindowActivity_ACU,
+} from '../../service/runtime/dynamic-context-window';
 
 // [从 state-manager.ts 搬入 presentation 层] 安装发送意图捕捉钩子（DOM 事件绑定）
 async function ensureInitialSeedCheckpointBeforeGeneration_ACU(reason: string, { allowPendingFirstUserMessage = true } = {}) {
@@ -158,6 +165,9 @@ export   function mainInitialize_ACU() {
         }
         
         SillyTavern_API_ACU.eventSource.on(SillyTavern_API_ACU.eventTypes.CHAT_CHANGED, async (chatFileName: string) => {
+          try {
+            disarmPromptOnlyDynamicContextWindowMask_ACU('chat_changed');
+          } catch (_) {}
           logDebug_ACU(`ACU CHAT_CHANGED event: ${chatFileName}`);
 
           const hasValidChatFileName_ACU = isValidChatFileName_ACU(chatFileName);
@@ -199,6 +209,19 @@ export   function mainInitialize_ACU() {
                 const userInputForInitialSeed = String(options.user_input || options.prompt || getSendTextareaValue_ACU() || '').trim();
                 if (userInputForInitialSeed) {
                   await ensureInitialSeedCheckpointBeforeGeneration_ACU('tavernhelper_generate_before_ai', { allowPendingFirstUserMessage: true });
+                }
+
+                if (shouldRunDynamicContextWindowForGeneration_ACU('tavernhelper', { quiet_prompt: options.quiet_prompt, automatic_trigger: options.automatic_trigger }, false)) {
+                  try {
+                    await applyDynamicContextWindowBeforeGeneration_ACU({
+                      type: 'tavernhelper',
+                      params: options,
+                      dryRun: false,
+                      source: 'tavernhelper',
+                    });
+                  } catch (error) {
+                    logWarn_ACU('[动态上下文窗口] TavernHelper.generate 发送前收缩失败，继续原始生成:', error);
+                  }
                 }
 
                 if (shouldProcessSummaryVectorIndexForGeneration_ACU('tavernhelper', { quiet_prompt: options.quiet_prompt, automatic_trigger: options.automatic_trigger }, false)) {
@@ -359,12 +382,16 @@ export   function mainInitialize_ACU() {
         if (SillyTavern_API_ACU.eventTypes.GENERATION_STOPPED) {
           SillyTavern_API_ACU.eventSource.on(SillyTavern_API_ACU.eventTypes.GENERATION_STOPPED, () => {
             try {
+              disarmPromptOnlyDynamicContextWindowMask_ACU('generation_stopped');
               discardLatestGenerationContext_ACU();
             } catch (e) {}
           });
         }
         if (SillyTavern_API_ACU.eventTypes.GENERATION_ENDED) {
             const onGenerationEnded = (message_id: any) => {
+                try {
+                  disarmPromptOnlyDynamicContextWindowMask_ACU('generation_ended');
+                } catch (_) {}
                 logDebug_ACU(`ACU GENERATION_ENDED event for message_id: ${message_id}`);
                 // [触发修复] 原子捕获完整意图快照：事件参数只作为锚点，不承诺是 AI 数组下标。
                 // makeFirst 可能早于宿主把本轮 AI 回复追加进 chat，因此必须记录捕获时边界，
@@ -386,6 +413,9 @@ export   function mainInitialize_ACU() {
                   }
                   : undefined;
                 if (shouldProcessAutoTableUpdateForGenerationEnded_ACU()) {
+                  try {
+                    touchDynamicContextWindowActivity_ACU();
+                  } catch (_) {}
                   handleNewMessageDebounced_ACU('GENERATION_ENDED', autoFillIntent);
                 } else {
                   logDebug_ACU('ACU: Skip auto table update due to quiet/background generation.');
@@ -415,6 +445,18 @@ export   function mainInitialize_ACU() {
         if (SillyTavern_API_ACU.eventTypes.GENERATION_AFTER_COMMANDS) {
           SillyTavern_API_ACU.eventSource.on(SillyTavern_API_ACU.eventTypes.GENERATION_AFTER_COMMANDS, async (type: any, params: any, dryRun: any) => {
             // 前置过滤（纯 UI/宿主层判断）
+            if (!params?._acu_dynamic_window_processed && shouldRunDynamicContextWindowForGeneration_ACU(type, params, dryRun)) {
+              try {
+                await applyDynamicContextWindowBeforeGeneration_ACU({
+                  type,
+                  params,
+                  dryRun,
+                  source: 'generation_after_commands',
+                });
+              } catch (error) {
+                logWarn_ACU('[动态上下文窗口] GENERATION_AFTER_COMMANDS 发送前收缩失败，继续原始生成:', error);
+              }
+            }
             if (params?._qrf_processed_by_hook) return;
             const shouldProcessSummaryVectorIndex = shouldProcessSummaryVectorIndexForGeneration_ACU(type, params, dryRun);
             const shouldProcessPlot = shouldProcessPlotForGeneration_ACU(type, params, dryRun);
@@ -468,6 +510,9 @@ export   function mainInitialize_ACU() {
               // 策略1匹配，根据结果做 UI 操作
               switch (s1.action) {
                 case 'aborted':
+                  if (params && typeof params === 'object') {
+                    params._acu_plot_aborted = true;
+                  }
                   if (s1.manual) {
                     // 停止生成
                     try {
@@ -512,6 +557,9 @@ export   function mainInitialize_ACU() {
 
             switch (s2.action) {
               case 'aborted':
+                if (params && typeof params === 'object') {
+                  params._acu_plot_aborted = true;
+                }
                 if (s2.manual) {
                   try {
                     if (SillyTavern_API_ACU && typeof SillyTavern_API_ACU.stopGeneration === 'function') SillyTavern_API_ACU.stopGeneration();
@@ -530,6 +578,34 @@ export   function mainInitialize_ACU() {
             generationGate_ACU.lastUserSendIntentAt = 0;
           });
         }
+
+        // [动态上下文窗口] 在 GENERATION_AFTER_COMMANDS 末尾临时屏蔽超限旧楼层（仅内存态），
+        // 并在酒馆组装完提示词后立即恢复，确保界面 UI 不隐藏任何楼层。
+        if (SillyTavern_API_ACU.eventTypes.GENERATION_AFTER_COMMANDS) {
+          SillyTavern_API_ACU.eventSource.on(SillyTavern_API_ACU.eventTypes.GENERATION_AFTER_COMMANDS, (type: any, params: any, dryRun: any) => {
+            try {
+              armPromptOnlyDynamicContextWindowMask_ACU({ type, params, dryRun });
+            } catch (error) {
+              logWarn_ACU('[动态上下文窗口] 挂载提示词屏蔽失败:', error);
+            }
+          });
+        }
+
+        const promptMaskDisarmEvents: Array<[string, string]> = [
+          ['GENERATE_BEFORE_COMBINE_PROMPTS', 'generate_before_combine_prompts'],
+          ['CHAT_COMPLETION_PROMPT_READY', 'chat_completion_prompt_ready'],
+          ['GENERATE_AFTER_DATA', 'generate_after_data'],
+        ];
+        promptMaskDisarmEvents.forEach(([eventKey, fallbackName]) => {
+          const eventName = (SillyTavern_API_ACU?.eventTypes as any)?.[eventKey] || fallbackName;
+          if (eventName && typeof SillyTavern_API_ACU?.eventSource?.on === 'function') {
+            SillyTavern_API_ACU.eventSource.on(eventName, () => {
+              try {
+                disarmPromptOnlyDynamicContextWindowMask_ACU(fallbackName);
+              } catch (_) {}
+            });
+          }
+        });
         const chatModificationEvents = ['MESSAGE_DELETED', 'MESSAGE_SWIPED'] as const;
         chatModificationEvents.forEach(evName => {
             if (SillyTavern_API_ACU.eventTypes[evName as keyof typeof SillyTavern_API_ACU.eventTypes]) {

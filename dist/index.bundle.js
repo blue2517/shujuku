@@ -4075,6 +4075,11 @@ $CONTENT
         summaryPromptGroupId: 'remote-memory-archive-default',
         archiveWithoutSummary: false,
         recentFixedExcludeCount: 5,
+        recentFixedExcludeExpression: '',
+        dynamicContextWindowEnabled: false,
+        dynamicContextWindowMaxAiRounds: 15,
+        dynamicContextWindowKeepAiRounds: 5,
+        dynamicContextWindowIdleShrinkMinutes: 120,
         summaryIndexVectorColumns: [],
         summaryIndexPlotInjectColumns: [],
         keywordGenerationEnabled: true,
@@ -4493,6 +4498,16 @@ $CONTENT
             return;
         }
         await SillyTavern_API_ACU.saveChat();
+    }
+    /**
+     * 触发聊天 metadata 保存到宿主平台（仅持久化元数据，不触碰聊天消息 UI/is_system）。
+     */
+    async function saveChatMetadataToHost_ACU() {
+        if (typeof SillyTavern_API_ACU?.saveMetadata !== 'function') {
+            logWarn_ACU('[ChatGateway] saveMetadata 不可用，跳过保存');
+            return;
+        }
+        await SillyTavern_API_ACU.saveMetadata();
     }
     /**
      * 执行必须真实提交到宿主的聊天保存。
@@ -68437,5217 +68452,300 @@ $CONTENT
         latestRecallSnapshot_ACU = null;
     }
 
-    /**
-     * service/runtime/plot-runtime/plot-tag-utils.ts
-     * 剧情推进 — 模板变量隔离/渲染 + XML 标签提取/占位符 + task 结果排序/聚合/构建
-     * 从 helpers-plot-runtime.ts 拆出（L222-L531）
-     */
-    function getNormalizedPlotMessageRole_ACU(role) {
-        const ru = String(role || '').toUpperCase();
-        if (ru === 'AI' || ru === 'ASSISTANT')
-            return 'assistant';
-        if (ru === 'SYSTEM')
-            return 'system';
-        if (ru === 'USER')
-            return 'user';
-        return String(role || 'user').toLowerCase();
-    }
-    async function tryRenderPlotTemplateWithEjs_ACU(content) {
-        if (!content)
-            return '';
-        if (window.EjsTemplate && typeof window.EjsTemplate.evalTemplate === 'function') {
-            try {
-                const context = await window.EjsTemplate.prepareContext();
-                if (typeof window.Mvu !== 'undefined' && window.Mvu.getMvuData) {
-                    try {
-                        const mvuObj = window.Mvu.getMvuData({ type: 'message', message_id: 'latest' });
-                        if (mvuObj && mvuObj.stat_data) {
-                            context.mvu = mvuObj.stat_data;
-                        }
-                    }
-                    catch (e) {
-                        logWarn_ACU('[剧情推进] 获取 MVU 数据失败:', e);
-                    }
-                }
-                return await window.EjsTemplate.evalTemplate(content, context);
-            }
-            catch (e) {
-                logWarn_ACU('[剧情推进] 提示词模板渲染失败，将使用原始文本:', e);
-                return content;
-            }
-        }
-        return content;
-    }
-    function clonePlotTemplateVariableMap_ACU(store) {
-        return store && typeof store === 'object' ? { ...store } : {};
-    }
-    function capturePlotTemplateVariables_ACU() {
-        const stores = getTemplateVariableStores_ACU();
-        return {
-            randomVariables: clonePlotTemplateVariableMap_ACU(stores.randomVariables_ACU),
-            calcVariables: clonePlotTemplateVariableMap_ACU(stores.calcVariables_ACU),
-            maxVariables: clonePlotTemplateVariableMap_ACU(stores.maxVariables_ACU),
-            minVariables: clonePlotTemplateVariableMap_ACU(stores.minVariables_ACU),
-        };
-    }
-    function restorePlotTemplateVariables_ACU(snapshot) {
-        setTemplateVariableStores_ACU({
-            randomVariables_ACU: clonePlotTemplateVariableMap_ACU(snapshot?.randomVariables),
-            calcVariables_ACU: clonePlotTemplateVariableMap_ACU(snapshot?.calcVariables),
-            maxVariables_ACU: clonePlotTemplateVariableMap_ACU(snapshot?.maxVariables),
-            minVariables_ACU: clonePlotTemplateVariableMap_ACU(snapshot?.minVariables),
-        });
-    }
-    function runWithIsolatedPlotTemplateVariables_ACU(callback) {
-        const previousSnapshot = capturePlotTemplateVariables_ACU();
-        restorePlotTemplateVariables_ACU(null);
-        try {
-            return callback();
-        }
-        finally {
-            restorePlotTemplateVariables_ACU(previousSnapshot);
-        }
-    }
-    function renderPlotTaskContentWithIsolatedVariables_ACU(content, sharedContext) {
-        const contextForCalc = { allTablesJson: sharedContext.allTablesJson };
-        const contextForIf = {
-            seedContent: sharedContext.seedContentForConditional,
-            allTablesJson: sharedContext.allTablesJson,
-            plotContent: sharedContext.taskPlotContent || sharedContext.lastPlotContent || '',
-        };
-        return runWithIsolatedPlotTemplateVariables_ACU(() => {
-            let renderedContent = content;
-            renderedContent = parseRandomTags_ACU(renderedContent);
-            renderedContent = replaceRandomVariables_ACU(renderedContent);
-            renderedContent = parseCalcTags_ACU(renderedContent, contextForCalc);
-            renderedContent = parseMaxTags_ACU(renderedContent, contextForCalc);
-            renderedContent = parseMinTags_ACU(renderedContent, contextForCalc);
-            renderedContent = replaceCalcVariables_ACU(renderedContent);
-            renderedContent = replaceMaxVariables_ACU(renderedContent);
-            renderedContent = replaceMinVariables_ACU(renderedContent);
-            // [P4] {[db...]}/{[sql...]} 值替换（SQLite 模式下，在 <if> 之前执行）
-            renderedContent = replaceDbSqlVariables(renderedContent);
-            return parseIfBlockRecursive_ACU(renderedContent, contextForIf, 0);
-        });
-    }
-    // ═══ XML 标签提取与占位符 ═══
-    function extractLastTagContent_ACU(text, rawTagName) {
-        if (!text || !rawTagName)
-            return null;
-        const tagName = String(rawTagName).trim();
-        if (!tagName)
-            return null;
-        const sanitized = stripAngleBracketsInsideThinkingBlocks_ACU(String(text));
-        const lower = sanitized.toLowerCase();
-        const open = `<${tagName.toLowerCase()}>`;
-        const close = `</${tagName.toLowerCase()}>`;
-        const closeIdx = lower.lastIndexOf(close);
-        if (closeIdx === -1)
-            return null;
-        const openIdx = lower.lastIndexOf(open, closeIdx);
-        if (openIdx === -1)
-            return null;
-        const contentStart = openIdx + open.length;
-        return sanitized.slice(contentStart, closeIdx);
-    }
-    function extractPlotTagsFromResponse_ACU(text, extractTags, extractInjectTags = '') {
-        const injectTagNames = String(extractInjectTags || '')
-            .split(',')
-            .map((tag) => tag.trim())
-            .filter(Boolean);
-        const normalTagNames = String(extractTags || '')
-            .split(',')
-            .map((tag) => tag.trim())
-            .filter(Boolean);
-        // 构建注入标签集合（优先级高）
-        const injectTagNameSet = new Set(injectTagNames.map((t) => t.toLowerCase()));
-        const extractedTags = {};
-        const injectedFragments = [];
-        // 新增：注入标签专用集合（不参与尾追加）
-        const injectOnlyTags = {};
-        const injectOnlyFragments = [];
-        // 标记哪些 tagName 来自 extractInjectTags
-        const injectOnlyTagNames = [];
-        // 先提取 extractInjectTags 的标签
-        injectTagNames.forEach((tagName) => {
-            const content = extractLastTagContent_ACU(text, tagName);
-            if (content !== null) {
-                injectOnlyTags[tagName] = content;
-                injectOnlyFragments.push(`<${tagName}>${content}</${tagName}>`);
-                injectOnlyTagNames.push(tagName);
-                // 同时放入 extractedTags 以支持跨任务传递和占位替换
-                extractedTags[tagName] = content;
-                injectedFragments.push(`<${tagName}>${content}</${tagName}>`);
-            }
-        });
-        // 再提取 extractTags 的标签（同名标签被 extractInjectTags 覆盖，不重复提取）
-        normalTagNames.forEach((tagName) => {
-            if (injectTagNameSet.has(tagName.toLowerCase())) {
-                // 同名标签已被 extractInjectTags 处理，跳过
-                return;
-            }
-            const content = extractLastTagContent_ACU(text, tagName);
-            if (content !== null) {
-                extractedTags[tagName] = content;
-                injectedFragments.push(`<${tagName}>${content}</${tagName}>`);
-            }
-        });
-        return {
-            tagNames: [...injectTagNames, ...normalTagNames],
-            extractedTags,
-            injectedFragments,
-            injectOnlyTags,
-            injectOnlyFragments,
-            injectOnlyTagNames,
-        };
-    }
-    function extractAllTagContents_ACU(text, rawTagName) {
-        if (!text || !rawTagName)
-            return [];
-        const tagName = String(rawTagName).trim();
-        if (!tagName)
-            return [];
-        const source = stripAngleBracketsInsideThinkingBlocks_ACU(String(text));
-        const lower = source.toLowerCase();
-        const open = `<${tagName.toLowerCase()}>`;
-        const close = `</${tagName.toLowerCase()}>`;
-        const contents = [];
-        let searchIndex = 0;
-        while (searchIndex < lower.length) {
-            const openIdx = lower.indexOf(open, searchIndex);
-            if (openIdx === -1)
-                break;
-            const contentStart = openIdx + open.length;
-            const closeIdx = lower.indexOf(close, contentStart);
-            if (closeIdx === -1)
-                break;
-            contents.push(source.slice(contentStart, closeIdx));
-            searchIndex = closeIdx + close.length;
-        }
-        return contents;
-    }
-    // 透传给外部 fetch 拦截器（如防截断脚本的 {{no_tool}}）或宿主的占位符，不得被剧情标签替换器吞掉或改写为 XML 空标签。
-    const RESERVED_PLOT_PASSTHROUGH_PLACEHOLDERS_ACU = new Set(['no_tool']);
-    function isReservedPlotPassthroughPlaceholder_ACU(tagName) {
-        return RESERVED_PLOT_PASSTHROUGH_PLACEHOLDERS_ACU.has(String(tagName || '').trim().toLowerCase());
-    }
-    function getPlotPlaceholderTagNames_ACU(text) {
-        const placeholderPattern = /\{\{(\w+)\}\}/g;
-        const names = [];
-        let match;
-        while ((match = placeholderPattern.exec(String(text || ''))) !== null) {
-            const tagName = String(match[1] || '').trim();
-            if (tagName && !isReservedPlotPassthroughPlaceholder_ACU(tagName))
-                names.push(tagName);
-        }
-        return [...new Set(names)];
-    }
-    function buildPlotTagMapFromText_ACU(text, requestedTagNames = null) {
-        const sourceText = stripAngleBracketsInsideThinkingBlocks_ACU(String(text || ''));
-        const tagMap = new Map();
-        if (!sourceText.trim())
-            return tagMap;
-        if (Array.isArray(requestedTagNames) && requestedTagNames.length > 0) {
-            [...new Set(requestedTagNames.map((tagName) => String(tagName || '').trim()).filter(Boolean))].forEach((tagName) => {
-                const contents = extractAllTagContents_ACU(sourceText, tagName);
-                if (contents.length > 0) {
-                    tagMap.set(tagName, contents);
-                }
-            });
-            return tagMap;
-        }
-        const tagPattern = /<(\w+)>([\s\S]*?)<\/\1>/g;
-        let match;
-        while ((match = tagPattern.exec(sourceText)) !== null) {
-            const tagName = String(match[1] || '').trim();
-            if (!tagName)
-                continue;
-            if (!tagMap.has(tagName))
-                tagMap.set(tagName, []);
-            tagMap.get(tagName).push(match[2] ?? '');
-        }
-        return tagMap;
-    }
-    function buildPlotTagBlock_ACU(tagName, contents) {
-        const normalizedTagName = String(tagName || '').trim();
-        if (!normalizedTagName)
-            return '';
-        const normalizedContents = (Array.isArray(contents) ? contents : [contents]).map((content) => content ?? '');
-        if (!normalizedContents.length)
-            return '';
-        return `<${normalizedTagName}>${normalizedContents.join('\n\n')}</${normalizedTagName}>`;
-    }
-    function hasMeaningfulTagContents_ACU(contents) {
-        if (Array.isArray(contents)) {
-            return contents.some((content) => String(content ?? '').trim() !== '');
-        }
-        return String(contents ?? '').trim() !== '';
-    }
-    function getPlotTagMapValue_ACU(tagSourceMap, rawTagName) {
-        const normalizedTagName = String(rawTagName || '').trim();
-        if (!(tagSourceMap instanceof Map) || !normalizedTagName) {
-            return { found: false, value: undefined, actualTagName: '' };
-        }
-        if (tagSourceMap.has(normalizedTagName)) {
-            return {
-                found: true,
-                value: tagSourceMap.get(normalizedTagName),
-                actualTagName: normalizedTagName,
-            };
-        }
-        const loweredTagName = normalizedTagName.toLowerCase();
-        for (const [candidateTagName, candidateValue] of tagSourceMap.entries()) {
-            if (String(candidateTagName || '').trim().toLowerCase() === loweredTagName) {
-                return {
-                    found: true,
-                    value: candidateValue,
-                    actualTagName: String(candidateTagName || '').trim(),
-                };
-            }
-        }
-        return { found: false, value: undefined, actualTagName: '' };
-    }
-    function resolvePlotTagValueWithFallback_ACU(primaryTagMap, fallbackTagMap, rawTagName) {
-        const primaryValue = getPlotTagMapValue_ACU(primaryTagMap, rawTagName);
-        if (primaryValue.found && hasMeaningfulTagContents_ACU(primaryValue.value)) {
-            return primaryValue;
-        }
-        return getPlotTagMapValue_ACU(fallbackTagMap, rawTagName);
-    }
-    function replacePlotTagPlaceholders_ACU(text, tagSourceMap, fallbackTagSourceMap = new Map()) {
-        const sourceText = String(text || '');
-        if (!sourceText)
-            return '';
-        const placeholderPattern = /\{\{(\w+)\}\}/g;
-        return sourceText.replace(placeholderPattern, (placeholder, tagName) => {
-            if (isReservedPlotPassthroughPlaceholder_ACU(tagName))
-                return placeholder;
-            const resolvedValue = resolvePlotTagValueWithFallback_ACU(tagSourceMap, fallbackTagSourceMap, tagName);
-            return buildPlotTagBlock_ACU(tagName, resolvedValue.value);
-        });
-    }
-    // ═══ 任务级世界书触发文本构造 ═══
-    /**
-     * 基于当前任务 prompt 中实际使用的 {{tag}} 占位符，提取对应标签文本，
-     * 拼接为变量世界书的触发扫描文本。
-     *
-     * 标签内容来源优先级：
-     * 1. 若提供了 relayTagMap（本轮先前阶段的聚合结果），优先从中取标签内容
-     * 2. 否则从 plotContent（上轮剧情历史）中按 tagName 提取 XML 标签内容
-     *
-     * 这保证世界书触发依据与 renderPlotTaskMessages_ACU 中的 {{tag}} 注入来源一致：
-     * - 第一阶段（useHistoryRelay=true）：relayTagMap 为空，走 plotContent（上一轮历史）
-     * - 后续阶段（useHistoryRelay=false）：relayTagMap 含本轮先前阶段结果，从中取标签
-     *
-     * @param taskPromptGroup - 当前任务的 promptGroup（数组，每项有 content 字段）
-     * @param plotContent - 上轮剧情历史内容（lastPlotContent）
-     * @param relayTagMap - 本轮先前阶段的聚合标签结果（Map<string, string[]>），可选
-     * @returns 拼接后的世界书触发文本；无匹配标签时返回空字符串
-     */
-    function buildTaskWorldbookTriggerText_ACU(taskPromptGroup, plotContent, relayTagMap, fallbackTagMap) {
-        const messages = Array.isArray(taskPromptGroup) ? taskPromptGroup : [];
-        const sourcePlotContent = String(plotContent || '');
-        if (!messages.length)
-            return '';
-        // 1. 从所有 prompt segment 中汇总 {{tag}} 名称
-        const allTagNames = [];
-        const seenTagNames = new Set();
-        for (const seg of messages) {
-            if (!seg || typeof seg.content !== 'string')
-                continue;
-            const names = getPlotPlaceholderTagNames_ACU(seg.content);
-            for (const name of names) {
-                if (!seenTagNames.has(name)) {
-                    seenTagNames.add(name);
-                    allTagNames.push(name);
-                }
-            }
-        }
-        if (!allTagNames.length)
-            return '';
-        // 2. 确定标签内容来源：优先使用 relayTagMap（本轮先前阶段结果），
-        //    否则从上轮剧情历史文本中提取
-        const blocks = [];
-        const historyTagMap = fallbackTagMap instanceof Map
-            ? fallbackTagMap
-            : buildPlotTagMapFromText_ACU(sourcePlotContent, allTagNames);
-        for (const tagName of allTagNames) {
-            const resolvedValue = resolvePlotTagValueWithFallback_ACU(relayTagMap instanceof Map ? relayTagMap : new Map(), historyTagMap, tagName);
-            if (!resolvedValue.found || !hasMeaningfulTagContents_ACU(resolvedValue.value))
-                continue;
-            const block = buildPlotTagBlock_ACU(tagName, resolvedValue.value);
-            if (block)
-                blocks.push(block);
-        }
-        return blocks.join('\n');
-    }
-    // ═══ Task 结果排序/聚合/构建 ═══
-    function sortPlotTaskResults_ACU(results) {
-        return (Array.isArray(results) ? [...results] : [])
-            .filter(Boolean)
-            .sort((a, b) => (normalizePositiveInteger_ACU$1(a?.stage, 1) - normalizePositiveInteger_ACU$1(b?.stage, 1)) || ((a?.order ?? 0) - (b?.order ?? 0)));
-    }
-    function aggregatePlotTaskTags_ACU(taskResults) {
-        const aggregated = new Map();
-        // 新增：记录哪些 tagName 来自 extractInjectTags（不参与尾追加）
-        const injectOnlyTagNames = new Set();
-        const sortedResults = sortPlotTaskResults_ACU(taskResults);
-        sortedResults.forEach((result) => {
-            if (!result?.success || !result.extractedTags || typeof result.extractedTags !== 'object')
-                return;
-            Object.entries(result.extractedTags).forEach(([tagName, content]) => {
-                if (!aggregated.has(tagName))
-                    aggregated.set(tagName, []);
-                aggregated.get(tagName).push(content ?? '');
-            });
-            // 收集 injectOnly 标签名
-            if (Array.isArray(result.injectOnlyTagNames)) {
-                result.injectOnlyTagNames.forEach((name) => injectOnlyTagNames.add(name));
-            }
-        });
-        return { aggregated, injectOnlyTagNames };
-    }
-    function buildAggregatedPlotTagBlocks_ACU(aggregatedTags) {
-        if (!(aggregatedTags instanceof Map) || aggregatedTags.size === 0)
-            return '';
-        const blocks = [];
-        aggregatedTags.forEach((contents, tagName) => {
-            const block = buildPlotTagBlock_ACU(tagName, contents);
-            if (block)
-                blocks.push(block);
-        });
-        return blocks.join('\n\n');
-    }
-    function buildPlotRawFallbackText_ACU(taskResults) {
-        const successfulResults = sortPlotTaskResults_ACU(taskResults)
-            .filter(result => result?.success && typeof result.rawResponse === 'string' && result.rawResponse.trim());
-        if (successfulResults.length === 0)
-            return '';
-        if (successfulResults.length === 1) {
-            return successfulResults[0].rawResponse.trim();
-        }
-        return successfulResults
-            .map(result => `【剧情任务：${result.taskName || result.taskId || '未命名任务'}】\n${result.rawResponse.trim()}`)
-            .join('\n\n');
-    }
-    function buildPlotSaveContentFromTaskResults_ACU(taskResults) {
-        return buildPlotRawFallbackText_ACU(taskResults);
-    }
-    function collectDirectivePlaceholderNames_ACU(directive) {
-        const placeholderPattern = /\{\{(\w+)\}\}/g;
-        const names = [];
-        let match;
-        while ((match = placeholderPattern.exec(directive)) !== null) {
-            if (!isReservedPlotPassthroughPlaceholder_ACU(match[1])) {
-                names.push(match[1]);
-            }
-        }
-        return names;
-    }
-    function replaceDirectivePlaceholders_ACU(directive, aggregatedTags, matchedTags) {
-        let hasInjectedTag = false;
-        const placeholderPattern = /\{\{(\w+)\}\}/g;
-        const rendered = directive.replace(placeholderPattern, (placeholder, tagName) => {
-            if (isReservedPlotPassthroughPlaceholder_ACU(tagName))
-                return placeholder;
-            if (!(aggregatedTags instanceof Map) || aggregatedTags.size === 0)
-                return '';
-            const resolvedValue = getPlotTagMapValue_ACU(aggregatedTags, tagName);
-            matchedTags.add(String(tagName || '').toLowerCase());
-            if (resolvedValue.found) {
-                matchedTags.add(String(resolvedValue.actualTagName || '').toLowerCase());
-            }
-            const contents = resolvedValue.value;
-            if (hasMeaningfulTagContents_ACU(contents)) {
-                hasInjectedTag = true;
-                return buildPlotTagBlock_ACU(tagName, contents);
-            }
-            return '';
-        });
-        return { rendered, hasInjectedTag };
-    }
-    function collectUnusedTagBlocks_ACU(aggregatedTags, matchedTags, injectOnlyTagNamesLower) {
-        if (!(aggregatedTags instanceof Map) || aggregatedTags.size === 0)
-            return '';
-        const unusedTagBlocks = [];
-        aggregatedTags.forEach((contents, tagName) => {
-            const loweredTagName = String(tagName || '').toLowerCase();
-            if (matchedTags.has(loweredTagName))
-                return;
-            // injectOnly 标签（extractInjectTags 提取的）即使未使用也不追加到末尾
-            if (injectOnlyTagNamesLower.has(loweredTagName))
-                return;
-            if (!hasMeaningfulTagContents_ACU(contents))
-                return;
-            const block = buildPlotTagBlock_ACU(tagName, contents);
-            if (block)
-                unusedTagBlocks.push(block);
-        });
-        return unusedTagBlocks.join('\n\n').trim();
-    }
-    function buildFinalPlotInjectionMessage_ACU(finalSystemDirectiveContent, taskResults, aggregatedTags, injectOnlyTagNames = new Set(), finalCodeInjectionDirectiveContent = '') {
-        const defaultDirective = '[SYSTEM_DIRECTIVE: You are a storyteller. The following <plot> block is your absolute script for this turn. You MUST follow the <directive> within it to generate the story.]';
-        const baseDirective = String(finalSystemDirectiveContent || '').trim() || defaultDirective;
-        const codeDirective = String(finalCodeInjectionDirectiveContent || '').trim();
-        const rawFallbackText = buildPlotRawFallbackText_ACU(taskResults);
-        const hasAggregatedTags = aggregatedTags instanceof Map && aggregatedTags.size > 0;
-        const matchedTags = new Set();
-        const injectOnlyTagNamesLower = new Set(Array.from(injectOnlyTagNames).map((name) => String(name || '').toLowerCase()));
-        const basePlaceholders = collectDirectivePlaceholderNames_ACU(baseDirective);
-        const userSection = basePlaceholders.length > 0
-            ? replaceDirectivePlaceholders_ACU(baseDirective, aggregatedTags, matchedTags).rendered.trim()
-            : baseDirective;
-        if (!codeDirective) {
-            const trailingContent = hasAggregatedTags
-                ? collectUnusedTagBlocks_ACU(aggregatedTags, matchedTags, injectOnlyTagNamesLower)
-                : rawFallbackText;
-            return [userSection, trailingContent].filter(Boolean).join('\n');
-        }
-        const codePlaceholders = collectDirectivePlaceholderNames_ACU(codeDirective);
-        let codeSection = '';
-        let trailingContent = '';
-        if (hasAggregatedTags) {
-            if (codePlaceholders.length > 0) {
-                const codeResult = replaceDirectivePlaceholders_ACU(codeDirective, aggregatedTags, matchedTags);
-                if (codeResult.hasInjectedTag) {
-                    codeSection = codeResult.rendered.trim();
-                }
-            }
-            trailingContent = collectUnusedTagBlocks_ACU(aggregatedTags, matchedTags, injectOnlyTagNamesLower);
-            if (codePlaceholders.length === 0 && trailingContent) {
-                codeSection = codeDirective;
-            }
-        }
-        else if (rawFallbackText) {
-            if (codePlaceholders.length === 0) {
-                codeSection = codeDirective;
-            }
-            trailingContent = rawFallbackText;
-        }
-        const codeBlock = [codeSection, trailingContent].filter(Boolean).join('\n');
-        return [userSection, codeBlock].filter(Boolean).join('\n\n');
-    }
-
-    function normalizeId_ACU(value) {
-        return String(value || '').trim();
-    }
-    function refKey_ACU(bookName, uid) {
-        return `${bookName}\u0000${String(uid)}`;
-    }
-    function getMessageText_ACU(message) {
-        if (!message)
-            return '';
-        return String(message.mes ?? message.message ?? message.content ?? '').trim();
-    }
-    function getMessageSpeaker_ACU(message, fallback) {
-        const name = String(message?.name || '').trim();
-        return name || fallback;
-    }
-    function getPlotTextFromMessage_ACU(message) {
-        if (!message)
-            return '';
-        const directPlot = typeof message.qrf_plot === 'string' ? message.qrf_plot.trim() : '';
-        if (directPlot)
-            return directPlot;
-        const taskPlots = message.qrf_plot_tasks;
-        if (!taskPlots || typeof taskPlots !== 'object' || Array.isArray(taskPlots))
-            return '';
-        return Object.entries(taskPlots)
-            .map(([taskId, content]) => {
-            const text = typeof content === 'string' ? content.trim() : '';
-            return text ? `【${taskId}】\n${text}` : '';
-        })
-            .filter(Boolean)
-            .join('\n\n');
-    }
-    function normalizeMessageArray_ACU(value) {
-        return Array.isArray(value) ? value.filter(item => item && typeof item === 'object') : [];
-    }
-    function resolveAgentContextMessages_ACU(sharedContext, key) {
-        if (sharedContext && Object.prototype.hasOwnProperty.call(sharedContext, key)) {
-            return normalizeMessageArray_ACU(sharedContext[key]);
-        }
-        const fallbackMessages = normalizeMessageArray_ACU(sharedContext?.recentContextMessages);
-        if (fallbackMessages.length > 0)
-            return fallbackMessages;
-        try {
-            return normalizeMessageArray_ACU(getChatArray_ACU());
-        }
-        catch {
-            return [];
-        }
-    }
-    function collectRecentAiLayerPairs_ACU(messages, layerLimit) {
-        const limit = normalizePositiveInteger_ACU$1(layerLimit, 1);
-        const pairs = [];
-        for (let i = messages.length - 1; i >= 0 && pairs.length < limit; i--) {
-            const ai = messages[i];
-            if (!ai || ai.is_user || ai._qrf_from_planning)
-                continue;
-            const previous = i > 0 && messages[i - 1]?.is_user ? messages[i - 1] : undefined;
-            pairs.unshift({ user: previous, ai });
-        }
-        return pairs;
-    }
-    function formatRecentContextByAiLayers_ACU(messages, layerLimit) {
-        const pairs = collectRecentAiLayerPairs_ACU(messages, layerLimit);
-        return pairs
-            .map((pair, index) => {
-            const isLatestLayer = index === pairs.length - 1;
-            const lines = [`【最近上下文 AI层 ${index + 1}】`];
-            if (isLatestLayer) {
-                const userText = getMessageText_ACU(pair.user);
-                if (userText)
-                    lines.push(`${getMessageSpeaker_ACU(pair.user, '用户')}: ${userText}`);
-                const userPlot = getPlotTextFromMessage_ACU(pair.user);
-                if (userPlot)
-                    lines.push(`剧情推进记录: ${userPlot}`);
-            }
-            const aiText = getMessageText_ACU(pair.ai);
-            if (aiText)
-                lines.push(`${getMessageSpeaker_ACU(pair.ai, 'AI')}: ${aiText}`);
-            return lines.join('\n');
-        })
-            .filter(Boolean)
-            .join('\n\n');
-    }
-    function resolveLegacyPreviousPlotPlaceholder_ACU(recentContext, legacyPlotContent) {
-        if (recentContext)
-            return recentContext;
-        return String(legacyPlotContent || '').trim();
-    }
-    function extractJsonObjectText_ACU(text) {
-        const cleaned = String(text || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/```$/i, '').trim();
-        const start = cleaned.indexOf('{');
-        const end = cleaned.lastIndexOf('}');
-        if (start < 0 || end <= start)
-            return null;
-        return cleaned.slice(start, end + 1);
-    }
-    function emptyDecision_ACU(effectiveTasks, fallbackReason) {
-        return {
-            active: false,
-            fallbackReason,
-            taskPlan: [],
-            plotGreenlights: {},
-            finalGenerationGreenlights: [],
-            effectiveTasks,
-        };
-    }
-    function isAgentModeEnabled_ACU(control) {
-        return control.enabled === true && control.mode === 'agent';
-    }
-    function resolveResolvedAgentWorldbookControl_ACU(params) {
-        const direct = params.agentWorldbookControl;
-        if (direct && typeof direct === 'object')
-            return direct;
-        const fromContext = params.sharedContext?.agentWorldbookControl;
-        if (fromContext && typeof fromContext === 'object')
-            return fromContext;
-        const fromPlotSettings = params.plotSettings?.agentWorldbookControl;
-        return fromPlotSettings && typeof fromPlotSettings === 'object' ? fromPlotSettings : null;
-    }
-    function parseAgentDecisionResponse_ACU(responseText) {
-        const jsonText = extractJsonObjectText_ACU(responseText);
-        if (!jsonText)
-            return null;
-        try {
-            return JSON.parse(jsonText);
-        }
-        catch {
-            return null;
-        }
-    }
-    function resolveWorldbookEntryTk_ACU(entry, meta, comment) {
-        const metaTk = Number(meta?.tk);
-        if (Number.isFinite(metaTk) && metaTk > 0)
-            return Math.trunc(metaTk);
-        return estimateTextTk_ACU(entry?.content || comment);
-    }
-    function hasUsableWorldbookSkillMeta_ACU(meta) {
-        return !!meta && (!!String(meta.description || '').trim() || !!String(meta.triggerWhen || '').trim());
-    }
-    function buildFallbackWorldbookSummaryText_ACU(entry, comment, keys) {
-        const normalizedComment = stripWorldbookSkillMetaBlock_ACU(stripAgentTakeoverMetaBlockStrict_ACU(comment)).trim();
-        const name = String(entry?.name || '').trim();
-        const description = normalizedComment || name || keys.join('、') || '未命名世界书条目';
-        const triggerWhen = keys.length > 0
-            ? `关键词：${keys.join('、')}`
-            : '未提供 Skill 元数据；请根据条目名称与上下文判断是否相关';
-        return { description, triggerWhen };
-    }
-    async function collectWorldbookSummariesFromSnapshot_ACU(contextSettings, readContext) {
-        const snapshot = await refreshPlotAgentWorldbookSnapshotFromWorldbooks_ACU(readContext);
-        const summaries = [];
-        const allowedKeys = new Set();
-        for (const [bookName, snapshotEntries] of Object.entries(snapshot.books || {})) {
-            const entries = await getAgentRuntimeLorebookEntries_ACU(bookName, readContext);
-            const list = Array.isArray(snapshotEntries) ? snapshotEntries : [];
-            for (const snapshotEntry of list) {
-                const uid = snapshotEntry?.uid;
-                if (uid === null || uid === undefined || String(uid).trim() === '')
-                    continue;
-                const entry = (entries || []).find(item => String(item?.uid) === String(uid));
-                if (!entry)
-                    continue;
-                const comment = String(entry.comment || entry.name || '');
-                const meta = parseWorldbookSkillMetaFromComment_ACU(comment);
-                const keys = getWorldbookEntryKeywordsForSkillify_ACU(entry);
-                const fallback = hasUsableWorldbookSkillMeta_ACU(meta) ? null : buildFallbackWorldbookSummaryText_ACU(entry, comment, keys);
-                allowedKeys.add(refKey_ACU(bookName, uid));
-                const index = summaries.length + 1;
-                summaries.push({
-                    bookName,
-                    uid,
-                    index,
-                    comment,
-                    keys,
-                    description: meta?.description || fallback?.description || '',
-                    triggerWhen: meta?.triggerWhen || fallback?.triggerWhen || '',
-                    tk: resolveWorldbookEntryTk_ACU(entry, meta, comment),
-                });
-            }
-        }
-        if (allowedKeys.size > 0) {
-            return { summaries, allowedKeys };
-        }
-        const bookNames = await resolveAgentWorldbookScopeBookNames_ACU();
-        const candidates = await collectWorldbookSkillifyCandidates_ACU(bookNames, { maxEntries: contextSettings.decisionWorldbookCandidateLimit });
-        for (const candidate of candidates) {
-            const meta = candidate.existingSkillMeta;
-            if (!hasUsableWorldbookSkillMeta_ACU(meta))
-                continue;
-            allowedKeys.add(refKey_ACU(candidate.bookName, candidate.uid));
-            const index = summaries.length + 1;
-            summaries.push({
-                bookName: candidate.bookName,
-                uid: candidate.uid,
-                index,
-                comment: candidate.comment,
-                keys: candidate.keys,
-                description: meta?.description || '',
-                triggerWhen: meta?.triggerWhen || '',
-                tk: candidate.tk,
-            });
-        }
-        return { summaries, allowedKeys };
-    }
-    function formatWorldbookPromptEntries_ACU(summaries, limit) {
-        return summaries.slice(0, limit).map((summary, index) => ({
-            index: summary.index || index + 1,
-            bookName: summary.bookName,
-            uid: summary.uid,
-            description: summary.description || '',
-            triggerWhen: summary.triggerWhen || '',
-            tk: summary.tk,
-            tokenEstimate: summary.tk,
-            tokenDescription: `预计消耗 ${summary.tk} Token；tk 是兼容字段，与 tokenEstimate 含义相同`,
-        }));
-    }
-    function trimGreenlightReason_ACU(value) {
-        const reason = String(value || '').trim();
-        return reason.length > 120 ? `${reason.slice(0, 120)}…` : reason;
-    }
-    function findWorldbookSummaryByIndex_ACU(index, summaries) {
-        const rawIndex = Number(index);
-        if (!Number.isFinite(rawIndex) || rawIndex <= 0)
-            return null;
-        const normalizedIndex = Math.trunc(rawIndex);
-        return summaries.find(summary => summary.index === normalizedIndex) || summaries[normalizedIndex - 1] || null;
-    }
-    function pushWorldbookRef_ACU(refs, seen, allowedKeys, bookName, uid, reason) {
-        if (!bookName || uid === null || uid === undefined || String(uid).trim() === '')
-            return;
-        const key = refKey_ACU(bookName, uid);
-        if (!allowedKeys.has(key) || seen.has(key))
-            return;
-        seen.add(key);
-        refs.push({ bookName, uid, reason: trimGreenlightReason_ACU(reason) });
-    }
-    function normalizeIndexedWorldbookRefs_ACU(item, summaries, allowedKeys, refs, seen) {
-        if (typeof item === 'number' || typeof item === 'string') {
-            const summary = findWorldbookSummaryByIndex_ACU(item, summaries);
-            if (!summary)
-                return true;
-            pushWorldbookRef_ACU(refs, seen, allowedKeys, summary.bookName, summary.uid, '');
-            return true;
-        }
-        if (!item || typeof item !== 'object')
-            return false;
-        const raw = item;
-        if (Array.isArray(raw.entries)) {
-            for (const index of raw.entries) {
-                const summary = findWorldbookSummaryByIndex_ACU(index, summaries);
-                if (summary)
-                    pushWorldbookRef_ACU(refs, seen, allowedKeys, summary.bookName, summary.uid, raw.reason);
-            }
-            return true;
-        }
-        if (Object.prototype.hasOwnProperty.call(raw, 'index')) {
-            const summary = findWorldbookSummaryByIndex_ACU(raw.index, summaries);
-            if (summary)
-                pushWorldbookRef_ACU(refs, seen, allowedKeys, summary.bookName, summary.uid, raw.reason);
-            return true;
-        }
-        return false;
-    }
-    function normalizeWorldbookRefs_ACU(value, allowedKeys, summaries) {
-        if (!Array.isArray(value))
-            return [];
-        const refs = [];
-        const seen = new Set();
-        for (const item of value) {
-            if (normalizeIndexedWorldbookRefs_ACU(item, summaries, allowedKeys, refs, seen))
-                continue;
-            const bookName = String(item?.bookName || '').trim();
-            const uid = item?.uid;
-            pushWorldbookRef_ACU(refs, seen, allowedKeys, bookName, uid, item?.reason);
-        }
-        return refs;
-    }
-    function applyGreenlightTkBudget_ACU(refs, summaries, maxBudget, maxEntries) {
-        const entryLimit = normalizePositiveInteger_ACU$1(maxEntries, refs.length || 1);
-        const tkLimit = normalizeTkBudgetNumber_ACU(maxBudget, 0);
-        const tkByRef = new Map(summaries.map(summary => [refKey_ACU(summary.bookName, summary.uid), summary.tk]));
-        const selected = [];
-        let usedTk = 0;
-        for (const ref of refs) {
-            if (selected.length >= entryLimit)
-                break;
-            const tk = normalizeTkBudgetNumber_ACU(tkByRef.get(refKey_ACU(ref.bookName, ref.uid)), 0);
-            if (tkLimit > 0 && usedTk + tk > tkLimit)
-                continue;
-            usedTk += tk;
-            selected.push({ bookName: ref.bookName, uid: ref.uid, reason: ref.reason });
-        }
-        return selected;
-    }
-    function shouldSendPlotTaskToAgent_ACU(task) {
-        if (task?.agentControl?.selectable === false)
-            return false;
-        const description = String(task?.description || '').trim();
-        const triggerWhen = String(task?.triggerWhen || '').trim();
-        return !!(description || triggerWhen);
-    }
-    function hasDependencyCycle_ACU(taskIds, tasksById) {
-        const visiting = new Set();
-        const visited = new Set();
-        const visit = (taskId) => {
-            if (visited.has(taskId))
-                return false;
-            if (visiting.has(taskId))
-                return true;
-            visiting.add(taskId);
-            const deps = Array.isArray(tasksById.get(taskId)?.agentControl?.dependsOnTaskIds)
-                ? tasksById.get(taskId).agentControl.dependsOnTaskIds
-                : [];
-            for (const dep of deps) {
-                const depId = normalizeId_ACU(dep);
-                if (taskIds.has(depId) && visit(depId))
-                    return true;
-            }
-            visiting.delete(taskId);
-            visited.add(taskId);
-            return false;
-        };
-        return Array.from(taskIds).some(visit);
-    }
-    function sortEffectiveTasks_ACU(tasks) {
-        return tasks
-            .map((task, index) => ({ task, index }))
-            .sort((left, right) => {
-            const leftStage = normalizePositiveInteger_ACU$1(left.task?.stage, 1);
-            const rightStage = normalizePositiveInteger_ACU$1(right.task?.stage, 1);
-            if (leftStage !== rightStage)
-                return leftStage - rightStage;
-            const leftOrder = normalizeNonNegativeInteger_ACU$1(left.task?.order, 0);
-            const rightOrder = normalizeNonNegativeInteger_ACU$1(right.task?.order, 0);
-            if (leftOrder !== rightOrder)
-                return leftOrder - rightOrder;
-            return left.index - right.index;
-        })
-            .map(item => item.task);
-    }
-    function normalizeTaskPlan_ACU(rawPlan, enabledTasks, userOrderedTasks = []) {
-        const normalizedTasks = enabledTasks.map((task, index) => normalizePlotTask_ACU(task, { index, fallbackTask: task }));
-        const normalizedUserOrderedTasks = userOrderedTasks.map((task, index) => normalizePlotTask_ACU(task, { index, fallbackTask: task }));
-        if (!Array.isArray(rawPlan)) {
-            if (normalizedTasks.length === 0 && normalizedUserOrderedTasks.length > 0) {
-                return { plan: [], effectiveTasks: sortEffectiveTasks_ACU(normalizedUserOrderedTasks) };
-            }
-            if (normalizedTasks.length === 0)
-                return { plan: [], effectiveTasks: [] };
-            return { plan: [], effectiveTasks: enabledTasks, reason: 'missing_task_plan' };
-        }
-        const tasksById = new Map(normalizedTasks.map(task => [String(task.id), task]));
-        const plan = [];
-        const effectiveTasks = [];
-        const selectedIds = new Set();
-        for (const item of rawPlan) {
-            const taskId = normalizeId_ACU(item?.taskId);
-            const sourceTask = tasksById.get(taskId);
-            if (!sourceTask)
-                continue;
-            if (sourceTask.agentControl?.selectable === false) {
-                plan.push({ taskId, run: false, effectiveStage: sourceTask.stage || 1, effectiveOrder: sourceTask.order || 0, mode: String(item?.mode || '').trim(), reason: 'task_not_selectable' });
+    const MAX_EXPRESSION_LENGTH_ACU = 64;
+    const MAX_TOKEN_COUNT_ACU = 64;
+    function tokenizeExpression_ACU(input) {
+        const tokens = [];
+        let i = 0;
+        while (i < input.length) {
+            const ch = input[i];
+            if (/\s/.test(ch)) {
+                i += 1;
                 continue;
             }
-            const run = item?.run !== false;
-            const effectiveStage = normalizePositiveInteger_ACU$1(item?.effectiveStage, sourceTask.stage || 1);
-            const effectiveOrder = normalizeNonNegativeInteger_ACU$1(item?.effectiveOrder, sourceTask.order || 0);
-            plan.push({ taskId, run, effectiveStage, effectiveOrder, mode: String(item?.mode || '').trim(), reason: String(item?.reason || '').trim() });
-            if (run) {
-                selectedIds.add(taskId);
-                effectiveTasks.push({ ...sourceTask, stage: effectiveStage, order: effectiveOrder, __agentEffective: true });
-            }
-        }
-        const effectiveIds = new Set(effectiveTasks.map(task => String(task.id)));
-        for (const task of normalizedUserOrderedTasks) {
-            if (!task.id || effectiveIds.has(String(task.id)))
-                continue;
-            effectiveIds.add(String(task.id));
-            effectiveTasks.push(task);
-        }
-        if (plan.length === 0) {
-            if (effectiveTasks.length > 0)
-                return { plan: [], effectiveTasks: sortEffectiveTasks_ACU(effectiveTasks) };
-            if (normalizedTasks.length === 0)
-                return { plan: [], effectiveTasks: [] };
-            return { plan: [], effectiveTasks: enabledTasks, reason: 'no_valid_task_plan_items' };
-        }
-        if (selectedIds.size > 0 && hasDependencyCycle_ACU(selectedIds, tasksById)) {
-            return { plan: [], effectiveTasks: enabledTasks, reason: 'task_dependency_cycle' };
-        }
-        return { plan, effectiveTasks: sortEffectiveTasks_ACU(effectiveTasks) };
-    }
-    function createAgentDecisionShards_ACU(summaries, candidateLimit, configuredConcurrency, minTkBudget, maxTkBudget) {
-        const candidates = summaries.slice(0, normalizePositiveInteger_ACU$1(candidateLimit, summaries.length || 1));
-        if (candidates.length === 0)
-            return [];
-        const shardCount = Math.min(candidates.length, Math.max(1, Math.min(Number.MAX_SAFE_INTEGER, Math.trunc(Number(configuredConcurrency) || 1))));
-        const entriesPerShard = Math.floor(candidates.length / shardCount);
-        const entryRemainder = candidates.length % shardCount;
-        const totalMinBudget = normalizeTkBudgetNumber_ACU(minTkBudget, 0);
-        const budgetPerShard = Math.floor(totalMinBudget / shardCount);
-        const budgetRemainder = totalMinBudget % shardCount;
-        const totalMaxBudget = normalizeTkBudgetNumber_ACU(maxTkBudget, 0);
-        const maxBudgetPerShard = Math.floor(totalMaxBudget / shardCount);
-        const maxBudgetRemainder = totalMaxBudget % shardCount;
-        const shards = [];
-        let offset = 0;
-        for (let index = 0; index < shardCount; index++) {
-            const size = entriesPerShard + (index < entryRemainder ? 1 : 0);
-            const shardSummaries = candidates.slice(offset, offset + size).map((summary, localIndex) => ({ ...summary, index: localIndex + 1 }));
-            offset += size;
-            shards.push({
-                index,
-                summaries: shardSummaries,
-                allowedKeys: new Set(shardSummaries.map(summary => refKey_ACU(summary.bookName, summary.uid))),
-                minTkBudget: budgetPerShard + (index < budgetRemainder ? 1 : 0),
-                maxTkBudget: maxBudgetPerShard + (index < maxBudgetRemainder ? 1 : 0),
-            });
-        }
-        return shards;
-    }
-    function mergeWorldbookRefs_ACU(groups) {
-        const seen = new Set();
-        const result = [];
-        for (const refs of groups) {
-            for (const ref of refs) {
-                const key = refKey_ACU(ref.bookName, ref.uid);
-                if (seen.has(key))
-                    continue;
-                seen.add(key);
-                result.push(ref);
-            }
-        }
-        return result;
-    }
-    function buildAgentDecisionPrompt_ACU(params) {
-        const taskSummaries = params.enabledTasks.map((task, index) => {
-            const normalized = normalizePlotTask_ACU(task, { index, fallbackTask: task });
-            return {
-                taskId: normalized.id,
-                name: normalized.name,
-                stage: normalized.stage,
-                order: normalized.order,
-                description: normalized.description || '',
-                triggerWhen: normalized.triggerWhen || '',
-                agentControl: normalized.agentControl || {},
-            };
-        }).filter(task => shouldSendPlotTaskToAgent_ACU(task));
-        const control = params.plotSettings?.agentWorldbookControl || {};
-        const recentContextMessages = resolveAgentContextMessages_ACU(params.sharedContext, 'recentContextMessages');
-        const recentContext = formatRecentContextByAiLayers_ACU(recentContextMessages, params.contextSettings.decisionRecentContextCharLimit)
-            || String(params.sharedContext?.seedContentForConditional || '').trim();
-        const previousPlot = resolveLegacyPreviousPlotPlaceholder_ACU(recentContext, params.sharedContext?.lastPlotContent);
-        const placeholders = {
-            'agent.userMessage': params.userMessage || '',
-            'agent.previousPlot': previousPlot,
-            'agent.recentContext': recentContext,
-            'agent.tasksJson': taskSummaries,
-            'agent.worldbookEntriesJson': formatWorldbookPromptEntries_ACU(params.worldbookSummaries, params.contextSettings.decisionWorldbookCandidateLimit),
-            'agent.maxEntriesPerChannelJson': control.maxEntriesPerChannel || {},
-            'agent.greenlightTkBudgetJson': {
-                unit: 'Token',
-                min: params.minTkBudget ?? params.contextSettings.greenlightMinTkBudget,
-                max: params.maxTkBudget ?? params.contextSettings.greenlightMaxTkBudget,
-                selectionRule: '每个通道和每个任务必须优先选择相关条目；相关条目足够时尽可能超过 min；相关条目总 Token 不足 min 时全选相关条目；任何情况下不得超过 max；不得为凑 min 选择无关条目。',
-            },
-            'agent.shard.index': (params.shardIndex ?? 0) + 1,
-            'agent.shard.count': params.shardCount ?? 1,
-            'agent.shard.candidateCount': params.worldbookSummaries.length,
-            'agent.outputSchemaJson': {
-                taskPlan: [{ taskId: '...', run: true, effectiveStage: 1, effectiveOrder: 0, mode: 'sequential', reason: '...' }],
-                plotGreenlights: { taskId: [{ entries: [1, 2], reason: '每个编号一句话说明；也兼容旧 bookName/uid 格式' }] },
-                finalGenerationGreenlights: [{ entries: [1], reason: '一句话说明；也兼容旧 bookName/uid 格式' }],
-                fallbackMode: false,
-                reason: '...',
-            },
-        };
-        const messages = renderAgentPromptSegments_ACU(control.agentDecisionPromptSegments || getDefaultAgentDecisionPromptSegments_ACU(), placeholders, { enableSqlRender: true, promptKind: 'decision' });
-        return messages.length > 0
-            ? messages
-            : renderAgentPromptSegments_ACU(getDefaultAgentDecisionPromptSegments_ACU(), placeholders, { enableSqlRender: true, promptKind: 'decision' });
-    }
-    function normalizePlotGreenlights_ACU(raw, allowedKeys, enabledTaskIds, summaries, maxBudget, maxEntriesPerChannel, applyLimits = true) {
-        const result = {};
-        if (!raw || typeof raw !== 'object' || Array.isArray(raw))
-            return result;
-        for (const [taskIdRaw, refs] of Object.entries(raw)) {
-            const taskId = normalizeId_ACU(taskIdRaw);
-            if (!enabledTaskIds.has(taskId))
-                continue;
-            const resolvedRefs = normalizeWorldbookRefs_ACU(refs, allowedKeys, summaries);
-            const normalizedRefs = applyLimits
-                ? applyGreenlightTkBudget_ACU(resolvedRefs, summaries, maxBudget, maxEntriesPerChannel.plot)
-                : resolvedRefs;
-            if (normalizedRefs.length > 0)
-                result[taskId] = normalizedRefs;
-        }
-        return result;
-    }
-    async function runAgentDecisionShard_ACU(params) {
-        const messages = buildAgentDecisionPrompt_ACU({
-            plotSettings: params.plotSettings,
-            userMessage: params.userMessage,
-            sharedContext: params.sharedContext,
-            enabledTasks: params.enabledTasks,
-            worldbookSummaries: params.shard.summaries,
-            contextSettings: params.contextSettings,
-            minTkBudget: params.shard.minTkBudget,
-            maxTkBudget: params.shard.maxTkBudget,
-            shardIndex: params.shard.index,
-            shardCount: params.shardCount,
-        });
-        let rawResponse = '';
-        let failureReason = 'empty_agent_response';
-        for (let attempt = 1; attempt <= params.maxAiAttempts; attempt++) {
-            try {
-                rawResponse = await callAIWithPreset_ACU(messages, params.presetName);
-            }
-            catch (error) {
-                failureReason = 'agent_request_error';
-                logWarn_ACU(`[Agent决策] 分片 ${params.shard.index + 1}/${params.shardCount} 第 ${attempt}/${params.maxAiAttempts} 次请求失败；候选 ${params.shard.summaries.length} 条：${String(error?.message || 'unknown')}`);
-                continue;
-            }
-            if (!rawResponse) {
-                failureReason = 'empty_agent_response';
-                continue;
-            }
-            const parsed = parseAgentDecisionResponse_ACU(rawResponse);
-            if (parsed && parsed.fallbackMode !== true)
-                return { shard: params.shard, rawResponse, parsed };
-            failureReason = parsed?.reason || 'invalid_agent_response';
-        }
-        throw new Error(`agent_decision_shard_${params.shard.index + 1}_failed:${failureReason}`);
-    }
-    async function runAgentDecisionForPlot_ACU(params) {
-        const originalTasks = Array.isArray(params.enabledTasks) ? params.enabledTasks : [];
-        try {
-            const control = resolveResolvedAgentWorldbookControl_ACU(params);
-            if (!isAgentModeEnabled_ACU(control))
-                return emptyDecision_ACU(originalTasks, 'agent_mode_disabled');
-            const effectivePlotSettings = { ...params.plotSettings, agentWorldbookControl: control };
-            const contextSettings = normalizeAgentContextSettings_ACU(control.contextSettings);
-            const maxAiAttempts = Math.max(1, Math.min(Number.MAX_SAFE_INTEGER, Math.trunc(Number(contextSettings.agentAiMaxRetries) || 1)));
-            const readContext = params.sharedContext?.worldbookReadContext;
-            const { summaries } = await collectWorldbookSummariesFromSnapshot_ACU(contextSettings, readContext);
-            const shards = createAgentDecisionShards_ACU(summaries, contextSettings.decisionWorldbookCandidateLimit, control.agentDecisionConcurrency, contextSettings.greenlightMinTkBudget, contextSettings.greenlightMaxTkBudget);
-            if (shards.length === 0)
-                return emptyDecision_ACU(originalTasks, 'empty_worldbook_scope');
-            const agentDecidableTasks = originalTasks.filter(task => shouldSendPlotTaskToAgent_ACU(normalizePlotTask_ACU(task, { fallbackTask: task })));
-            const userOrderedTasks = originalTasks.filter(task => !shouldSendPlotTaskToAgent_ACU(normalizePlotTask_ACU(task, { fallbackTask: task })) && task?.agentControl?.selectable !== false);
-            const presetName = String(control.agentApiPreset || '').trim();
-            const settled = await Promise.allSettled(shards.map(shard => runAgentDecisionShard_ACU({
-                shard,
-                shardCount: shards.length,
-                plotSettings: effectivePlotSettings,
-                userMessage: params.userMessage,
-                sharedContext: params.sharedContext,
-                enabledTasks: agentDecidableTasks,
-                contextSettings,
-                presetName,
-                maxAiAttempts,
-            })));
-            const successfulShards = settled
-                .filter((result) => result.status === 'fulfilled')
-                .map(result => result.value)
-                .sort((left, right) => left.shard.index - right.shard.index);
-            if (successfulShards.length === 0) {
-                const firstFailure = settled.find((result) => result.status === 'rejected');
-                const reason = String(firstFailure?.reason?.message || 'agent_decision_error').split(':').pop() || 'agent_decision_error';
-                return emptyDecision_ACU(originalTasks, reason);
-            }
-            if (successfulShards.length !== shards.length) {
-                logWarn_ACU(`[Agent决策] 分片部分失败，成功 ${successfulShards.length}/${shards.length}；仅合并成功分片结果。`);
-            }
-            const authority = successfulShards.find(result => result.shard.index === 0);
-            const normalizedPlan = params.requireTaskPlan === false || !authority
-                ? { plan: [], effectiveTasks: originalTasks }
-                : normalizeTaskPlan_ACU(authority.parsed.taskPlan, agentDecidableTasks, userOrderedTasks);
-            if (authority && params.requireTaskPlan !== false && normalizedPlan.reason)
-                return emptyDecision_ACU(originalTasks, normalizedPlan.reason);
-            const effectivePlan = normalizedPlan.reason
-                ? { plan: [], effectiveTasks: originalTasks }
-                : normalizedPlan;
-            const enabledTaskIds = new Set(agentDecidableTasks
-                .map((task, index) => normalizePlotTask_ACU(task, { index, fallbackTask: task }))
-                .filter(task => task.agentControl?.selectable !== false)
-                .map(task => task.id)
-                .filter(Boolean));
-            const maxEntriesPerChannel = control?.maxEntriesPerChannel || {
-                plot: 0,
-                tableFill: 0,
-                finalGeneration: 0,
-            };
-            const plotRefsByTask = {};
-            const finalRefGroups = [];
-            for (const result of successfulShards) {
-                const shardPlotGreenlights = normalizePlotGreenlights_ACU(result.parsed.plotGreenlights, result.shard.allowedKeys, enabledTaskIds, result.shard.summaries, contextSettings.greenlightMaxTkBudget, maxEntriesPerChannel, false);
-                for (const [taskId, refs] of Object.entries(shardPlotGreenlights)) {
-                    (plotRefsByTask[taskId] || (plotRefsByTask[taskId] = [])).push(refs);
-                }
-                finalRefGroups.push(normalizeWorldbookRefs_ACU(result.parsed.finalGenerationGreenlights, result.shard.allowedKeys, result.shard.summaries));
-            }
-            const plotGreenlights = {};
-            for (const [taskId, groups] of Object.entries(plotRefsByTask)) {
-                const refs = applyGreenlightTkBudget_ACU(mergeWorldbookRefs_ACU(groups), summaries, contextSettings.greenlightMaxTkBudget, maxEntriesPerChannel.plot);
-                if (refs.length > 0)
-                    plotGreenlights[taskId] = refs;
-            }
-            const finalGenerationGreenlights = applyGreenlightTkBudget_ACU(mergeWorldbookRefs_ACU(finalRefGroups), summaries, contextSettings.greenlightMaxTkBudget, maxEntriesPerChannel.finalGeneration);
-            return {
-                active: true,
-                rawResponse: authority?.rawResponse || successfulShards[0].rawResponse,
-                taskPlan: effectivePlan.plan,
-                plotGreenlights,
-                finalGenerationGreenlights,
-                effectiveTasks: effectivePlan.effectiveTasks,
-            };
-        }
-        catch (error) {
-            logWarn_ACU('[Agent决策] 决策失败，回退原剧情推进逻辑:', error);
-            return emptyDecision_ACU(originalTasks, 'agent_decision_error');
-        }
-    }
-
-    /**
-     * service/runtime/plot-runtime/plot-task-engine.ts
-     * 剧情推进 — Task 执行引擎（排序/分组/上下文构建/单任务执行/运行时调度）+ 世界书内容获取
-     * 从 helpers-plot-runtime.ts 拆出（L532-L1023 + L1513-L1618）
-     */
-    const CHARACTER_LOREBOOK_RETRY_DELAY_MS_ACU = 300;
-    class CharacterLorebookScopeChangedError_ACU extends Error {
-        constructor() {
-            super('CharacterLorebookScopeChanged');
-            this.name = 'CharacterLorebookScopeChangedError_ACU';
-        }
-    }
-    function hasPlotTaskAgentSkill_ACU(task) {
-        return !!String(task?.description || '').trim() || !!String(task?.triggerWhen || '').trim();
-    }
-    function isAgentControlledFinalPromptWorldbookEntry_ACU(entry) {
-        if (!entry)
-            return false;
-        if (String(entry.type || '').trim().toLowerCase() === 'constant')
-            return false;
-        if (isDatabaseGeneratedWorldbookEntryForAgent_ACU(entry))
-            return false;
-        return getWorldbookEntryKeywordsForSkillify_ACU(entry).length > 0;
-    }
-    function isAgentControlledWorldbookEntryForPlot_ACU(entry) {
-        if (!entry || isDatabaseGeneratedWorldbookEntryForAgent_ACU(entry))
-            return false;
-        return hasUsableWorldbookSkillMeta_ACU$1(entry?.comment || entry?.rawComment || entry?.name);
-    }
-    function shouldUseAgentWorldbookForPlotTask_ACU(task, agentDecision) {
-        return agentDecision?.active === true && task?.agentControl?.selectable !== false && hasPlotTaskAgentSkill_ACU(task);
-    }
-    function normalizePlotWorldbookContentOptions_ACU(options = []) {
-        if (Array.isArray(options)) {
-            return { agentGreenlights: options, agentMode: (options.length > 0 ? 'agent-controlled' : 'normal') };
-        }
-        const agentMode = options?.agentMode === 'agent-controlled' ? 'agent-controlled' : 'normal';
-        return {
-            agentGreenlights: Array.isArray(options?.agentGreenlights) ? options.agentGreenlights : [],
-            agentMode,
-            excludeEntry: typeof options?.excludeEntry === 'function' ? options.excludeEntry : undefined,
-            entryScope: typeof options?.entryScope === 'function' ? options.entryScope : undefined,
-            includeGeneratedEntries: options?.includeGeneratedEntries === true,
-            readContext: options?.readContext,
-            entriesByBook: options?.entriesByBook && typeof options.entriesByBook === 'object' ? options.entriesByBook : undefined,
-        };
-    }
-    function checkPlotAbortRequested_ACU() {
-        if (abortController_ACU && abortController_ACU.signal.aborted) {
-            throw new Error('TaskAbortedByUser');
-        }
-    }
-    function getPlotTaskApiPresetOverrides_ACU$1() {
-        if (!settings_ACU.plotTaskApiPresetOverridesById || typeof settings_ACU.plotTaskApiPresetOverridesById !== 'object' || Array.isArray(settings_ACU.plotTaskApiPresetOverridesById)) {
-            settings_ACU.plotTaskApiPresetOverridesById = {};
-        }
-        return settings_ACU.plotTaskApiPresetOverridesById;
-    }
-    function resolvePlotTaskApiPreset_ACU(task) {
-        const taskId = String(task?.id || '').trim();
-        if (taskId) {
-            const mappedPreset = String(getPlotTaskApiPresetOverrides_ACU$1()[taskId] || '').trim();
-            if (mappedPreset)
-                return mappedPreset;
-        }
-        const legacyTaskPreset = String(task?.taskApiPreset || '').trim();
-        if (legacyTaskPreset)
-            return legacyTaskPreset;
-        return String(settings_ACU.plotApiPreset || '').trim();
-    }
-    function willPlotUseMainApiGenerateRaw_ACU(taskApiPreset = '') {
-        try {
-            const effectivePreset = String(taskApiPreset || '').trim() || String(settings_ACU.plotApiPreset || '').trim();
-            const apiPresetConfig = getApiConfigByPreset_ACU(effectivePreset) || {};
-            const effectiveApiMode = apiPresetConfig.apiMode ?? settings_ACU.apiMode;
-            const effectiveApiConfig = apiPresetConfig.apiConfig || settings_ACU.apiConfig || {};
-            return effectiveApiMode !== 'tavern' && !!effectiveApiConfig.useMainApi;
-        }
-        catch (e) {
-            return settings_ACU.apiMode !== 'tavern' && !!settings_ACU.useMainApi;
-        }
-    }
-    function sortPlotTasksForRuntime_ACU(tasks) {
-        return (Array.isArray(tasks) ? [...tasks] : [])
-            .filter(Boolean)
-            .sort((a, b) => (normalizePositiveInteger_ACU$1(a?.stage, 1) - normalizePositiveInteger_ACU$1(b?.stage, 1)) || ((a?.order ?? 0) - (b?.order ?? 0)));
-    }
-    function groupPlotTasksByStage_ACU(tasks) {
-        const stageGroups = [];
-        sortPlotTasksForRuntime_ACU(tasks).forEach((task) => {
-            const stageNo = normalizePositiveInteger_ACU$1(task?.stage, 1);
-            let currentGroup = stageGroups[stageGroups.length - 1];
-            if (!currentGroup || currentGroup.stage !== stageNo) {
-                currentGroup = { stage: stageNo, tasks: [] };
-                stageGroups.push(currentGroup);
-            }
-            currentGroup.tasks.push(task);
-        });
-        return stageGroups;
-    }
-    function getEnabledPlotTasks_ACU(plotSettings) {
-        return sortPlotTasksForRuntime_ACU(normalizePlotTasks_ACU(plotSettings)
-            .filter((task) => task && task.enabled !== false));
-    }
-    async function buildPlotSharedContext_ACU(plotSettings, userMessage, runtimeOptions = {}) {
-        const readContext = runtimeOptions.readContext;
-        const chat = getChatArray_ACU();
-        const contextTurnCount = plotSettings.contextTurnCount ?? 1;
-        let slicedContext = [];
-        let contextEndIndex = (chat?.length || 0) - 1;
-        if (contextEndIndex >= 0 && chat[contextEndIndex] && chat[contextEndIndex].is_user) {
-            if (String(chat[contextEndIndex].mes || '') === String(userMessage || '')) {
-                contextEndIndex -= 1;
-            }
-        }
-        const agentContextMessages = contextEndIndex >= 0 ? chat.slice(0, contextEndIndex + 1) : [];
-        if (contextTurnCount > 0) {
-            let aiCount = 0;
-            const extracted = [];
-            for (let i = contextEndIndex; i >= 0 && aiCount < contextTurnCount; i--) {
-                const msg = chat[i];
-                if (!msg)
-                    continue;
-                if (msg.is_user)
-                    continue;
-                if (msg._qrf_from_planning)
-                    continue;
-                let content = msg.mes;
-                const extractTags = (plotSettings.contextExtractTags || '').trim();
-                const extractRules = normalizeExtractRules_ACU(plotSettings.contextExtractRules, extractTags);
-                const excludeTags = (plotSettings.contextExcludeTags || '').trim();
-                const excludeRules = normalizeExcludeRules_ACU(plotSettings.contextExcludeRules, excludeTags);
-                if (extractTags || extractRules.length > 0 || excludeTags || excludeRules.length > 0) {
-                    content = applyContextTagFilters_ACU(content, { extractTags, extractRules, excludeTags, excludeRules });
-                }
-                extracted.unshift({ role: 'assistant', content });
-                aiCount++;
-            }
-            slicedContext = extracted;
-        }
-        const historyAnchorText = String(runtimeOptions.inputForHash ?? userMessage ?? '');
-        const historyLookupOptions = runtimeOptions.hasExistingUserMessage && historyAnchorText.trim()
-            ? {
-                beforeUserInputHash: hashUserInput_ACU(historyAnchorText),
-                beforeUserInputText: historyAnchorText,
-            }
-            : {};
-        const lastPlotContent = getPlotFromHistory_ACU(historyLookupOptions);
-        logDebug_ACU('[剧情推进] $6 上轮规划数据:', lastPlotContent ? `长度=${lastPlotContent.length}` : '(空)');
-        // 世界书内容不再在此处用整段 lastPlotContent 预计算，
-        // 而是延迟到 executeSinglePlotTask_ACU 中按任务实际 {{tag}} 注入内容按需计算。
-        let worldbookContent = '';
-        logDebug_ACU('[剧情推进] $1 世界书内容: 延迟到任务级计算');
-        let outlineTableContent = '';
-        let effectiveRecentExcludeCount = 0;
-        try {
-            if (!currentJsonTableData_ACU || typeof currentJsonTableData_ACU !== 'object') {
-                try {
-                    const merged = await mergeAllIndependentTables_ACU();
-                    if (merged && typeof merged === 'object') {
-                        _set_currentJsonTableData_ACU(merged);
-                    }
-                }
-                catch (e) {
-                    logWarn_ACU('[剧情任务] 合并表格数据失败, 剧情推进可能使用过时数据:', e);
-                }
-            }
-            const vectorConfig = getCurrentVectorMemoryConfig_ACU();
-            const customPlotColumns = Array.isArray(vectorConfig?.summaryIndexPlotInjectColumns)
-                ? vectorConfig.summaryIndexPlotInjectColumns.filter(Boolean)
-                : [];
-            const isolationKey = settings_ACU?.dataIsolationEnabled ? String(settings_ACU?.dataIsolationCode || '') : '';
-            const isCrossfireModeEnabled = globalMeta_ACU?.summaryVectorIndexModeGlobal === true
-                || settings_ACU?.summaryVectorIndexModeDefault === true;
-            const rawRecallSnapshot = getLatestSummaryVectorRecallSnapshot_ACU(currentChatFileIdentifier_ACU || undefined, isolationKey);
-            const recallSnapshot = isCrossfireModeEnabled ? rawRecallSnapshot : null;
-            const rawRecentExcludeCount = Math.max(0, Math.floor(Number(vectorConfig?.recentFixedExcludeCount) || 0));
-            // 固定排除永远生效，与交火模式是否开启无关；仅当交火模式开启且已触发向量召回（存在 recallSnapshot）时，
-            // 初筛结果已排除最新 N 条，避免对召回结果二次排除。
-            effectiveRecentExcludeCount = rawRecentExcludeCount;
-            const plotExcludeRecentCount = (!recallSnapshot && effectiveRecentExcludeCount > 0)
-                ? effectiveRecentExcludeCount
-                : 0;
-            const plotExcludeRecentCodes = (plotExcludeRecentCount > 0 && currentJsonTableData_ACU && typeof currentJsonTableData_ACU === 'object')
-                ? (() => {
-                    const summaryInfo = extractAllAmCodesFromSummaryTable_ACU(currentJsonTableData_ACU);
-                    return summaryInfo.codes.length > 0
-                        ? summaryInfo.codes.slice(-plotExcludeRecentCount)
-                        : [];
-                })()
-                : [];
-            if (customPlotColumns.length > 0 && currentJsonTableData_ACU && typeof currentJsonTableData_ACU === 'object') {
-                const projected = formatSummaryRowsForPlotByColumns_ACU(currentJsonTableData_ACU, {
-                    columns: customPlotColumns,
-                    filterIndexCodes: recallSnapshot ? recallSnapshot.indexCodes : null,
-                    excludeRecentCount: plotExcludeRecentCount,
-                });
-                if (projected.success) {
-                    outlineTableContent = projected.content;
-                    logDebug_ACU(`[剧情推进] $5 使用自定义投影列(${customPlotColumns.join('、')})，行数=${projected.rowCount}`
-                        + (recallSnapshot
-                            ? `（经交火初筛 ${recallSnapshot.indexCodes.length} 个编码）`
-                            : (plotExcludeRecentCount > 0 ? `（未触发向量召回，已固定排除最新 ${plotExcludeRecentCount} 条）` : '')));
-                }
-            }
-            if (!outlineTableContent) {
-                const summaryIndexWorldbookContent = await getSummaryIndexContentForPlot_ACU(plotSettings);
-                if (typeof summaryIndexWorldbookContent === 'string' && summaryIndexWorldbookContent.trim()) {
-                    outlineTableContent = plotExcludeRecentCount > 0
-                        ? excludeRecentRowsFromSummaryIndexContent_ACU(summaryIndexWorldbookContent, {
-                            excludeRecentCount: plotExcludeRecentCount,
-                            excludeIndexCodes: plotExcludeRecentCodes,
-                        })
-                        : summaryIndexWorldbookContent;
-                    logDebug_ACU('[剧情推进] $5 使用世界书纪要索引条目内容'
-                        + (plotExcludeRecentCount > 0 ? `（未触发向量召回，已固定排除最新 ${plotExcludeRecentCount} 条）` : ''));
-                }
-                else if (currentJsonTableData_ACU && typeof currentJsonTableData_ACU === 'object') {
-                    const rawTableExcludeCount = effectiveRecentExcludeCount;
-                    const summaryIndexResult = rawTableExcludeCount > 0
-                        ? formatSummaryIndexForPlot_ACU(currentJsonTableData_ACU, { excludeRecentCount: rawTableExcludeCount })
-                        : formatSummaryIndexForPlot_ACU(currentJsonTableData_ACU);
-                    if (summaryIndexResult.success) {
-                        outlineTableContent = summaryIndexResult.content;
-                        logDebug_ACU('[剧情推进] $5 未找到世界书纪要索引条目，使用纪要表的概要和编码索引列'
-                            + (rawTableExcludeCount > 0 ? `（已固定排除最新 ${rawTableExcludeCount} 条）` : ''));
-                    }
-                    else {
-                        logDebug_ACU('[剧情推进] $5 纪要表读取失败，回退使用总体大纲表。原因:', summaryIndexResult.content);
-                        outlineTableContent = rawTableExcludeCount > 0
-                            ? formatOutlineTableForPlot_ACU(currentJsonTableData_ACU, { excludeRecentCount: rawTableExcludeCount })
-                            : formatOutlineTableForPlot_ACU(currentJsonTableData_ACU);
-                        logDebug_ACU('[剧情推进] $5 回退使用总体大纲表内容');
-                    }
-                }
-                else {
-                    outlineTableContent = '纪要索引：当前未加载到数据库数据。';
-                }
-            }
-        }
-        catch (error) {
-            logError_ACU('[剧情推进] 生成纪要索引($5)时出错:', error);
-            outlineTableContent = '{"error": "加载表格数据时发生错误"}';
-        }
-        const plotExcludeTags = (plotSettings.contextExcludeTags || '').trim();
-        const plotExcludeRules = normalizeExcludeRules_ACU(plotSettings.contextExcludeRules, plotExcludeTags);
-        const filterPlotInjectedContent = (value, placeholderKey = '') => {
-            const text = value !== undefined && value !== null ? String(value) : '';
-            if (!['$1', '$5', '$6', '$7', '$8', '$9', '$U', '$C'].includes(placeholderKey))
-                return text;
-            return applyExcludeRulesToText_ACU(text, { excludeRules: plotExcludeRules, excludeTags: plotExcludeTags });
-        };
-        const isUniqueCurrentTableName = (tableName, tableData) => {
-            const normalizedTableName = String(tableName || '').trim();
-            if (!normalizedTableName || !tableData || typeof tableData !== 'object')
-                return false;
-            return Object.values(tableData).filter((table) => (table
-                && typeof table === 'object'
-                && String(table.name || '').trim() === normalizedTableName)).length === 1;
-        };
-        const wrapWorldbookContext = (content, placeholderKey) => {
-            const filteredContent = filterPlotInjectedContent(content, placeholderKey);
-            return filteredContent ? `\n<worldbook_context>\n${filteredContent}\n</worldbook_context>\n` : '';
-        };
-        const resolveTableWorldbookContent = async (tableName, extraBaseText = '', worldbookOptions = []) => {
-            const normalizedTableName = String(tableName || '').trim();
-            const tableData = currentJsonTableData_ACU;
-            const validIdentity = isUniqueCurrentTableName(normalizedTableName, tableData);
-            if (!validIdentity) {
-                logDebug_ACU('[剧情推进][世界书] 表名占位符观测', { phase: 'table_token', tokenCount: 1, validIdentityCount: 0, candidateBookCount: 0, indexBuildCount: readContext?.tableIndexBuildCount ?? 0 });
-                return null;
-            }
-            try {
-                if (!readContext)
-                    throw new Error('StrictLorebookRead:missing_context');
-                const [index, scopedKeys] = await Promise.all([
-                    readContext.tableWorldbookIndexPromise,
-                    readContext.getTableWorldbookScopedKeys(normalizedTableName, tableData),
-                ]);
-                logDebug_ACU('[剧情推进][世界书] 表名占位符观测', {
-                    phase: 'table_token',
-                    tokenCount: 1,
-                    validIdentityCount: 1,
-                    candidateBookCount: Object.keys(index?.entriesByBook || {}).length,
-                    indexBuildCount: readContext?.tableIndexBuildCount ?? 0,
-                });
-                if (scopedKeys.size === 0)
-                    return '';
-                const content = await getWorldbookContentForPlot_ACU(plotSettings, userMessage, extraBaseText, {
-                    ...worldbookOptions,
-                    includeGeneratedEntries: true,
-                    entryScope: (entry) => scopedKeys.has(`${String(entry.bookName || '').trim()}\u0000${String(entry.uid || '').trim()}`),
-                    readContext,
-                    entriesByBook: index.entriesByBook,
-                });
-                return wrapWorldbookContext(content, '$1');
-            }
-            catch (error) {
-                if (String(error?.message || '').startsWith('StrictLorebookRead:'))
-                    throw error;
-                logWarn_ACU('[剧情推进][世界书] 表名占位符解析失败，保留原 token。', {
-                    phase: 'table_token',
-                    scope: summarizePlotRuntimeScope_ACU(capturePlotRuntimeScope_ACU()),
-                    error: summarizePlotRuntimeError_ACU(error),
-                });
-                return null;
-            }
-        };
-        const resolveTableWorldbookTokens = async (text, extraBaseText = '', worldbookOptions = []) => {
-            if (!text || !text.includes('{{'))
-                return text;
-            const resolvedByToken = new Map();
-            const tokens = [...text.matchAll(/\{\{([^{}]+)\}\}/g)];
-            for (const token of tokens) {
-                const rawToken = token[0];
-                if (resolvedByToken.has(rawToken))
-                    continue;
-                resolvedByToken.set(rawToken, await resolveTableWorldbookContent(token[1], extraBaseText, worldbookOptions));
-            }
-            return text.replace(/\{\{([^{}]+)\}\}/g, (rawToken) => resolvedByToken.get(rawToken) ?? rawToken);
-        };
-        const sanitizeHtml = (htmlString) => {
-            if (!htmlString)
-                return '';
-            return String(htmlString)
-                .replace(/<br\s*\/?>/gi, '\n')
-                .replace(/<\/?[^>]+(>|$)/g, '')
-                .replace(/&amp;/g, '&')
-                .replace(/&lt;/g, '<')
-                .replace(/&gt;/g, '>')
-                .replace(/&quot;/g, '"')
-                .replace(/&#039;/g, "'")
-                .replace(/&nbsp;/g, ' ')
-                .trim();
-        };
-        const formattedHistory = (slicedContext && Array.isArray(slicedContext) ? slicedContext : [])
-            .map(msg => `assistant："${sanitizeHtml(msg.content)}"`)
-            .join(' \n ');
-        const contextInjectionText = formattedHistory && formattedHistory.trim()
-            ? `以下是前文的故事发展（AI输出），给你用作参考：\n ${formattedHistory}`
-            : '';
-        let userInfoContent_Plot = '';
-        try {
-            userInfoContent_Plot = getPersonaDescription_ACU();
-            logDebug_ACU(`[剧情推进] $U (persona_description) 获取结果: ${userInfoContent_Plot ? '成功' : '为空'}`);
-        }
-        catch (e) {
-            logWarn_ACU('[剧情推进] 获取用户设定描述时出错:', e);
-            userInfoContent_Plot = '';
-        }
-        let charInfoContent_Plot = '';
-        try {
-            charInfoContent_Plot = getCharDescription_ACU();
-            logDebug_ACU(`[剧情推进] $C (char_description) 获取结果: ${charInfoContent_Plot ? '成功，长度=' + charInfoContent_Plot.length : '为空'}`);
-        }
-        catch (e) {
-            logWarn_ACU('[剧情推进] 获取角色描述时出错:', e);
-            charInfoContent_Plot = '';
-        }
-        const replacements = {
-            sulv1: plotSettings.rateMain,
-            sulv2: plotSettings.ratePersonal,
-            sulv3: plotSettings.rateErotic,
-            sulv4: plotSettings.rateCuckold,
-            zhaohui: plotSettings.recallCount,
-            $5: outlineTableContent,
-            $6: lastPlotContent,
-            $7: contextInjectionText,
-            $8: userMessage,
-            $9: '',
-            $U: userInfoContent_Plot,
-            $C: charInfoContent_Plot,
-        };
-        const performReplacements = (text, taskOverrides = {}) => {
-            if (!text)
-                return '';
-            let processed = text;
-            // 任务级世界书内容优先；若未提供则使用共享预计算值（当前为空）
-            const effectiveWorldbookContent = taskOverrides.$1 !== undefined
-                ? String(taskOverrides.$1)
-                : worldbookContent;
-            processed = processed.replace(/(?<!\\)\$1/g, wrapWorldbookContext(effectiveWorldbookContent, '$1'));
-            const effectiveDatabaseExcludedWorldbookContent = taskOverrides.$9 !== undefined
-                ? String(taskOverrides.$9)
-                : String(replacements.$9 || '');
-            processed = processed.replace(/(?<!\\)\$9/g, wrapWorldbookContext(effectiveDatabaseExcludedWorldbookContent, '$9'));
-            for (const key in replacements) {
-                if (key === '$9')
-                    continue;
-                const value = taskOverrides[key] !== undefined ? taskOverrides[key] : replacements[key];
-                const regex = new RegExp(escapeRegExp_ACU(key), 'g');
-                const filteredValue = filterPlotInjectedContent(value, key);
-                processed = processed.replace(regex, () => filteredValue);
-            }
-            return processed;
-        };
-        // 世界书后处理已在任务级逻辑中完成；共享阶段不再做后处理
-        const renderPlotDirectiveTemplate = async (template) => {
-            let rendered = String(template || '');
-            if (!rendered.trim())
-                return '';
-            rendered = await resolveTableWorldbookTokens(rendered);
-            rendered = await tryRenderPlotTemplateWithEjs_ACU(rendered);
-            rendered = performReplacements(rendered);
-            rendered = parseRandomTags_ACU(rendered);
-            rendered = replaceRandomVariables_ACU(rendered);
-            // [P4] {[db...]}/{[sql...]} 值替换（SQLite 模式下）
-            rendered = replaceDbSqlVariables(rendered);
-            return rendered ? rendered.trim() : '';
-        };
-        const defaultDirective = '[SYSTEM_DIRECTIVE: You are a storyteller. The following <plot> block is your absolute script for this turn. You MUST follow the <directive> within it to generate the story.]';
-        const rawFinal = getPlotPromptContentByIdFromSettings_ACU(plotSettings, 'finalSystemDirective')
-            || plotSettings.finalSystemDirective
-            || '';
-        const renderedFinal = await renderPlotDirectiveTemplate(rawFinal);
-        const finalSystemDirectiveContent = renderedFinal || defaultDirective;
-        const rawCodeInjectionDirective = typeof plotSettings.finalCodeInjectionDirective === 'string'
-            ? plotSettings.finalCodeInjectionDirective
-            : '';
-        const finalCodeInjectionDirectiveContent = await renderPlotDirectiveTemplate(rawCodeInjectionDirective);
-        let seedContentForConditional = '';
-        try {
-            seedContentForConditional = getLatestAIMessageContent_ACU();
-            logDebug_ACU('[剧情推进] 条件模板检测内容长度:', seedContentForConditional.length);
-        }
-        catch (e) {
-            logWarn_ACU('[剧情推进] 准备条件模板检测内容时出错:', e);
-        }
-        return {
-            plotSettings,
-            userMessage,
-            lastPlotContent,
-            performReplacements,
-            resolveTableWorldbookTokens,
-            finalSystemDirectiveContent,
-            finalCodeInjectionDirectiveContent,
-            seedContentForConditional,
-            recentContextMessages: Array.isArray(agentContextMessages) ? agentContextMessages : [],
-            allTablesJson: currentJsonTableData_ACU,
-            recentFixedExcludeCount: effectiveRecentExcludeCount,
-        };
-    }
-    async function renderPlotTaskMessages_ACU(task, sharedContext, runtimeOptions = {}) {
-        const promptGroup = JSON.parse(JSON.stringify(task?.promptGroup || []));
-        const messagesToUse = Array.isArray(promptGroup) ? promptGroup : [];
-        const historyTagMap = runtimeOptions.historyTagMap instanceof Map
-            ? runtimeOptions.historyTagMap
-            : buildPlotTagMapFromText_ACU(sharedContext.lastPlotContent, null);
-        const relayTagMap = runtimeOptions.relayTagMap instanceof Map ? runtimeOptions.relayTagMap : new Map();
-        // 构建 $1 的任务级覆盖值（任务级世界书内容）
-        const replacementOverrides = {};
-        if (sharedContext.taskWorldbookContent !== undefined) {
-            replacementOverrides.$1 = sharedContext.taskWorldbookContent;
-        }
-        if (sharedContext.taskWorldbookDatabaseExcludedContent !== undefined) {
-            replacementOverrides.$9 = sharedContext.taskWorldbookDatabaseExcludedContent;
-        }
-        for (const seg of messagesToUse) {
-            if (!seg || typeof seg.content !== 'string')
-                continue;
-            let c = seg.content;
-            if (typeof sharedContext.resolveTaskTableWorldbookTokens === 'function') {
-                c = await sharedContext.resolveTaskTableWorldbookTokens(c);
-            }
-            c = await tryRenderPlotTemplateWithEjs_ACU(c);
-            c = sharedContext.performReplacements(c, replacementOverrides);
-            c = replacePlotTagPlaceholders_ACU(c, relayTagMap, historyTagMap);
-            c = renderPlotTaskContentWithIsolatedVariables_ACU(c, sharedContext);
-            seg.__renderedContent = c;
-        }
-        return messagesToUse
-            .filter(seg => seg && typeof seg.__renderedContent === 'string' && seg.__renderedContent.trim().length > 0)
-            .map(seg => ({ role: getNormalizedPlotMessageRole_ACU(seg.role), content: seg.__renderedContent }));
-    }
-    function getPlotPromptGroupForWorldbookTrigger_ACU(promptGroup) {
-        const tableNameCounts = new Map();
-        for (const table of Object.values(currentJsonTableData_ACU || {})) {
-            const tableName = String(table?.name || '').trim();
-            if (tableName)
-                tableNameCounts.set(tableName, (tableNameCounts.get(tableName) || 0) + 1);
-        }
-        const uniqueTableNames = new Set([...tableNameCounts]
-            .filter(([, count]) => count === 1)
-            .map(([tableName]) => tableName));
-        if (uniqueTableNames.size === 0)
-            return Array.isArray(promptGroup) ? promptGroup : [];
-        return (Array.isArray(promptGroup) ? promptGroup : []).map(segment => {
-            if (!segment || typeof segment.content !== 'string')
-                return segment;
-            return {
-                ...segment,
-                content: segment.content.replace(/\{\{([^{}]+)\}\}/g, (token, tableName) => (uniqueTableNames.has(String(tableName || '').trim()) ? '' : token)),
-            };
-        });
-    }
-    async function executeSinglePlotTask_ACU(task, sharedContext, runtimeOptions = {}) {
-        const normalizedTask = normalizePlotTask_ACU(task, { index: task?.order ?? 0, fallbackTask: task || null });
-        const taskLabel = normalizedTask.name || normalizedTask.id || '未命名任务';
-        const taskStage = normalizePositiveInteger_ACU$1(normalizedTask.stage, 1);
-        const maxRetries = normalizePositiveInteger_ACU$1(normalizedTask.maxRetries, sharedContext?.plotSettings?.loopSettings?.maxRetries ?? DEFAULT_PLOT_SETTINGS_ACU.loopSettings?.maxRetries ?? 3);
-        const minLength = normalizeNonNegativeInteger_ACU$1(normalizedTask.minLength, 0);
-        const shouldDirectRecall = sharedContext?.plotSettings?.directRecallWhenBelowThreshold === true
-            && (String(normalizedTask.extractTags || '').toLowerCase().includes('recall')
-                || String(normalizedTask.extractInjectTags || '').toLowerCase().includes('recall'));
-        if (shouldDirectRecall) {
-            const summaryInfo = extractAllAmCodesFromSummaryTable_ACU(sharedContext.allTablesJson);
-            const recallCount = normalizePositiveInteger_ACU$1(sharedContext?.plotSettings?.recallCount, 20);
-            const recentExcludeCount = Math.max(0, Math.floor(Number(sharedContext.recentFixedExcludeCount) || 0));
-            const directRecallThreshold = recallCount + recentExcludeCount;
-            if (summaryInfo.totalCount <= directRecallThreshold) {
-                const excludedCount = Math.min(recentExcludeCount, summaryInfo.codes.length);
-                const directCodes = excludedCount > 0
-                    ? summaryInfo.codes.slice(0, Math.max(0, summaryInfo.codes.length - excludedCount))
-                    : summaryInfo.codes;
-                const thresholdLabel = recentExcludeCount > 0
-                    ? `zhaohui(${recallCount}) + 固定排除(${recentExcludeCount}) = ${directRecallThreshold}`
-                    : `zhaohui(${recallCount})`;
-                logDebug_ACU(`[剧情推进] [阶段:${taskStage}] [任务:${taskLabel}] 当前纪要条数(${summaryInfo.totalCount}) <= ${thresholdLabel}，命中本地直出规则，跳过 AI 请求`
-                    + (excludedCount > 0 ? `（已固定排除最新 ${excludedCount} 条，输出剩余 ${directCodes.length} 条编码）。` : '。'));
-                const rawResponse = excludedCount > 0
-                    ? buildDirectRecallTaskResponse_ACU(directCodes, normalizedTask, {
-                        totalCount: summaryInfo.totalCount,
-                        excludedCount,
-                    })
-                    : buildDirectRecallTaskResponse_ACU(directCodes, normalizedTask);
-                const { tagNames, extractedTags, injectedFragments, injectOnlyTags, injectOnlyFragments, injectOnlyTagNames } = extractPlotTagsFromResponse_ACU(rawResponse, normalizedTask.extractTags, normalizedTask.extractInjectTags);
-                return {
-                    taskId: normalizedTask.id,
-                    taskName: taskLabel,
-                    success: true,
-                    rawResponse,
-                    extractedTags,
-                    injectedFragments,
-                    injectOnlyTags,
-                    injectOnlyFragments,
-                    injectOnlyTagNames,
-                    error: null,
-                    stage: taskStage,
-                    order: normalizedTask.order ?? 0,
-                };
-            }
-        }
-        // 任务级世界书计算：基于当前任务实际使用的 {{tag}} 注入内容 + 本轮上下文触发，
-        // 而不是固定使用整段上一轮剧情内容。
-        // 标签来源与 renderPlotTaskMessages_ACU 一致：
-        // - 若本轮已完成任务产出目标标签：优先用本轮 relayTagMap
-        // - 否则回退到 historyTagMap / lastPlotContent（上一轮历史）
-        let taskWorldbookContent = '';
-        let taskWorldbookDatabaseExcludedContent = '';
-        let resolveTaskTableWorldbookTokens;
-        try {
-            const taskPlotContent = String(sharedContext.lastPlotContent || '');
-            const effectiveRelayTagMap = runtimeOptions.relayTagMap instanceof Map
-                ? runtimeOptions.relayTagMap
-                : undefined;
-            // 从任务 prompt 中提取 {{tag}}，按实际标签来源取对应内容，构造触发文本
-            const triggerPromptGroup = getPlotPromptGroupForWorldbookTrigger_ACU(normalizedTask.promptGroup);
-            const worldbookTriggerText = buildTaskWorldbookTriggerText_ACU(triggerPromptGroup, taskPlotContent, effectiveRelayTagMap, runtimeOptions.historyTagMap);
-            if (worldbookTriggerText) {
-                logDebug_ACU(`[剧情推进] [任务:${taskLabel}] 基于 {{tag}} 注入内容构造世界书触发文本，长度: ${worldbookTriggerText.length}`);
-            }
-            else {
-                logDebug_ACU(`[剧情推进] [任务:${taskLabel}] 无 {{tag}} 注入内容，世界书仅基于本轮上下文触发`);
-            }
-            const forceNormalWorldbook = sharedContext.forceNormalWorldbook === true;
-            const usesAgentWorldbook = !forceNormalWorldbook && shouldUseAgentWorldbookForPlotTask_ACU(normalizedTask, sharedContext.agentDecision);
-            const taskAgentGreenlights = usesAgentWorldbook
-                ? (sharedContext.agentDecision?.plotGreenlights?.[String(normalizedTask.id || '').trim()] || [])
-                : [];
-            const taskPromptGroup = Array.isArray(normalizedTask.promptGroup) ? normalizedTask.promptGroup : [];
-            const needsDatabaseExcludedWorldbook = taskPromptGroup.some((segment) => /(?<!\\)\$9/.test(String(segment?.content || '')));
-            const taskWorldbookOptions = {
-                agentMode: usesAgentWorldbook && !forceNormalWorldbook ? 'agent-controlled' : 'normal',
-                agentGreenlights: taskAgentGreenlights,
-                readContext: sharedContext.worldbookReadContext,
-            };
-            const worldbookContents = await Promise.all([
-                getWorldbookContentForPlot_ACU(sharedContext.plotSettings, sharedContext.userMessage, worldbookTriggerText, taskWorldbookOptions),
-                needsDatabaseExcludedWorldbook
-                    ? getWorldbookContentForPlot_ACU(sharedContext.plotSettings, sharedContext.userMessage, worldbookTriggerText, {
-                        ...taskWorldbookOptions,
-                        excludeEntry: isDatabaseGeneratedLorebookEntry_ACU,
-                    })
-                    : Promise.resolve(''),
-            ]);
-            [taskWorldbookContent, taskWorldbookDatabaseExcludedContent] = worldbookContents;
-            if (taskWorldbookContent) {
-                // 对任务级世界书内容执行与共享管线相同的后处理
-                taskWorldbookContent = await tryRenderPlotTemplateWithEjs_ACU(taskWorldbookContent);
-                taskWorldbookContent = parseRandomTags_ACU(taskWorldbookContent);
-                taskWorldbookContent = replaceRandomVariables_ACU(taskWorldbookContent);
-                taskWorldbookContent = replaceDbSqlVariables(taskWorldbookContent);
-                logDebug_ACU(`[剧情推进] [任务:${taskLabel}] 任务级世界书内容长度: ${taskWorldbookContent.length}`);
-            }
-            if (taskWorldbookDatabaseExcludedContent) {
-                taskWorldbookDatabaseExcludedContent = await tryRenderPlotTemplateWithEjs_ACU(taskWorldbookDatabaseExcludedContent);
-                taskWorldbookDatabaseExcludedContent = parseRandomTags_ACU(taskWorldbookDatabaseExcludedContent);
-                taskWorldbookDatabaseExcludedContent = replaceRandomVariables_ACU(taskWorldbookDatabaseExcludedContent);
-                taskWorldbookDatabaseExcludedContent = replaceDbSqlVariables(taskWorldbookDatabaseExcludedContent);
-            }
-            resolveTaskTableWorldbookTokens = (text) => sharedContext.resolveTableWorldbookTokens(text, worldbookTriggerText, taskWorldbookOptions);
-        }
-        catch (wbError) {
-            if (wbError?.message === 'TaskAbortedByUser' || wbError?.name === 'AbortError' || String(wbError?.message || '').toLowerCase().includes('aborted')) {
-                throw wbError;
-            }
-            logWarn_ACU(`[剧情推进] [任务:${taskLabel}] 严格世界书读取失败，已阻断 AI 调用。`, {
-                phase: 'strict_worldbook_read',
-                runId: sharedContext.worldbookReadContext?.runId || '',
-                error: summarizeStrictLorebookReadError_ACU(wbError) || summarizePlotRuntimeError_ACU(wbError),
-            });
-            return {
-                taskId: normalizedTask.id,
-                taskName: taskLabel,
-                success: false,
-                rawResponse: '',
-                extractedTags: {},
-                injectedFragments: [],
-                error: '必需世界书读取失败，已阻断任务 AI 调用。',
-                stage: taskStage,
-                order: normalizedTask.order ?? 0,
-            };
-        }
-        // 构建任务级共享上下文：覆盖 $1/$9 替换值，并在 EJS 前解析表名占位符。
-        const taskSharedContext = {
-            ...sharedContext,
-            taskWorldbookContent,
-            taskWorldbookDatabaseExcludedContent,
-            resolveTaskTableWorldbookTokens,
-        };
-        try {
-            checkPlotAbortRequested_ACU();
-            const messages = await renderPlotTaskMessages_ACU(normalizedTask, taskSharedContext, runtimeOptions);
-            checkPlotAbortRequested_ACU();
-            if (!messages.length) {
-                return {
-                    taskId: normalizedTask.id,
-                    taskName: taskLabel,
-                    success: false,
-                    rawResponse: '',
-                    extractedTags: {},
-                    injectedFragments: [],
-                    error: '任务未生成任何有效提示词消息。',
-                    stage: taskStage,
-                    order: normalizedTask.order ?? 0,
-                };
-            }
-            let rawResponse = '';
-            let lastErrorMessage = '';
-            for (let attemptIndex = 0; attemptIndex < maxRetries; attemptIndex++) {
-                checkPlotAbortRequested_ACU();
-                const effectivePlotApiPreset = resolvePlotTaskApiPreset_ACU(normalizedTask);
-                if (willPlotUseMainApiGenerateRaw_ACU(effectivePlotApiPreset)) {
-                    planningGuard_ACU.ignoreNextGenerationEndedCount++;
-                }
-                let tempMessage = null;
-                let apiError = null;
-                try {
-                    logDebug_ACU(`[剧情推进] [阶段:${taskStage}] [任务:${taskLabel}] 使用任务级API预设: ${effectivePlotApiPreset || '当前配置'}`);
-                    tempMessage = await callApiWithPlotPreset_ACU(messages, effectivePlotApiPreset, abortController_ACU?.signal || null);
-                }
-                catch (apiCallError) {
-                    if (apiCallError?.name === 'AbortError' || String(apiCallError?.message || '').toLowerCase().includes('aborted')) {
-                        throw apiCallError;
-                    }
-                    apiError = apiCallError;
-                    lastErrorMessage = apiCallError?.message || 'API调用失败';
-                    logWarn_ACU(`[剧情推进] [阶段:${taskStage}] [任务:${taskLabel}] 第 ${attemptIndex + 1} 次API调用失败:`, lastErrorMessage);
-                }
-                checkPlotAbortRequested_ACU();
-                if (!apiError && tempMessage) {
-                    if (minLength <= 0 || tempMessage.length >= minLength) {
-                        rawResponse = tempMessage;
-                        logDebug_ACU(`[剧情推进] [阶段:${taskStage}] [任务:${taskLabel}] 在第 ${attemptIndex + 1} 次尝试中成功完成。`);
-                        break;
-                    }
-                    lastErrorMessage = `回复长度不足（${tempMessage.length}/${minLength}）`;
-                    logWarn_ACU(`[剧情推进] [阶段:${taskStage}] [任务:${taskLabel}] 第 ${attemptIndex + 1} 次回复过短: ${tempMessage.length}/${minLength}`);
-                }
-                if (attemptIndex < maxRetries - 1) {
-                    // 可被 abort 信号中断的等待，避免用户点中止后还要等 5 秒
-                    await abortableDelay(5000, abortController_ACU?.signal);
-                }
-            }
-            if (!rawResponse) {
-                return {
-                    taskId: normalizedTask.id,
-                    taskName: taskLabel,
-                    success: false,
-                    rawResponse: '',
-                    extractedTags: {},
-                    injectedFragments: [],
-                    error: lastErrorMessage || '任务在最大重试次数后仍未返回有效结果。',
-                    stage: taskStage,
-                    order: normalizedTask.order ?? 0,
-                };
-            }
-            const { tagNames, extractedTags, injectedFragments, injectOnlyTags, injectOnlyFragments, injectOnlyTagNames } = extractPlotTagsFromResponse_ACU(rawResponse, normalizedTask.extractTags, normalizedTask.extractInjectTags);
-            if (tagNames.length > 0 && Object.keys(extractedTags).length > 0) {
-                logDebug_ACU(`[剧情推进] [阶段:${taskStage}] [任务:${taskLabel}] 成功摘取标签: ${Object.keys(extractedTags).join(', ')}`);
-            }
-            return {
-                taskId: normalizedTask.id,
-                taskName: taskLabel,
-                success: true,
-                rawResponse,
-                extractedTags,
-                injectedFragments,
-                injectOnlyTags,
-                injectOnlyFragments,
-                injectOnlyTagNames,
-                error: null,
-                stage: taskStage,
-                order: normalizedTask.order ?? 0,
-            };
-        }
-        catch (error) {
-            if (error?.message === 'TaskAbortedByUser' || error?.name === 'AbortError' || String(error?.message || '').toLowerCase().includes('aborted')) {
-                throw error;
-            }
-            if (isStrictLorebookReadError_ACU(error) || String(error?.message || '').startsWith('StrictLorebookRead:')) {
-                logWarn_ACU(`[剧情推进] [任务:${taskLabel}] 严格世界书读取失败，已阻断 AI 调用。`, {
-                    phase: 'strict_worldbook_read',
-                    runId: sharedContext.worldbookReadContext?.runId || '',
-                    error: summarizeStrictLorebookReadError_ACU(error) || summarizePlotRuntimeError_ACU(error),
-                });
-                return {
-                    taskId: normalizedTask.id, taskName: taskLabel, success: false, rawResponse: '',
-                    extractedTags: {}, injectedFragments: [], error: '必需世界书读取失败，已阻断任务 AI 调用。',
-                    stage: taskStage, order: normalizedTask.order ?? 0,
-                };
-            }
-            logError_ACU(`[剧情推进] [阶段:${taskStage}] [任务:${taskLabel}] 执行失败:`, error);
-            return {
-                taskId: normalizedTask.id,
-                taskName: taskLabel,
-                success: false,
-                rawResponse: '',
-                extractedTags: {},
-                injectedFragments: [],
-                error: error?.message || '任务执行失败。',
-                stage: taskStage,
-                order: normalizedTask.order ?? 0,
-            };
-        }
-    }
-    async function runPlotTasksRuntime_ACU(plotSettings, userMessage, runtimeOptions = {}) {
-        const { inputForHash = userMessage, hasExistingUserMessage = false } = runtimeOptions;
-        // ── P4-T4.1: 入口 flush 上一轮残留 pending ──
-        // 下一轮开始意味着用户已发送新消息，上一轮目标用户消息必然已在 chat 中，
-        // 因此这里只做一次同步查找 + 写入 + 提交，不起定时器。
-        // flush 失败不阻断本轮推进（T4.2）。
-        if (tempPlotToSave_ACU) {
-            try {
-                const flushOutcome = await flushPlotPendingSave_ACU();
-                if (flushOutcome?.status === 'committed') {
-                    logDebug_ACU(`[剧情推进] [Plot] flush 补写上一轮残留 pending 成功（目标索引 ${flushOutcome.targetIndex}）`);
-                }
-                else if (flushOutcome?.status === 'failed') {
-                    logWarn_ACU('[剧情推进] [Plot] flush 补写上一轮残留 pending 失败，将在本轮结束后再次重试:', flushOutcome.reason);
-                }
-                else if (flushOutcome?.status === 'superseded') {
-                    logWarn_ACU(`[剧情推进] [Plot] flush 放弃残留 pending（原因: ${flushOutcome.reason}）`);
-                }
-            }
-            catch (error) {
-                logWarn_ACU('[剧情推进] [Plot] flush 补写上一轮残留 pending 时发生异常，跳过:', error);
-            }
-        }
-        const worldbookReadContext = createPlotWorldbookReadContext_ACU({
-            resolveCharacterLorebookNames: () => resolveCharacterLorebookNamesStable_ACU(),
-            // 表名占位符候选作用域：与剧情世界书实际来源一致（manual 选择或角色绑定），
-            // 避免为解析 {{表名}} 隐式枚举全部世界书。
-            resolveTableCandidates: async () => {
-                const plotCfg = plotSettings?.plotWorldbookConfig;
-                const worldbookSource = plotCfg?.source || plotSettings?.worldbookSource || 'character';
-                if (worldbookSource === 'manual') {
-                    return Array.isArray(plotCfg?.manualSelection) ? plotCfg.manualSelection : (plotSettings?.selectedWorldbooks || []);
-                }
-                return resolveCharacterLorebookNamesStable_ACU();
-            },
-            signal: abortController_ACU?.signal,
-        });
-        try {
-            _set_pendingFinalGenerationGreenlights_ACU([]);
-            const clearGreenlightsOutcome = await clearFinalGenerationGreenlights_ACU(worldbookReadContext);
-            if (clearGreenlightsOutcome.status === 'failed') {
-                // 直接把安全摘要对象作为 cause，避免二次压缩为 {category, phase} 丢失 subphase/strict 字段。
-                // category='aborted' 由 plot-entry 恢复为取消语义；其余错误失败关闭。
-                const cause = clearGreenlightsOutcome.error || { category: 'unknown', phase: 'clear_final_generation_greenlights' };
-                throw new PlotStageError_ACU('clear_final_generation_greenlights', 'worldbook preflight failed', cause);
-            }
-            if (clearGreenlightsOutcome.status === 'isolated_stale' && clearGreenlightsOutcome.staleBookNames.length > 0) {
-                logWarn_ACU('[剧情推进] 部分世界书已失效（可能被删除/改名），已隔离，其余世界书继续工作。', {
-                    phase: 'clear_final_generation_greenlights',
-                    staleBookNames: clearGreenlightsOutcome.staleBookNames,
-                });
-            }
-            ensurePlotTasksCompat_ACU(plotSettings, { syncLegacy: true });
-            let enabledTasks = getEnabledPlotTasks_ACU(plotSettings);
-            if (!enabledTasks.length) {
-                logWarn_ACU('[剧情推进] 当前没有可执行的启用任务。');
-                return {
-                    finalMessage: null,
-                    successfulResults: [],
-                    failedResults: [],
-                    aggregatedTags: new Map(),
-                    enabledTaskCount: 0,
-                };
-            }
-            const sharedContext = await buildPlotSharedContext_ACU(plotSettings, userMessage, {
-                inputForHash,
-                hasExistingUserMessage,
-                readContext: worldbookReadContext,
-            });
-            sharedContext.worldbookReadContext = worldbookReadContext;
-            checkPlotAbortRequested_ACU();
-            const agentAvailability = await resolveAgentWorldbookFilterAvailability_ACU(worldbookReadContext);
-            const agentWorldbookControl = agentAvailability.available ? agentAvailability.control : null;
-            const effectivePlotSettings = agentWorldbookControl
-                ? { ...plotSettings, agentWorldbookControl }
-                : plotSettings;
-            sharedContext.plotSettings = effectivePlotSettings;
-            sharedContext.agentWorldbookAvailability = agentAvailability;
-            if (agentWorldbookControl)
-                sharedContext.agentWorldbookControl = agentWorldbookControl;
-            const agentExecutionMode = agentWorldbookControl?.agentPlotExecutionMode === 'concurrent'
-                ? 'concurrent'
-                : 'sequential';
-            let agentDecisionPromise = null;
-            async function applyAgentFinalGreenlights_ACU(agentDecision) {
-                const finalGenerationGreenlights = agentDecision.active === true && Array.isArray(agentDecision.finalGenerationGreenlights)
-                    ? agentDecision.finalGenerationGreenlights
-                    : [];
-                _set_pendingFinalGenerationGreenlights_ACU(finalGenerationGreenlights);
-                if (agentDecision.active === true) {
-                    await writeFinalGenerationGreenlights_ACU(finalGenerationGreenlights);
-                }
-            }
-            if (agentWorldbookControl && agentExecutionMode === 'concurrent') {
-                sharedContext.forceNormalWorldbook = true;
-                agentDecisionPromise = runAgentDecisionForPlot_ACU({
-                    plotSettings: effectivePlotSettings,
-                    agentWorldbookControl,
-                    userMessage,
-                    sharedContext,
-                    enabledTasks,
-                    requireTaskPlan: false,
-                });
-            }
-            else if (agentWorldbookControl) {
-                const agentDecision = await runAgentDecisionForPlot_ACU({
-                    plotSettings: effectivePlotSettings,
-                    agentWorldbookControl,
-                    userMessage,
-                    sharedContext,
-                    enabledTasks,
-                });
-                sharedContext.agentDecision = agentDecision;
-                await applyAgentFinalGreenlights_ACU(agentDecision);
-                if (agentDecision.active === true) {
-                    enabledTasks = Array.isArray(agentDecision.effectiveTasks) ? agentDecision.effectiveTasks : [];
-                }
-            }
-            if (!enabledTasks.length) {
-                logDebug_ACU('[剧情推进] Agent 决策本轮不执行任何推进任务。');
-                return {
-                    finalMessage: null,
-                    successfulResults: [],
-                    failedResults: [],
-                    aggregatedTags: new Map(),
-                    enabledTaskCount: 0,
-                };
-            }
-            const stageGroups = groupPlotTasksByStage_ACU(enabledTasks);
-            const historyTagMap = buildPlotTagMapFromText_ACU(sharedContext.lastPlotContent || '', null);
-            // 构建历史检索选项，供任务级历史回溯使用
-            const historyAnchorText = String(inputForHash ?? userMessage ?? '');
-            const historyLookupOptions = hasExistingUserMessage && historyAnchorText.trim()
-                ? {
-                    beforeUserInputHash: hashUserInput_ACU(historyAnchorText),
-                    beforeUserInputText: historyAnchorText,
-                }
-                : {};
-            const successfulResults = [];
-            const failedResults = [];
-            let aggregatedTags = new Map();
-            let completedSuccessfulResults = [];
-            let aggregatedInjectOnlyTagNames = new Set();
-            for (let stageIndex = 0; stageIndex < stageGroups.length; stageIndex++) {
-                const stageGroup = stageGroups[stageIndex];
-                let stageEffectivePreset = String(settings_ACU.plotApiPreset || '').trim();
-                for (const stageTask of stageGroup.tasks) {
-                    const taskId = String(stageTask?.id || '').trim();
-                    const mappedPreset = taskId ? String(getPlotTaskApiPresetOverrides_ACU$1()[taskId] || '').trim() : '';
-                    const legacyTaskPreset = String(stageTask?.taskApiPreset || '').trim();
-                    const explicitTaskPreset = mappedPreset || legacyTaskPreset;
-                    if (explicitTaskPreset) {
-                        stageEffectivePreset = explicitTaskPreset;
-                        break;
-                    }
-                }
-                logDebug_ACU(`[剧情推进] 阶段 ${stageGroup.stage} 开始执行，任务级API预设将按各任务独立决议。`);
-                const stageRelayTagMap = new Map(aggregatedTags);
-                const stageResults = await Promise.all(stageGroup.tasks.map((task) => {
-                    const stageTask = stageEffectivePreset
-                        ? { ...task, taskApiPreset: stageEffectivePreset }
-                        : task;
-                    return executeSinglePlotTask_ACU(stageTask, sharedContext, {
-                        relayTagMap: stageRelayTagMap,
-                        historyTagMap,
-                        historyLookupOptions,
-                    });
-                }));
-                checkPlotAbortRequested_ACU();
-                const stageSuccessfulResults = stageResults.filter((result) => result?.success);
-                const stageFailedResults = stageResults.filter((result) => result && !result.success);
-                successfulResults.push(...stageSuccessfulResults);
-                failedResults.push(...stageFailedResults);
-                completedSuccessfulResults = [...successfulResults];
-                if (stageFailedResults.length > 0) {
-                    stageFailedResults.forEach((result) => {
-                        logWarn_ACU(`[剧情推进] [阶段:${result.stage ?? stageGroup.stage}] [任务:${result.taskName || result.taskId || '未命名任务'}] 未产出有效结果: ${result.error || '未知错误'}`);
-                    });
-                    const failedTaskNames = stageFailedResults.map((result) => result.taskName || result.taskId || '未命名任务').join('、');
-                    if (agentDecisionPromise) {
-                        await agentDecisionPromise;
-                    }
-                    return {
-                        finalMessage: null,
-                        successfulResults,
-                        failedResults,
-                        aggregatedTags,
-                        enabledTaskCount: enabledTasks.length,
-                        abortedByStageFailure: true,
-                        failedStage: stageGroup.stage,
-                        errorMessage: `剧情任务阶段 ${stageGroup.stage} 执行失败（${failedTaskNames}），后续阶段已停止。`,
-                    };
-                }
-                const { aggregated: stageAggregated, injectOnlyTagNames: stageInjectOnly } = aggregatePlotTaskTags_ACU(completedSuccessfulResults);
-                aggregatedTags = stageAggregated;
-                stageInjectOnly.forEach((name) => aggregatedInjectOnlyTagNames.add(name));
-                logDebug_ACU(`[剧情推进] 阶段 ${stageGroup.stage} 已完成，成功任务数: ${stageSuccessfulResults.length}`);
-            }
-            if (!successfulResults.length) {
-                if (agentDecisionPromise) {
-                    await agentDecisionPromise;
-                }
-                return {
-                    finalMessage: null,
-                    successfulResults,
-                    failedResults,
-                    aggregatedTags: new Map(),
-                    enabledTaskCount: enabledTasks.length,
-                };
-            }
-            if (agentDecisionPromise) {
-                const agentDecision = await agentDecisionPromise;
-                checkPlotAbortRequested_ACU();
-                await applyAgentFinalGreenlights_ACU(agentDecision);
-            }
-            const finalMessage = sharedContext.finalCodeInjectionDirectiveContent
-                ? buildFinalPlotInjectionMessage_ACU(sharedContext.finalSystemDirectiveContent, successfulResults, aggregatedTags, aggregatedInjectOnlyTagNames, sharedContext.finalCodeInjectionDirectiveContent)
-                : buildFinalPlotInjectionMessage_ACU(sharedContext.finalSystemDirectiveContent, successfulResults, aggregatedTags, aggregatedInjectOnlyTagNames);
-            const saveContent = buildPlotSaveContentFromTaskResults_ACU(successfulResults);
-            const userInputHash = hashUserInput_ACU(inputForHash);
-            const finalMessageHash = hashUserInput_ACU(finalMessage);
-            const roundId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-            const chatId = currentChatFileIdentifier_ACU || '';
-            _set_tempPlotToSave_ACU({
-                content: saveContent,
-                userInputHash,
-                userInputText: inputForHash,
-                finalMessageHash,
-                roundId,
-                taskResults: successfulResults,
-                // P1-T1.1: 绑定当前聊天标识，供 flush/延迟路径跨聊天校验
-                chatId,
-            });
-            // 对象引用仅用于识别旧延迟回调是否被新 pending 取代；roundId 才是消息持久化身份。
-            logDebug_ACU('[剧情推进] [Plot] 已暂存plot数据，roundId:', roundId, '，用户输入哈希:', userInputHash, '，原始文本长度:', inputForHash?.length || 0);
-            const saveOutcome = await savePlotToLatestMessage_ACU(true);
-            if (saveOutcome?.status === 'committed') {
-                logDebug_ACU(`[剧情推进] [Plot] 已写入并提交到目标消息索引 ${saveOutcome.targetIndex}`);
-            }
-            else if (saveOutcome?.status === 'deferred') {
-                logDebug_ACU('[剧情推进] [Plot] 目标消息尚未出现，已转入延迟提交，不阻塞本轮推进');
-            }
-            else if (saveOutcome?.status === 'failed') {
-                logWarn_ACU(`[剧情推进] [Plot] 本轮 Plot 提交失败（${saveOutcome.reason}），pending 已保留待重试`);
-            }
-            else if (saveOutcome?.status === 'superseded') {
-                logWarn_ACU(`[剧情推进] [Plot] 本轮 Plot 被取代（${saveOutcome.reason}），未写入`);
-            }
-            return {
-                finalMessage,
-                successfulResults,
-                failedResults,
-                aggregatedTags,
-                enabledTaskCount: enabledTasks.length,
-            };
-        }
-        finally {
-            worldbookReadContext.dispose();
-        }
-    }
-    // ═══ 世界书内容获取 ═══
-    async function resolveCharacterLorebookNamesStable_ACU() {
-        const initialScope = capturePlotRuntimeScope_ACU();
-        const readOnce = async (attempt) => {
-            checkPlotAbortRequested_ACU();
-            const beforeScope = capturePlotRuntimeScope_ACU();
-            if (initialScope.reliable && !isSamePlotRuntimeScope_ACU(initialScope, beforeScope)) {
-                logWarn_ACU('[剧情推进][世界书] 角色绑定解析取消：读取前作用域已变化。', {
-                    phase: 'resolve_character',
-                    attempt,
-                    initialScope: summarizePlotRuntimeScope_ACU(initialScope),
-                    currentScope: summarizePlotRuntimeScope_ACU(beforeScope),
-                });
-                throw new CharacterLorebookScopeChangedError_ACU();
-            }
-            const charLorebooks = await getCurrentCharacterWorldbookBinding_ACU();
-            const afterScope = capturePlotRuntimeScope_ACU();
-            if (initialScope.reliable && !isSamePlotRuntimeScope_ACU(initialScope, afterScope)) {
-                logWarn_ACU('[剧情推进][世界书] 角色绑定解析取消：读取后作用域已变化。', {
-                    phase: 'resolve_character',
-                    attempt,
-                    initialScope: summarizePlotRuntimeScope_ACU(initialScope),
-                    currentScope: summarizePlotRuntimeScope_ACU(afterScope),
-                });
-                throw new CharacterLorebookScopeChangedError_ACU();
-            }
-            return charLorebooks.orderedNames;
-        };
-        try {
-            const names = await readOnce(1);
-            return names;
-        }
-        catch (error) {
-            if (!isTransientLorebookNotFoundError_ACU(error))
-                throw error;
-            if (!initialScope.reliable) {
-                logWarn_ACU('[剧情推进][世界书] 角色绑定首次读取失败：作用域不可靠，已禁用重试。', {
-                    phase: 'resolve_character',
-                    attempt: 1,
-                    scope: summarizePlotRuntimeScope_ACU(initialScope),
-                    error: summarizePlotRuntimeError_ACU(error),
-                });
-                throw error;
-            }
-            await abortableDelay(CHARACTER_LOREBOOK_RETRY_DELAY_MS_ACU, abortController_ACU?.signal);
-            checkPlotAbortRequested_ACU();
-            const retryScope = capturePlotRuntimeScope_ACU();
-            if (!isSamePlotRuntimeScope_ACU(initialScope, retryScope)) {
-                logWarn_ACU('[剧情推进][世界书] 角色绑定重试取消：等待期间作用域已变化。', {
-                    phase: 'resolve_character',
-                    attempt: 1,
-                    initialScope: summarizePlotRuntimeScope_ACU(initialScope),
-                    currentScope: summarizePlotRuntimeScope_ACU(retryScope),
-                });
-                throw new CharacterLorebookScopeChangedError_ACU();
-            }
-            try {
-                const names = await readOnce(2);
-                logDebug_ACU('[剧情推进][世界书] 角色绑定世界书在第 2 次读取后恢复。');
-                return names;
-            }
-            catch (retryError) {
-                logWarn_ACU('[剧情推进][世界书] 角色绑定世界书读取失败，已达到重试上限。', {
-                    phase: 'resolve_character',
-                    attempt: 2,
-                    scope: summarizePlotRuntimeScope_ACU(capturePlotRuntimeScope_ACU()),
-                    error: summarizePlotRuntimeError_ACU(retryError),
-                });
-                throw retryError;
-            }
-        }
-    }
-    /** 获取剧情推进功能的世界书内容（默认开启，无需检查 worldbookEnabled） */
-    async function getWorldbookContentForPlot_ACU(apiSettings, userMessage, extraBaseText = '', options = []) {
-        if (!apiSettings) {
-            logWarn_ACU('[剧情推进] apiSettings 为空，无法获取世界书');
-            return '';
-        }
-        logDebug_ACU('[剧情推进] Starting to get combined worldbook content with shared placeholder pipeline...');
-        try {
-            let bookNames = [];
-            const plotCfg = (apiSettings && apiSettings.plotWorldbookConfig) ? apiSettings.plotWorldbookConfig : null;
-            const worldbookSource = plotCfg?.source || apiSettings.worldbookSource || 'character';
-            const worldbookOptions = normalizePlotWorldbookContentOptions_ACU(options);
-            logDebug_ACU('[剧情推进] 世界书来源模式:', worldbookSource);
-            if (worldbookSource === 'manual') {
-                bookNames = plotCfg?.manualSelection || apiSettings.selectedWorldbooks || [];
-                logDebug_ACU('[剧情推进] 手动选择的世界书:', bookNames);
-            }
-            else {
-                logDebug_ACU('[剧情推进] 使用角色绑定的世界书模式');
-                try {
-                    if (worldbookOptions.readContext) {
-                        bookNames = await worldbookOptions.readContext.characterLorebookNamesPromise;
-                    }
-                    else {
-                        bookNames = await resolveCharacterLorebookNamesStable_ACU();
-                    }
-                }
-                catch (error) {
-                    if (error?.message === 'TaskAbortedByUser' || error?.name === 'AbortError' || String(error?.message || '').toLowerCase().includes('aborted')) {
-                        throw error;
-                    }
-                    logError_ACU('[剧情推进] 获取角色世界书失败:', {
-                        phase: 'resolve_character',
-                        scope: summarizePlotRuntimeScope_ACU(capturePlotRuntimeScope_ACU()),
-                        error: summarizePlotRuntimeError_ACU(error),
-                    });
-                    throw createStrictLorebookReadError_ACU({
-                        status: error instanceof CharacterLorebookScopeChangedError_ACU ? 'scope_changed' : 'read_failed',
-                        source: 'plot_runtime',
-                        validationPolicy: 'trusted_direct',
-                        runId: worldbookOptions.readContext?.runId || '',
-                        entriesByBook: {},
-                        invalidBookNames: [],
-                        failedBookNames: [],
-                        failedBooks: [],
-                        staleBookNames: [],
-                    });
-                }
-            }
-            bookNames = [...new Set((Array.isArray(bookNames) ? bookNames : []).filter(Boolean))];
-            logDebug_ACU('[剧情推进] 世界书扫描目标已解析。', {
-                source: worldbookSource,
-                bookCount: bookNames.length,
-            });
-            if (bookNames.length === 0) {
-                logWarn_ACU('[剧情推进] 没有找到任何世界书，$1 将为空');
-                return '';
-            }
-            const hasAgentScanLimit = apiSettings?.agentWorldbookControl?.contextSettingsConfigured === true;
-            const rawAgentScanLimit = apiSettings?.agentWorldbookControl?.contextSettings?.plotWorldbookScanMessageLimit;
-            const agentContextSettings = hasAgentScanLimit && Number.isFinite(Number(rawAgentScanLimit))
-                ? normalizeAgentContextSettings_ACU(apiSettings?.agentWorldbookControl?.contextSettings)
-                : null;
-            const hasPlotScanDepth = apiSettings.worldbookScanDepth !== undefined &&
-                apiSettings.worldbookScanDepth !== null &&
-                apiSettings.worldbookScanDepth !== '' &&
-                Number.isFinite(Number(apiSettings.worldbookScanDepth));
-            const historyLimit = agentContextSettings
-                ? agentContextSettings.plotWorldbookScanMessageLimit
-                : hasPlotScanDepth
-                    ? Math.max(0, Math.trunc(Number(apiSettings.worldbookScanDepth)))
-                    : (Number.isFinite(apiSettings.contextTurnCount) ? Math.max(1, Math.trunc(apiSettings.contextTurnCount)) : 3);
-            const chatArray = getChatArray_ACU();
-            const recentMessages = historyLimit > 0 ? chatArray.slice(-historyLimit) : [];
-            const historyAndUserText = `${recentMessages.map((message) => message.mes || '').join('\n')}\n${userMessage || ''}`;
-            const enabledMap = plotCfg?.enabledEntries;
-            const hasAnySelection = enabledMap && typeof enabledMap === 'object' && Object.keys(enabledMap).length > 0;
-            let entriesByBook = worldbookOptions.entriesByBook;
-            if (worldbookOptions.readContext && !entriesByBook) {
-                const strictRead = await getLorebookEntriesStrict_ACU(bookNames, {
-                    source: worldbookSource === 'manual' ? 'manual_validation' : 'plot_runtime',
-                    validationPolicy: worldbookSource === 'manual' ? 'validate_list' : 'trusted_direct',
-                    runId: worldbookOptions.readContext.runId,
-                    context: worldbookOptions.readContext,
-                });
-                if (strictRead.status !== 'success')
-                    throw createStrictLorebookReadError_ACU(strictRead);
-                entriesByBook = strictRead.entriesByBook;
-            }
-            const agentGreenlightKeySet = new Set(worldbookOptions.agentGreenlights
-                .map(ref => `${String(ref?.bookName || '').trim()}\u0000${String(ref?.uid || '').trim()}`)
-                .filter(key => !key.startsWith('\u0000') && !key.endsWith('\u0000')));
-            const isAgentControlledWorldbook = worldbookOptions.agentMode === 'agent-controlled';
-            const entryStateView = isAgentControlledWorldbook ? 'live' : 'pre_takeover';
-            let entryStateSnapshot;
-            let entryStateSnapshotSignature = '';
-            if (entryStateView === 'pre_takeover') {
-                try {
-                    const resolvedSnapshot = await resolvePreTakeoverWorldbookSnapshot_ACU(worldbookOptions.readContext);
-                    entryStateSnapshot = resolvedSnapshot.snapshot;
-                    entryStateSnapshotSignature = resolvedSnapshot.expectedSignature;
-                }
-                catch (error) {
-                    logWarn_ACU('[剧情推进] 无法读取 Agent 世界书接管快照，普通剧情世界书将使用 live 状态。', {
-                        phase: 'read_pre_takeover_snapshot',
-                        scope: summarizePlotRuntimeScope_ACU(capturePlotRuntimeScope_ACU()),
-                        error: summarizePlotRuntimeError_ACU(error),
-                    });
-                }
-            }
-            return await buildCombinedWorldbookContentByStrategy_ACU({
-                logPrefix: '[剧情推进]',
-                bookNames,
-                formatEntry: (entry) => String(entry?.content || '').trim(),
-                baseScanText: [historyAndUserText, extraBaseText || ''].filter(Boolean).join('\n'),
-                includeConstantEntriesInBaseScan: true,
-                entryStateView,
-                entryStateSnapshot,
-                entryStateSnapshotSignature,
-                excludeEntry: worldbookOptions.excludeEntry,
-                entryScope: worldbookOptions.entryScope,
-                entriesByBook,
-                includeGeneratedEntries: worldbookOptions.includeGeneratedEntries,
-                includeEntry: (entry) => {
-                    const normalizedComment = entry.normalizedComment || '';
-                    const isAgentGreenlight = agentGreenlightKeySet.has(`${String(entry.bookName || '').trim()}\u0000${String(entry.uid || '').trim()}`);
-                    if (isAgentGreenlight)
-                        return true;
-                    const isOutlineEntry = normalizedComment.startsWith('TavernDB-ACU-OutlineTable');
-                    const isSummaryIndexEntry = normalizedComment.startsWith('TavernDB-ACU-CustomExport-纪要索引');
-                    if (isOutlineEntry || isSummaryIndexEntry) {
-                        return false;
-                    }
-                    const isDbGenerated = normalizedComment.startsWith('TavernDB-ACU-') ||
-                        normalizedComment.startsWith('总结条目') ||
-                        normalizedComment.startsWith('小总结条目') ||
-                        normalizedComment.startsWith('重要人物条目');
-                    if (!isDbGenerated && isEntryBlocked_ACU$1(entry)) {
-                        logDebug_ACU(`[剧情推进] 条目被屏蔽: "${entry.rawComment || entry.comment || entry.name || ''}"`);
-                        return false;
-                    }
-                    return true;
-                },
-                isSelected: (entry) => {
-                    const normalizedComment = entry.normalizedComment || '';
-                    const isDbGenerated = normalizedComment.startsWith('TavernDB-ACU-') ||
-                        normalizedComment.startsWith('总结条目') ||
-                        normalizedComment.startsWith('小总结条目') ||
-                        normalizedComment.startsWith('重要人物条目');
-                    const isAgentGreenlight = agentGreenlightKeySet.has(`${String(entry.bookName || '').trim()}\u0000${String(entry.uid || '').trim()}`);
-                    if (isAgentGreenlight)
-                        return true;
-                    if (isAgentControlledWorldbook && isAgentControlledWorldbookEntryForPlot_ACU(entry))
-                        return false;
-                    if (!isAgentControlledWorldbook && entry?._acuPreTakeoverSnapshotHit === true && entry.enabled !== false)
-                        return true;
-                    if (!hasAnySelection)
-                        return true;
-                    if (isDbGenerated)
-                        return true;
-                    const list = enabledMap?.[entry.bookName];
-                    if (typeof list === 'undefined')
-                        return true;
-                    if (!Array.isArray(list))
-                        return true;
-                    return list.includes(entry.uid);
-                },
-                forceIncludeEntry: (entry) => {
-                    return agentGreenlightKeySet.has(`${String(entry.bookName || '').trim()}\u0000${String(entry.uid || '').trim()}`);
-                },
-                onEntriesFiltered: (entries) => {
-                    logDebug_ACU('[剧情推进] 过滤后的条目总数:', entries.length);
-                },
-                onSelectedEntries: (entries) => {
-                    logDebug_ACU('[剧情推进] SillyTavern中启用的条目数量:', entries.length);
-                },
-            });
-        }
-        catch (error) {
-            if (error?.message === 'TaskAbortedByUser' || error?.name === 'AbortError' || String(error?.message || '').toLowerCase().includes('aborted')) {
-                throw error;
-            }
-            if (String(error?.message || '').startsWith('StrictLorebookRead:'))
-                throw error;
-            logError_ACU('[剧情推进] 处理世界书内容时发生错误:', {
-                phase: 'process_worldbook_content',
-                scope: summarizePlotRuntimeScope_ACU(capturePlotRuntimeScope_ACU()),
-                error: summarizePlotRuntimeError_ACU(error),
-            });
-            return '';
-        }
-    }
-    async function resolveAgentFinalPromptWorldbookNames_ACU(apiSettings) {
-        let bookNames = [];
-        const plotCfg = (apiSettings && apiSettings.plotWorldbookConfig) ? apiSettings.plotWorldbookConfig : null;
-        const worldbookSource = plotCfg?.source || apiSettings.worldbookSource || 'character';
-        if (worldbookSource === 'manual') {
-            bookNames = plotCfg?.manualSelection || apiSettings.selectedWorldbooks || [];
-        }
-        else {
-            bookNames = await resolveCharacterLorebookNamesStable_ACU();
-        }
-        return [...new Set((Array.isArray(bookNames) ? bookNames : []).filter(Boolean).map(name => String(name).trim()).filter(Boolean))];
-    }
-    /**
-     * 获取 Agent 正文生成接管范围内的所有结构化世界书 skill 条目。
-     *
-     * 这个入口服务最终正文 hook 的原生世界书残留过滤：
-     * - 返回 Agent 控制范围内所有可 skillify 的世界书条目；
-     * - 不依赖本轮 finalGenerationGreenlights allowlist；
-     * - 不依赖关键词触发，避免漏掉“未放行但被 SillyTavern 原生触发”的条目；
-     * - 保留 content/comment/position/depth/role/order，供过滤阶段构造删除候选。
-     */
-    async function getAgentControlledWorldbookEntriesForFinalPrompt_ACU(apiSettings) {
-        if (!apiSettings) {
-            logWarn_ACU('[剧情推进] apiSettings 为空，无法获取 Agent 控制范围正文世界书条目');
-            return [];
-        }
-        try {
-            let bookNames = [];
-            try {
-                bookNames = await resolveAgentFinalPromptWorldbookNames_ACU(apiSettings);
-            }
-            catch (error) {
-                logError_ACU('[剧情推进] 获取角色世界书失败，无法收集 Agent 控制范围正文世界书条目:', {
-                    phase: 'resolve_agent_final_prompt_character',
-                    scope: summarizePlotRuntimeScope_ACU(capturePlotRuntimeScope_ACU()),
-                    error: summarizePlotRuntimeError_ACU(error),
-                });
-                return [];
-            }
-            if (bookNames.length === 0)
-                return [];
-            return await collectCombinedWorldbookEntriesByStrategy_ACU({
-                logPrefix: '[剧情推进][Agent正文绿灯过滤目录]',
-                bookNames,
-                baseScanText: '',
-                includeConstantEntriesInBaseScan: false,
-                includeEntry: (entry) => isAgentControlledFinalPromptWorldbookEntry_ACU(entry),
-                isSelected: () => true,
-                forceIncludeEntry: () => true,
-                onEntriesFiltered: (entries) => {
-                    logDebug_ACU('[剧情推进][Agent正文绿灯过滤目录] Agent 控制范围 skill 条目候选数量:', entries.length);
-                },
-            });
-        }
-        catch (error) {
-            logError_ACU('[剧情推进] 处理 Agent 控制范围正文世界书条目时发生错误:', {
-                phase: 'process_agent_controlled_entries',
-                scope: summarizePlotRuntimeScope_ACU(capturePlotRuntimeScope_ACU()),
-                error: summarizePlotRuntimeError_ACU(error),
-            });
-            return [];
-        }
-    }
-    /**
-     * 获取 Agent 正文生成放行的结构化世界书条目。
-     *
-     * 这个入口只服务 finalGenerationGreenlights：
-     * - 不修改酒馆世界书条目状态；
-     * - 不依赖关键词触发；
-     * - 不混入未被 Agent 放行的普通世界书条目；
-     * - 保留 position/depth/role/order，用于正文生成时按原世界书位置注入。
-     */
-    async function getAgentGreenlightWorldbookEntriesForPlot_ACU(apiSettings, agentGreenlights = []) {
-        if (!apiSettings) {
-            logWarn_ACU('[剧情推进] apiSettings 为空，无法获取 Agent 正文世界书绿灯');
-            return [];
-        }
-        const agentGreenlightKeySet = new Set((Array.isArray(agentGreenlights) ? agentGreenlights : [])
-            .map(ref => `${String(ref?.bookName || '').trim()}\u0000${String(ref?.uid || '').trim()}`)
-            .filter(key => !key.startsWith('\u0000') && !key.endsWith('\u0000')));
-        if (agentGreenlightKeySet.size === 0)
-            return [];
-        try {
-            let bookNames = [];
-            try {
-                bookNames = await resolveAgentFinalPromptWorldbookNames_ACU(apiSettings);
-            }
-            catch (error) {
-                logError_ACU('[剧情推进] 获取角色世界书失败，无法注入 Agent 正文世界书绿灯:', {
-                    phase: 'resolve_agent_greenlight_character',
-                    scope: summarizePlotRuntimeScope_ACU(capturePlotRuntimeScope_ACU()),
-                    error: summarizePlotRuntimeError_ACU(error),
-                });
-                return [];
-            }
-            if (bookNames.length === 0)
-                return [];
-            return await collectCombinedWorldbookEntriesByStrategy_ACU({
-                logPrefix: '[剧情推进][Agent正文绿灯]',
-                bookNames,
-                baseScanText: '',
-                includeConstantEntriesInBaseScan: false,
-                includeEntry: (entry) => {
-                    return agentGreenlightKeySet.has(`${String(entry.bookName || '').trim()}\u0000${String(entry.uid || '').trim()}`);
-                },
-                isSelected: (entry) => {
-                    return agentGreenlightKeySet.has(`${String(entry.bookName || '').trim()}\u0000${String(entry.uid || '').trim()}`);
-                },
-                forceIncludeEntry: (entry) => {
-                    return agentGreenlightKeySet.has(`${String(entry.bookName || '').trim()}\u0000${String(entry.uid || '').trim()}`);
-                },
-                onEntriesFiltered: (entries) => {
-                    logDebug_ACU('[剧情推进][Agent正文绿灯] Agent 放行条目候选数量:', entries.length);
-                },
-                onSelectedEntries: (entries) => {
-                    logDebug_ACU('[剧情推进][Agent正文绿灯] Agent 放行条目启用数量:', entries.length);
-                },
-            });
-        }
-        catch (error) {
-            logError_ACU('[剧情推进] 处理 Agent 正文世界书绿灯时发生错误:', {
-                phase: 'process_agent_greenlight_entries',
-                scope: summarizePlotRuntimeScope_ACU(capturePlotRuntimeScope_ACU()),
-                error: summarizePlotRuntimeError_ACU(error),
-            });
-            return [];
-        }
-    }
-    /**
-     * 获取 Agent 正文生成放行的世界书内容。
-     *
-     * 保留字符串入口用于既有调用方；正文生成位置敏感场景应优先使用
-     * getAgentGreenlightWorldbookEntriesForPlot_ACU 以保留 depth/order/role。
-     */
-    async function getAgentGreenlightWorldbookContentForPlot_ACU(apiSettings, agentGreenlights = []) {
-        const finalEntries = await getAgentGreenlightWorldbookEntriesForPlot_ACU(apiSettings, agentGreenlights);
-        const combinedContent = formatCombinedWorldbookEntries_ACU(finalEntries, (entry) => String(entry?.content || '').trim());
-        if (combinedContent) {
-            logDebug_ACU('[剧情推进][Agent正文绿灯] Agent 正文世界书绿灯内容已生成，长度:', combinedContent.length);
-        }
-        return combinedContent;
-    }
-
-    /**
-     * service/runtime/plot-runtime/plot-entry.ts
-     * 剧情推进 — 规划入口（runOptimizationLogic）
-     * 从 helpers-plot-runtime.ts 拆出（L1401-L1512）
-     */
-    const PLOT_RUNTIME_BUILD_VERSION_ACU = "1.1.0" || 'unknown';
-    /**
-     * 精确取消判定：只认 AbortError / TaskAbortedByUser / 世界书读取取消分类，
-     * 不再用 message.includes('aborted') 误伤普通错误；并对 null/undefined 拒绝值安全。
-     */
-    function isTaskAbortedError_ACU(error) {
-        // PlotStageError 的 cause 已由 clearFinalGenerationGreenlights 透传安全摘要；
-        // category='aborted' 必须恢复为取消语义，不伪装成普通预检失败。
-        if (isPlotStageError_ACU(error)) {
-            const cause = error.cause;
-            if (cause && typeof cause === 'object') {
-                const category = cause.category;
-                if (category === 'aborted')
-                    return true;
-            }
-            return false;
-        }
-        if (error && typeof error === 'object') {
-            const name = error.name;
-            if (name === 'AbortError')
-                return true;
-            const message = error.message;
-            if (typeof message === 'string' && message === 'TaskAbortedByUser')
-                return true;
-        }
-        return isLorebookReadAbortedError_ACU(error);
-    }
-    /**
-     * 核心优化逻辑（纯 service 层：读数据→业务决策→写数据→构造返回值）。
-     */
-    async function runOptimizationLogic_ACU(userMessage, options = {}) {
-        const { originalUserInput, hasExistingUserMessage = false } = options;
-        const inputForHash = originalUserInput || userMessage;
-        const initialScope = capturePlotRuntimeScope_ACU();
-        if (runOptimizationLogic_ACU.__inFlight) {
-            const inflightText = String(runOptimizationLogic_ACU.__inFlightText || '');
-            const t = String(userMessage || '');
-            if (t && inflightText && t === inflightText) {
-                logDebug_ACU('[剧情推进] Duplicate planning call skipped (same text, in-flight).');
-            }
-            else {
-                logDebug_ACU('[剧情推进] Planning skipped (another planning in-flight).');
-            }
-            return { success: false, skipped: true, reason: 'inflight' };
-        }
-        runOptimizationLogic_ACU.__inFlight = true;
-        runOptimizationLogic_ACU.__inFlightText = String(userMessage || '');
-        let originalUserInputForAbort_ACU = userMessage || '';
-        try {
-            planningGuard_ACU.inProgress = true;
-            const currentSettings = settings_ACU.plotSettings || {};
-            const plotSettings = {
-                ...DEFAULT_PLOT_SETTINGS_ACU,
-                ...currentSettings,
-            };
-            if (!plotSettings.enabled || isFlightModeActive_ACU()) {
-                return { success: false, skipped: true, reason: 'disabled' };
-            }
-            _set_abortController_ACU(new AbortController());
-            const runtimeResult = await runPlotTasksRuntime_ACU(plotSettings, userMessage, {
-                inputForHash,
-                hasExistingUserMessage,
-            });
-            if (!runtimeResult?.finalMessage) {
-                if (runtimeResult?.abortedByStageFailure) {
-                    return {
-                        success: false,
-                        errorType: 'stage_failure',
-                        errorMessage: runtimeResult.errorMessage || `剧情任务阶段 ${runtimeResult.failedStage ?? '?'} 执行失败，后续阶段已停止。`,
-                        failedStage: runtimeResult.failedStage,
-                        enabledTaskCount: runtimeResult.enabledTaskCount,
-                        successCount: runtimeResult.successfulResults?.length ?? 0,
-                        failCount: runtimeResult.failedResults?.length ?? 0,
-                    };
-                }
-                else if (runtimeResult?.enabledTaskCount > 0) {
-                    return {
-                        success: false,
-                        errorType: 'all_failed',
-                        errorMessage: `共 ${runtimeResult.enabledTaskCount} 个剧情任务均未返回有效结果，操作已取消。`,
-                        enabledTaskCount: runtimeResult.enabledTaskCount,
-                    };
-                }
-                else {
-                    return {
-                        success: false,
-                        errorType: 'no_tasks',
-                        errorMessage: '当前没有可执行的剧情任务。',
-                        enabledTaskCount: 0,
-                    };
-                }
-            }
-            const aggregatedTagNames = runtimeResult.aggregatedTags instanceof Map
-                ? Array.from(runtimeResult.aggregatedTags.keys())
-                : [];
-            if (aggregatedTagNames.length > 0) {
-                logDebug_ACU(`[剧情推进] 成功聚合标签: ${aggregatedTagNames.join(', ')}`);
-            }
-            return {
-                success: true,
-                finalMessage: runtimeResult.finalMessage,
-                successCount: runtimeResult.successfulResults.length,
-                failCount: runtimeResult.failedResults.length,
-                enabledTaskCount: runtimeResult.enabledTaskCount,
-                aggregatedTagNames,
-                hasPartialFailure: runtimeResult.failedResults.length > 0,
-            };
-        }
-        catch (error) {
-            if (isTaskAbortedError_ACU(error)) {
-                return { success: false, aborted: true, manual: true, restoreText: originalUserInputForAbort_ACU };
-            }
-            if (isPlotStageError_ACU(error) && error.phase === 'clear_final_generation_greenlights') {
-                logError_ACU('[剧情推进] 世界书预检失败，本轮已停止。', {
-                    phase: error.phase,
-                    build: PLOT_RUNTIME_BUILD_VERSION_ACU,
-                    error: summarizePlotRuntimeError_ACU(error),
-                });
-                return {
-                    success: false,
-                    errorType: 'worldbook_preflight_failure',
-                    errorMessage: '剧情推进的世界书预检失败，请检查绑定/选择的世界书。',
-                };
-            }
-            logError_ACU('[剧情推进] 在核心优化逻辑中发生错误:', {
-                phase: 'top_level',
-                build: PLOT_RUNTIME_BUILD_VERSION_ACU,
-                initialScope: summarizePlotRuntimeScope_ACU(initialScope),
-                errorScope: summarizePlotRuntimeScope_ACU(capturePlotRuntimeScope_ACU()),
-                error: summarizePlotRuntimeError_ACU(error),
-            });
-            return {
-                success: false,
-                errorType: 'exception',
-                errorMessage: '剧情规划大师在处理时发生错误。',
-            };
-        }
-        finally {
-            planningGuard_ACU.inProgress = false;
-            _set_abortController_ACU(null);
-            runOptimizationLogic_ACU.__inFlight = false;
-            runOptimizationLogic_ACU.__inFlightText = '';
-        }
-    }
-
-    /**
-     * service/runtime/plot-runtime/index.ts
-     * 剧情推进运行时入口 — re-export 所有公共 API
-     * 保持与原 helpers-plot-runtime.ts 完全相同的公共接口
-     */
-    // 数据格式化
-
-    /**
-     * src/service/worldbook/macro-resolver.ts — 世界书宏解析器
-     *
-     * 负责对世界书条目内容中包含的酒馆宏（如 {{webSearchResults}}, {{user}}, {{char}}, {{getvar::...}} 等）
-     * 进行动态展开，对齐酒馆原生 Lorebook 插入上下文时的宏替换机制。
-     */
-    /**
-     * 替换世界书条目文本中的酒馆宏（同步模式）
-     *
-     * @param text 待替换的条目文本
-     * @returns 宏展开后的真实文本。若环境不可用或发生错误，安全降级返回原文本。
-     */
-    function substituteWorldbookMacros_ACU(text) {
-        if (!text || typeof text !== 'string')
-            return text || '';
-        if (!text.includes('{{'))
-            return text;
-        try {
-            const globalScope = typeof window !== 'undefined' ? window : (typeof globalThis !== 'undefined' ? globalThis : null);
-            const st = globalScope?.SillyTavern || SillyTavern_API_ACU;
-            const ctx = typeof st?.getContext === 'function' ? st.getContext() : null;
-            // 1. 优先调用 SillyTavern.getContext().substituteParamsExtended
-            // 这是酒馆最完整的宏解析引擎，支持扩展注册宏（如 webSearchResults）与变量宏
-            if (typeof ctx?.substituteParamsExtended === 'function') {
-                const res = ctx.substituteParamsExtended(text);
-                if (typeof res === 'string')
-                    return res;
-            }
-            // 2. 尝试 TavernHelper 提供的 substitudeMacros
-            const th = globalScope?.TavernHelper || TavernHelper_API_ACU;
-            if (typeof th?.substitudeMacros === 'function') {
-                const res = th.substitudeMacros(text);
-                if (typeof res === 'string')
-                    return res;
-            }
-            // 3. 降级尝试 SillyTavern.getContext().substituteParams
-            if (typeof ctx?.substituteParams === 'function') {
-                const res = ctx.substituteParams(text);
-                if (typeof res === 'string')
-                    return res;
-            }
-            // 4. 降级尝试全局宏解析函数
-            if (typeof globalScope?.substituteParamsExtended === 'function') {
-                const res = globalScope.substituteParamsExtended(text);
-                if (typeof res === 'string')
-                    return res;
-            }
-            if (typeof globalScope?.substitudeMacros === 'function') {
-                const res = globalScope.substitudeMacros(text);
-                if (typeof res === 'string')
-                    return res;
-            }
-            if (typeof globalScope?.substituteParams === 'function') {
-                const res = globalScope.substituteParams(text);
-                if (typeof res === 'string')
-                    return res;
-            }
-        }
-        catch (error) {
-            logWarn_ACU('[Worldbook] 解析条目宏失败，保留原文本:', error);
-        }
-        return text;
-    }
-    /**
-     * 替换世界书条目文本中的酒馆宏（异步模式，完整支持可能返回 Promise 的宏扩展）
-     *
-     * @param text 待替换的条目文本
-     * @returns 宏展开后的真实文本。
-     */
-    async function substituteWorldbookMacrosAsync_ACU(text) {
-        if (!text || typeof text !== 'string')
-            return text || '';
-        if (!text.includes('{{'))
-            return text;
-        try {
-            const globalScope = typeof window !== 'undefined' ? window : (typeof globalThis !== 'undefined' ? globalThis : null);
-            const st = globalScope?.SillyTavern || SillyTavern_API_ACU;
-            const ctx = typeof st?.getContext === 'function' ? st.getContext() : null;
-            // 1. 优先调用 SillyTavern.getContext().substituteParamsExtended
-            if (typeof ctx?.substituteParamsExtended === 'function') {
-                const res = ctx.substituteParamsExtended(text);
-                const resolved = res instanceof Promise ? await res : res;
-                if (typeof resolved === 'string')
-                    return resolved;
-            }
-            // 2. 尝试 TavernHelper 提供的 substitudeMacros
-            const th = globalScope?.TavernHelper || TavernHelper_API_ACU;
-            if (typeof th?.substitudeMacros === 'function') {
-                const res = th.substitudeMacros(text);
-                const resolved = res instanceof Promise ? await res : res;
-                if (typeof resolved === 'string')
-                    return resolved;
-            }
-            // 3. 降级尝试 SillyTavern.getContext().substituteParams
-            if (typeof ctx?.substituteParams === 'function') {
-                const res = ctx.substituteParams(text);
-                const resolved = res instanceof Promise ? await res : res;
-                if (typeof resolved === 'string')
-                    return resolved;
-            }
-            // 4. 降级尝试全局宏解析函数
-            if (typeof globalScope?.substituteParamsExtended === 'function') {
-                const res = globalScope.substituteParamsExtended(text);
-                const resolved = res instanceof Promise ? await res : res;
-                if (typeof resolved === 'string')
-                    return resolved;
-            }
-            if (typeof globalScope?.substitudeMacros === 'function') {
-                const res = globalScope.substitudeMacros(text);
-                const resolved = res instanceof Promise ? await res : res;
-                if (typeof resolved === 'string')
-                    return resolved;
-            }
-            if (typeof globalScope?.substituteParams === 'function') {
-                const res = globalScope.substituteParams(text);
-                const resolved = res instanceof Promise ? await res : res;
-                if (typeof resolved === 'string')
-                    return resolved;
-            }
-        }
-        catch (error) {
-            logWarn_ACU('[Worldbook] 异步解析条目宏失败，保留原文本:', error);
-        }
-        return text;
-    }
-
-    /**
-     * service/runtime/helpers-table-lock.ts — 表格锁定与索引
-     * 从 helpers-remaining.ts 拆出
-     */
-    function getTableLockScopeKey_ACU() {
-        const chatKey = (currentChatFileIdentifier_ACU || 'default').trim() || 'default';
-        const isolationKey = getCurrentIsolationKey_ACU() || '';
-        return `${chatKey}::${isolationKey}`;
-    }
-    function ensureTableLockStore_ACU() {
-        if (!settings_ACU.tableUpdateLocks || typeof settings_ACU.tableUpdateLocks !== 'object') {
-            settings_ACU.tableUpdateLocks = {};
-        }
-        if (!settings_ACU.specialIndexLocks || typeof settings_ACU.specialIndexLocks !== 'object') {
-            settings_ACU.specialIndexLocks = {};
-        }
-    }
-    function getTableLocksForSheet_ACU(sheetKey) {
-        const scopeKey = getTableLockScopeKey_ACU();
-        const bucket = settings_ACU?.tableUpdateLocks?.[scopeKey]?.[sheetKey] || {};
-        return {
-            rows: new Set(Array.isArray(bucket.rows) ? bucket.rows : []),
-            cols: new Set(Array.isArray(bucket.cols) ? bucket.cols : []),
-            cells: new Set(Array.isArray(bucket.cells) ? bucket.cells : []),
-        };
-    }
-    function saveTableLocksForSheet_ACU(sheetKey, lockState) {
-        if (!sheetKey)
-            return;
-        ensureTableLockStore_ACU();
-        const scopeKey = getTableLockScopeKey_ACU();
-        if (!settings_ACU.tableUpdateLocks[scopeKey])
-            settings_ACU.tableUpdateLocks[scopeKey] = {};
-        settings_ACU.tableUpdateLocks[scopeKey][sheetKey] = {
-            rows: Array.from(lockState.rows || []),
-            cols: Array.from(lockState.cols || []),
-            cells: Array.from(lockState.cells || []),
-        };
-        saveSettings_ACU();
-    }
-    function deleteTableLocksForSheet_ACU(sheetKey, { save = true } = {}) {
-        const normalizedSheetKey = String(sheetKey || '').trim();
-        if (!normalizedSheetKey)
-            return false;
-        const scopeKey = getTableLockScopeKey_ACU();
-        let changed = false;
-        const tableLocks = settings_ACU?.tableUpdateLocks?.[scopeKey];
-        if (tableLocks && typeof tableLocks === 'object' && !Array.isArray(tableLocks)
-            && Object.prototype.hasOwnProperty.call(tableLocks, normalizedSheetKey)) {
-            delete tableLocks[normalizedSheetKey];
-            changed = true;
-        }
-        const specialIndexLocks = settings_ACU?.specialIndexLocks?.[scopeKey];
-        if (specialIndexLocks && typeof specialIndexLocks === 'object' && !Array.isArray(specialIndexLocks)
-            && Object.prototype.hasOwnProperty.call(specialIndexLocks, normalizedSheetKey)) {
-            delete specialIndexLocks[normalizedSheetKey];
-            changed = true;
-        }
-        if (save && changed)
-            saveSettings_ACU();
-        return changed;
-    }
-    function toggleRowLock_ACU(sheetKey, rowIndex) {
-        const lockState = getTableLocksForSheet_ACU(sheetKey);
-        if (lockState.rows.has(rowIndex))
-            lockState.rows.delete(rowIndex);
-        else
-            lockState.rows.add(rowIndex);
-        saveTableLocksForSheet_ACU(sheetKey, lockState);
-    }
-    function toggleColLock_ACU(sheetKey, colIndex) {
-        const lockState = getTableLocksForSheet_ACU(sheetKey);
-        if (lockState.cols.has(colIndex))
-            lockState.cols.delete(colIndex);
-        else
-            lockState.cols.add(colIndex);
-        saveTableLocksForSheet_ACU(sheetKey, lockState);
-    }
-    function toggleCellLock_ACU(sheetKey, rowIndex, colIndex) {
-        const lockState = getTableLocksForSheet_ACU(sheetKey);
-        const key = `${rowIndex}:${colIndex}`;
-        if (lockState.cells.has(key))
-            lockState.cells.delete(key);
-        else
-            lockState.cells.add(key);
-        saveTableLocksForSheet_ACU(sheetKey, lockState);
-    }
-    function isSpecialIndexLockEnabled_ACU(sheetKey) {
-        const scopeKey = getTableLockScopeKey_ACU();
-        const bucket = settings_ACU?.specialIndexLocks?.[scopeKey] || {};
-        if (typeof bucket[sheetKey] === 'boolean')
-            return bucket[sheetKey];
-        return true; // 默认锁定
-    }
-    function setSpecialIndexLockEnabled_ACU(sheetKey, enabled) {
-        if (!sheetKey)
-            return;
-        ensureTableLockStore_ACU();
-        const scopeKey = getTableLockScopeKey_ACU();
-        if (!settings_ACU.specialIndexLocks[scopeKey])
-            settings_ACU.specialIndexLocks[scopeKey] = {};
-        settings_ACU.specialIndexLocks[scopeKey][sheetKey] = !!enabled;
-        saveSettings_ACU();
-    }
-    function clearCurrentTableLocks_ACU({ save = true } = {}) {
-        const scopeKey = getTableLockScopeKey_ACU();
-        const result = {
-            scopeKey,
-            removedTableLocks: false,
-            removedSpecialIndexLocks: false,
-            changed: false,
-        };
-        if (settings_ACU.tableUpdateLocks && typeof settings_ACU.tableUpdateLocks === 'object' && !Array.isArray(settings_ACU.tableUpdateLocks)) {
-            if (Object.prototype.hasOwnProperty.call(settings_ACU.tableUpdateLocks, scopeKey)) {
-                delete settings_ACU.tableUpdateLocks[scopeKey];
-                result.removedTableLocks = true;
-                result.changed = true;
-            }
-        }
-        else if (settings_ACU.tableUpdateLocks !== undefined) {
-            settings_ACU.tableUpdateLocks = {};
-            result.changed = true;
-        }
-        if (settings_ACU.specialIndexLocks && typeof settings_ACU.specialIndexLocks === 'object' && !Array.isArray(settings_ACU.specialIndexLocks)) {
-            if (Object.prototype.hasOwnProperty.call(settings_ACU.specialIndexLocks, scopeKey)) {
-                delete settings_ACU.specialIndexLocks[scopeKey];
-                result.removedSpecialIndexLocks = true;
-                result.changed = true;
-            }
-        }
-        else if (settings_ACU.specialIndexLocks !== undefined) {
-            settings_ACU.specialIndexLocks = {};
-            result.changed = true;
-        }
-        if (save && result.changed) {
-            saveSettings_ACU();
-        }
-        return result;
-    }
-    function getSummaryIndexColumnIndex_ACU(table) {
-        try {
-            if (!table || !Array.isArray(table.content) || !Array.isArray(table.content[0]))
-                return -1;
-            const headers = table.content[0].slice(1);
-            if (!headers.length)
-                return -1;
-            let idx = headers.findIndex(h => {
-                if (typeof h !== 'string')
-                    return false;
-                return /编码|索引/.test(h);
-            });
-            if (idx === -1)
-                idx = headers.length - 1;
-            return idx;
-        }
-        catch (e) {
-            return -1;
-        }
-    }
-    function formatSummaryIndexCode_ACU(num) {
-        const n = Math.max(1, parseInt(num, 10) || 1);
-        return `AM${String(n).padStart(4, '0')}`;
-    }
-    function applySummaryIndexSequenceToTable_ACU(table, colIndex) {
-        if (!table || !Array.isArray(table.content) || colIndex < 0)
-            return;
-        for (let i = 1; i < table.content.length; i++) {
-            const row = table.content[i];
-            if (!Array.isArray(row))
-                continue;
-            row[colIndex + 1] = formatSummaryIndexCode_ACU(i);
-        }
-    }
-    function applySpecialIndexSequenceToSummaryTables_ACU(dataObj) {
-        if (!dataObj || typeof dataObj !== 'object')
-            return;
-        Object.keys(dataObj).forEach(sheetKey => {
-            if (!sheetKey.startsWith('sheet_'))
-                return;
-            const table = dataObj[sheetKey];
-            if (!table || !isSummaryOrOutlineTable_ACU(table.name))
-                return;
-            if (!isSpecialIndexLockEnabled_ACU(sheetKey))
-                return;
-            const colIndex = getSummaryIndexColumnIndex_ACU(table);
-            if (colIndex < 0)
-                return;
-            applySummaryIndexSequenceToTable_ACU(table, colIndex);
-        });
-    }
-
-    /**
-     * service/runtime/helpers-remaining.ts — 辅助函数集入口文件
-     * 原 4,263 行代码已按职责拆分为以下子模块：
-     *   - helpers-context-tags.ts    — 上下文标签提取/过滤
-     *   - helpers-table-lock.ts      — 表格锁定与索引
-     *   - helpers-data-merge.ts      — 数据合并/格式化/首楼初始化/阈值
-     *   - helpers-template-vars.ts   — 模板变量系统（random/calc/max/min/seed/cell/cond/if）
-     *   - helpers-plot-runtime.ts    — 剧情推进运行时（task执行/历史/规划/世界书内容）
-     *
-     * 本文件保留 handleChatCompletionReady_ACU（依赖多个子模块，不适合放入任何单一子模块），
-     * 并 re-export 所有子模块的公开 API。
-     */
-    function normalizeAgentWorldbookDepth_ACU(value) {
-        const depth = typeof value === 'number' ? value : parseInt(String(value ?? ''), 10);
-        return Number.isFinite(depth) && depth > 0 ? Math.floor(depth) : 1;
-    }
-    function normalizeAgentWorldbookRole_ACU(value, position) {
-        const role = String(value || '').trim().toLowerCase();
-        if (role === 'user' || role === 'assistant' || role === 'system')
-            return role;
-        const pos = String(position || '').trim().toLowerCase();
-        if (pos === 'at_depth_as_user')
-            return 'user';
-        if (pos === 'at_depth_as_assistant')
-            return 'assistant';
-        return 'system';
-    }
-    function normalizeAgentWorldbookPosition_ACU(value) {
-        const position = String(value || '').trim().toLowerCase();
-        if (position === 'before_char' || position === 'before_character' || position === 'before_character_definition' || position === '0')
-            return 'worldInfoBefore';
-        if (position === 'after_char' || position === 'after_character' || position === 'after_character_definition' || position === '1')
-            return 'worldInfoAfter';
-        return 'inChat';
-    }
-    function formatAgentWorldbookEntryForPrompt_ACU(entry) {
-        const content = substituteWorldbookMacros_ACU(String(entry?.content || '')).trim();
-        if (!content)
-            return '';
-        const comment = String(entry?.comment || '').trim();
-        const marker = comment ? `[ACU Agent Greenlight: ${comment}]` : '[ACU Agent Greenlight]';
-        return `${marker}\n${content}`;
-    }
-    function findAgentWorldbookPromptMessageIndex_ACU(messages, identifier) {
-        return (Array.isArray(messages) ? messages : []).findIndex((message) => {
-            if (!message || typeof message !== 'object')
-                return false;
-            return message.identifier === identifier || message.id === identifier || message.name === identifier;
-        });
-    }
-    function appendAgentWorldbookContentToMessage_ACU(message, content) {
-        if (!message || typeof message !== 'object' || !content)
-            return false;
-        if (typeof message.content === 'string') {
-            message.content = [message.content, content].filter(chunk => typeof chunk === 'string' && chunk.trim()).join('\n\n');
-            return true;
-        }
-        if (Array.isArray(message.content)) {
-            const textPart = message.content.find((part) => part && part.type === 'text' && typeof part.text === 'string');
-            if (textPart) {
-                textPart.text = [textPart.text, content].filter(chunk => typeof chunk === 'string' && chunk.trim()).join('\n\n');
-            }
-            else {
-                message.content.unshift({ type: 'text', text: content });
-            }
-            return true;
-        }
-        message.content = content;
-        return true;
-    }
-    function escapeAgentWorldbookRegExp_ACU(value) {
-        return String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    }
-    function normalizeAgentWorldbookFilteredText_ACU(value) {
-        return String(value || '')
-            .replace(/[ \t]+\n/g, '\n')
-            .replace(/\n{3,}/g, '\n\n')
-            .trim();
-    }
-    function buildNativeWorldbookGreenlightRemovalCandidates_ACU(entry) {
-        const content = String(entry?.content || '').trim();
-        if (!content)
-            return [];
-        const comment = String(entry?.comment || entry?.rawComment || entry?.name || '').trim();
-        const candidates = [];
-        const addCandidate = (text, requiresComment) => {
-            const normalized = String(text || '').trim();
-            if (!normalized)
-                return;
-            if (candidates.some(candidate => candidate.text === normalized))
-                return;
-            candidates.push({ text: normalized, requiresComment });
-        };
-        if (comment) {
-            addCandidate(`# ${comment}\n${content}`, true);
-            addCandidate(`[ACU Agent Greenlight: ${comment}]\n${content}`, true);
-        }
-        addCandidate(content, false);
-        return candidates.sort((a, b) => b.text.length - a.text.length);
-    }
-    function isNativeWorldbookPromptMessage_ACU(message) {
-        if (!message || typeof message !== 'object')
-            return false;
-        if (message.identifier === 'worldInfoBefore' || message.identifier === 'worldInfoAfter')
-            return true;
-        if (message.id === 'worldInfoBefore' || message.id === 'worldInfoAfter')
-            return true;
-        if (message.name === 'worldInfoBefore' || message.name === 'worldInfoAfter')
-            return true;
-        return false;
-    }
-    function shouldFilterNativeWorldbookMessage_ACU(message) {
-        if (!message || typeof message !== 'object')
-            return false;
-        if (message.injected === true)
-            return false;
-        if (isNativeWorldbookPromptMessage_ACU(message))
-            return true;
-        return String(message.role || '').trim().toLowerCase() === 'system';
-    }
-    function removeNativeWorldbookGreenlightText_ACU(text, entries, allowRawContentOnly) {
-        let result = String(text || '');
-        let removedCount = 0;
-        for (const entry of Array.isArray(entries) ? entries : []) {
-            const comment = String(entry?.comment || entry?.rawComment || entry?.name || '').trim();
-            const candidates = buildNativeWorldbookGreenlightRemovalCandidates_ACU(entry);
-            for (const candidate of candidates) {
-                if (!allowRawContentOnly && !candidate.requiresComment)
-                    continue;
-                if (candidate.requiresComment && comment && !result.includes(comment))
-                    continue;
-                const pattern = new RegExp(`(?:\\n{0,2})${escapeAgentWorldbookRegExp_ACU(candidate.text)}(?:\\n{0,2})`, 'g');
-                const before = result;
-                result = result.replace(pattern, '\n\n');
-                if (result !== before)
-                    removedCount++;
-            }
-        }
-        return {
-            text: removedCount > 0 ? normalizeAgentWorldbookFilteredText_ACU(result) : text,
-            removedCount,
-        };
-    }
-    function filterNativeWorldbookGreenlightsFromMessages_ACU(messages, entries) {
-        if (!Array.isArray(messages) || !Array.isArray(entries) || entries.length === 0)
-            return 0;
-        let totalRemoved = 0;
-        for (const message of messages) {
-            if (!shouldFilterNativeWorldbookMessage_ACU(message))
-                continue;
-            const allowRawContentOnly = isNativeWorldbookPromptMessage_ACU(message);
-            if (typeof message.content === 'string') {
-                const result = removeNativeWorldbookGreenlightText_ACU(message.content, entries, allowRawContentOnly);
-                message.content = result.text;
-                totalRemoved += result.removedCount;
-            }
-            else if (Array.isArray(message.content)) {
-                for (const part of message.content) {
-                    if (!part || part.type !== 'text' || typeof part.text !== 'string')
-                        continue;
-                    const result = removeNativeWorldbookGreenlightText_ACU(part.text, entries, allowRawContentOnly);
-                    part.text = result.text;
-                    totalRemoved += result.removedCount;
-                }
-            }
-        }
-        return totalRemoved;
-    }
-    function buildAgentWorldbookRefKeySet_ACU(refs) {
-        const keySet = new Set();
-        for (const ref of Array.isArray(refs) ? refs : []) {
-            const bookName = String(ref?.bookName || '').trim();
-            const uid = ref?.uid;
-            if (!bookName || uid === null || uid === undefined || String(uid).trim() === '')
-                continue;
-            keySet.add(`${bookName}\u0000${String(uid).trim()}`);
-        }
-        return keySet;
-    }
-    function isAgentWorldbookEntryAllowed_ACU(entry, allowedKeySet) {
-        if (allowedKeySet.size === 0)
-            return false;
-        const bookName = String(entry?.bookName || '').trim();
-        const uid = entry?.uid;
-        if (!bookName || uid === null || uid === undefined || String(uid).trim() === '')
-            return false;
-        return allowedKeySet.has(`${bookName}\u0000${String(uid).trim()}`);
-    }
-    function buildAgentWorldbookInjectionItems_ACU(entries) {
-        return (Array.isArray(entries) ? entries : [])
-            .map(entry => {
-            const content = formatAgentWorldbookEntryForPrompt_ACU(entry);
-            if (!content)
-                return null;
-            const order = Number(entry?.order);
-            return {
-                entry,
-                content,
-                order: Number.isFinite(order) ? order : 0,
-                position: normalizeAgentWorldbookPosition_ACU(entry?.position),
-            };
-        })
-            .filter(Boolean);
-    }
-    function injectAgentWorldbookEntriesIntoMessages_ACU(messages, entries) {
-        const items = buildAgentWorldbookInjectionItems_ACU(entries);
-        const positionedGroups = {
-            worldInfoBefore: items.filter(item => item.position === 'worldInfoBefore').sort((a, b) => a.order - b.order),
-            worldInfoAfter: items.filter(item => item.position === 'worldInfoAfter').sort((a, b) => a.order - b.order),
-            inChat: items.filter(item => item.position === 'inChat'),
-        };
-        let injectedMessageCount = 0;
-        for (const identifier of ['worldInfoBefore', 'worldInfoAfter']) {
-            const content = positionedGroups[identifier].map(item => item.content).join('\n\n').trim();
-            if (!content)
-                continue;
-            const targetIndex = findAgentWorldbookPromptMessageIndex_ACU(messages, identifier);
-            if (targetIndex >= 0 && appendAgentWorldbookContentToMessage_ACU(messages[targetIndex], content)) {
-                injectedMessageCount++;
-            }
-            else {
-                logDebug_ACU(`[提示词模板] 未找到 ${identifier} 消息，Agent 正文世界书绿灯降级为 system injected message。`);
-                messages.push({ role: 'system', content, injected: true });
-                injectedMessageCount++;
-            }
-        }
-        const groups = new Map();
-        for (const item of positionedGroups.inChat) {
-            const depth = normalizeAgentWorldbookDepth_ACU(item.entry?.depth);
-            const role = normalizeAgentWorldbookRole_ACU(item.entry?.role, item.entry?.position);
-            if (!groups.has(depth))
-                groups.set(depth, new Map());
-            const roleGroups = groups.get(depth);
-            if (!roleGroups.has(role))
-                roleGroups.set(role, []);
-            roleGroups.get(role).push({
-                order: item.order,
-                content: item.content,
-            });
-        }
-        let totalInsertedMessages = 0;
-        const roleOrder = ['system', 'user', 'assistant'];
-        // 对齐 SillyTavern openai.js 的 populationInjectionPrompts：该 hook 阶段的
-        // messages 仍是 reverse 前的顺序，depth=i 的注入点是 i + 已插入消息数，
-        // 之后由 SillyTavern 统一 reverse 成最终请求顺序。不能用 messages.length - depth，
-        // 否则会落到靠近最后 role 的位置，表现为被合并到错误身份附近。
-        const sortedDepths = Array.from(groups.keys()).sort((a, b) => a - b);
-        for (const depth of sortedDepths) {
-            const roleGroups = groups.get(depth);
-            const injectionMessages = roleOrder
-                .map(role => {
-                const content = (roleGroups.get(role) || [])
-                    .sort((a, b) => b.order - a.order)
-                    .map(item => item.content)
-                    .join('\n\n')
-                    .trim();
-                return content ? { role, content, injected: true } : null;
-            })
-                .filter(Boolean);
-            if (injectionMessages.length === 0)
-                continue;
-            const insertIndex = Math.min(messages.length, Math.max(0, depth + totalInsertedMessages));
-            messages.splice(insertIndex, 0, ...injectionMessages);
-            injectedMessageCount += injectionMessages.length;
-            totalInsertedMessages += injectionMessages.length;
-        }
-        return injectedMessageCount;
-    }
-    function getTableDataForPrompt_ACU() {
-        return currentJsonTableData_ACU || {};
-    }
-    async function handleChatCompletionReady_ACU(data) {
-        logDebug_ACU('[提示词模板] handleChatCompletionReady_ACU 被调用');
-        logDebug_ACU('[提示词模板] settings_ACU?.promptTemplateSettings:', settings_ACU?.promptTemplateSettings);
-        if (!settings_ACU?.promptTemplateSettings?.enabled) {
-            logDebug_ACU('[提示词模板] 功能未启用，跳过处理');
-            return;
-        }
-        if (!data || !data.messages || !Array.isArray(data.messages)) {
-            return;
-        }
-        const finalGenerationGreenlights = Array.isArray(pendingFinalGenerationGreenlights_ACU) ? [...pendingFinalGenerationGreenlights_ACU] : [];
-        const shouldHandleAgentWorldbookFinalPrompt = isWorldbookTakeoverActive_ACU() || finalGenerationGreenlights.length > 0;
-        const startTime = Date.now();
-        logDebug_ACU('[提示词模板] 开始处理酒馆提示词...');
-        if (shouldHandleAgentWorldbookFinalPrompt) {
-            try {
-                const allAgentSkillWorldbookEntries = await getAgentControlledWorldbookEntriesForFinalPrompt_ACU(settings_ACU?.plotSettings || {});
-                const allowedFinalGreenlightKeySet = buildAgentWorldbookRefKeySet_ACU(finalGenerationGreenlights);
-                const entriesToFilter = (Array.isArray(allAgentSkillWorldbookEntries) ? allAgentSkillWorldbookEntries : [])
-                    .filter(entry => !isAgentWorldbookEntryAllowed_ACU(entry, allowedFinalGreenlightKeySet));
-                const filteredNativeCount = filterNativeWorldbookGreenlightsFromMessages_ACU(data.messages, entriesToFilter);
-                if (filteredNativeCount > 0) {
-                    logDebug_ACU('[提示词模板] 已过滤酒馆原生正文世界书绿灯片段，数量:', filteredNativeCount);
-                }
-            }
-            catch (e) {
-                logDebug_ACU('[提示词模板] 运行时 Agent 正文世界书绿灯过滤失败，已跳过本轮过滤:', e);
-            }
-        }
-        const lastPlotContent = getPlotFromHistory_ACU();
-        logDebug_ACU('[提示词模板] $6 最新一层推进数据:', lastPlotContent ? `长度=${lastPlotContent.length}` : '(空)');
-        const context = {
-            seedContent: getLatestAIMessageContent_ACU(),
-            allTablesJson: getTableDataForPrompt_ACU(),
-            plotContent: lastPlotContent
-        };
-        const processPromptTemplateContent_ACU = (content) => {
-            if (typeof content !== 'string' || !content) {
-                return typeof content === 'string' ? content : '';
-            }
-            let processedContent = content;
-            processedContent = parseRandomTags_ACU(processedContent);
-            processedContent = replaceRandomVariables_ACU(processedContent);
-            const contextForCalc = { allTablesJson: context.allTablesJson };
-            processedContent = parseCalcTags_ACU(processedContent, contextForCalc);
-            processedContent = parseMaxTags_ACU(processedContent, contextForCalc);
-            processedContent = parseMinTags_ACU(processedContent, contextForCalc);
-            processedContent = replaceCalcVariables_ACU(processedContent);
-            processedContent = replaceMaxVariables_ACU(processedContent);
-            processedContent = replaceMinVariables_ACU(processedContent);
-            // [P4] {[db...]}/{[sql...]} 值替换（SQLite 模式下，在 <if> 之前执行）
-            processedContent = replaceDbSqlVariables(processedContent);
-            processedContent = parseIfBlockRecursive_ACU(processedContent, context, 0);
-            return processedContent;
-        };
-        let processedCount = 0;
-        for (const message of data.messages) {
-            if (typeof message.content === 'string') {
-                const originalContent = message.content;
-                message.content = processPromptTemplateContent_ACU(message.content);
-                if (message.content !== originalContent)
-                    processedCount++;
-            }
-            else if (Array.isArray(message.content)) {
-                for (const part of message.content) {
-                    if (part.type === 'text' && part.text) {
-                        const originalText = part.text;
-                        part.text = processPromptTemplateContent_ACU(part.text);
-                        if (part.text !== originalText)
-                            processedCount++;
-                    }
-                }
-            }
-        }
-        const endTime = Date.now();
-        logDebug_ACU(`[提示词模板] 处理完成，共处理 ${processedCount} 个消息块，耗时 ${endTime - startTime}ms`);
-    }
-
-    // pipeline.ts
-    // 从 05_core_tail.js 迁入
-    async function updateReadableLorebookEntry_ACU(createIfNeeded = false, isImport = false, targetLorebookOverride = null, dataOverride = null) {
-        // [健全性] 新对话开场白阶段：禁止自动创建/更新世界书条目
-        // - 仅影响非导入流程（isImport=false）
-        // - 仅在“无任何用户消息”的开场白阶段生效
-        // - 用户一旦开始对话，会自动解除抑制
-        if (!isImport) {
-            maybeLiftWorldbookSuppression_ACU();
-            if (shouldSuppressWorldbookInjection_ACU()) {
-                // 注意：这里必须“只抑制注入/创建”，但不能抑制“清理旧条目/回退导致的删除”。
-                // 因此在抑制期间，我们仍然执行一次清理，以确保新开对话会清除旧世界书条目。
-                try {
-                    await deleteAllGeneratedEntries_ACU$1();
-                    logDebug_ACU('[Worldbook] Greeting-stage suppression: cleanup-only (no create/update).');
-                }
-                catch (e) {
-                    logWarn_ACU('[Worldbook] Greeting-stage cleanup-only failed:', e);
-                }
-                return;
-            }
-        }
-        // [新增] 分别从最新的标准表和总结表数据源中拉取数据并合并
-        let mergedData = null;
-        if (dataOverride) {
-            // 填表保存后调用方已经持有本轮权威快照，不需要再从聊天历史回放。
-            mergedData = JSON.parse(JSON.stringify(dataOverride));
-            _set_currentJsonTableData_ACU(mergedData);
-        }
-        else if (isImport) {
-            // 外部导入时，直接使用 currentJsonTableData_ACU
-            mergedData = currentJsonTableData_ACU;
-        }
-        else {
-            // 冷启动/切换聊天/显式刷新时，才使用全表合并逻辑从整段聊天记录恢复最新版本。
-            await loadAllChatMessages_ACU();
-            const mergedFromHistory = await mergeAllIndependentTables_ACU();
-            if (mergedFromHistory) {
-                mergedData = mergedFromHistory;
-                // 同步内存中的全局数据，确保后续调用保持一致
-                _set_currentJsonTableData_ACU(mergedFromHistory);
-            }
-            else {
-                // 如果合并失败，退回到当前内存数据避免中断
-                mergedData = currentJsonTableData_ACU;
-            }
-        }
-        if (!mergedData) {
-            logWarn_ACU('Update readable lorebook aborted: no data available.');
-            return;
-        }
-        const { readableText, importantPersonsTable, summaryTable, outlineTable } = formatJsonToReadable_ACU(mergedData);
-        const hasNonEmptyVisibleCell_ACU = (table) => {
-            const content = table?.content;
-            if (!Array.isArray(content) || content.length <= 1)
-                return false;
-            let visibleColumns;
-            try {
-                visibleColumns = getSheetColumnProjection_ACU(table).visibleColumns
-                    .filter(column => column.sourceIndex > 0);
-            }
-            catch {
-                return false;
-            }
-            for (let r = 1; r < content.length; r++) {
-                const row = content[r];
-                if (!Array.isArray(row))
-                    continue;
-                for (const column of visibleColumns) {
-                    const cell = row[column.sourceIndex];
-                    if (cell === null || cell === undefined)
-                        continue;
-                    if (typeof cell === 'string') {
-                        if (cell.trim() !== '')
-                            return true;
-                    }
-                    else if (typeof cell === 'number') {
-                        if (!Number.isNaN(cell))
-                            return true;
-                    }
-                    else {
-                        return true;
-                    }
-                }
-            }
-            return false;
-        };
-        const hasAnyNonEmptyCell_ACU = (data) => {
-            if (!data)
-                return false;
-            const sheetKeys = Object.keys(data).filter(k => k.startsWith('sheet_'));
-            for (const sheetKey of sheetKeys) {
-                if (hasNonEmptyVisibleCell_ACU(data[sheetKey]))
-                    return true;
-            }
-            return false;
-        };
-        const hasNonEmptyCellData_ACU = hasAnyNonEmptyCell_ACU(mergedData);
-        const hasReadableContent_ACU = !!(readableText && readableText.trim() !== '' && !readableText.includes('数据库为空。'));
-        let isDatabaseEmpty = false;
-        if (isImport) {
-            // [修复] 该判空放宽逻辑仅对“外部导入”生效：
-            // - 外部导入可能只选择“单独导出到世界书”的表格，此时 readableText 会故意为空；
-            // - 重要人物表 / 总结表 / 总体大纲也会被 formatJsonToReadable_ACU 排除在 readableText 之外。
-            // 只要 mergedData 里仍有非空单元格，就必须继续走世界书条目创建链路。
-            isDatabaseEmpty = !hasNonEmptyCellData_ACU;
-            if (!hasReadableContent_ACU && hasNonEmptyCellData_ACU) {
-                logDebug_ACU('[Worldbook][Import] readableText 为空，但 mergedData 仍有有效单元格；按“数据库非空”继续创建世界书条目。');
-            }
-        }
-        else {
-            if (!readableText || readableText.trim() === '' || readableText.includes('数据库为空。')) {
-                isDatabaseEmpty = true;
-            }
-            else if (!hasNonEmptyCellData_ACU) {
-                isDatabaseEmpty = true;
-            }
-        }
-        // Call all the individual entry updaters
-        await updateImportantPersonsRelatedEntries_ACU(importantPersonsTable, isImport, targetLorebookOverride);
-        await updateSummaryTableEntries_ACU(summaryTable, isImport, targetLorebookOverride);
-        await updateOutlineTableEntry_ACU(outlineTable, isImport, targetLorebookOverride);
-        // [修复] 自定义导出/按行拆分条目是否需要注入，应以 mergedData 中是否存在真实单元格数据为准，
-        // 不能再依赖 readableText 判空。
-        // 否则当所有表格都开启“按行拆分”后，readableText 会为空，进而误判为“数据库为空”，
-        // 导致本应创建的拆分世界书条目被整体跳过。
-        if (hasNonEmptyCellData_ACU) {
-            await updateCustomTableExports_ACU(mergedData, isImport, targetLorebookOverride);
-        }
-        else {
-            await updateCustomTableExports_ACU(null, isImport, targetLorebookOverride); // 仅清理旧自定义导出条目，不创建新条目
-        }
-        // [修复] 外部导入时优先使用 targetLorebookOverride 参数，避免临时修改 worldbookConfig 被兜底补齐逻辑覆盖
-        const primaryLorebookName = targetLorebookOverride || await getInjectionTargetLorebook_ACU();
-        if (primaryLorebookName) {
-            try {
-                const IMPORT_PREFIX = getImportBatchPrefix_ACU$1();
-                // [修改] 加入隔离标识前缀
-                const isoPrefix = getIsolationPrefix_ACU();
-                const baseReadableComment = isImport ? `${IMPORT_PREFIX}TavernDB-ACU-ReadableDataTable` : 'TavernDB-ACU-ReadableDataTable';
-                const READABLE_LOREBOOK_COMMENT = isoPrefix + baseReadableComment;
-                // [修复] 外部导入的包裹条目必须带外部导入前缀，避免被 deleteAllGeneratedEntries_ACU 当作“本体注入条目”清理
-                const WRAPPER_START_COMMENT = isoPrefix + (isImport ? `${IMPORT_PREFIX}TavernDB-ACU-WrapperStart` : 'TavernDB-ACU-WrapperStart');
-                const WRAPPER_END_COMMENT = isoPrefix + (isImport ? `${IMPORT_PREFIX}TavernDB-ACU-WrapperEnd` : 'TavernDB-ACU-WrapperEnd');
-                const entries = await getLorebookEntries_ACU(primaryLorebookName);
-                const usedOrders = buildUsedOrderSet_ACU(entries);
-                const db2Entry = entries.find(e => e.comment === READABLE_LOREBOOK_COMMENT);
-                const templateObjForGlobalCfg = parseTableTemplateJson_ACU({ stripSeedRows: false });
-                const globalCfgRaw = mergedData?.mate?.globalInjectionConfig
-                    ?? currentJsonTableData_ACU?.mate?.globalInjectionConfig
-                    ?? templateObjForGlobalCfg?.mate?.globalInjectionConfig;
-                const globalCfgFromData = ensureGlobalInjectionConfigDefaults_ACU(globalCfgRaw);
-                const globalDefaults = buildDefaultGlobalInjectionConfig_ACU();
-                const globalFixedEntryPlacement = normalizePlacementConfig_ACU(globalCfgFromData?.readableEntryPlacement, globalDefaults.readableEntryPlacement);
-                const globalFixedIndexPlacement = normalizePlacementConfig_ACU(globalCfgFromData?.wrapperPlacement, globalDefaults.wrapperPlacement);
-                const summaryCfg = ensureExportConfigDefaults_ACU(summaryTable?.exportConfig, summaryTable?.name || '总结表');
-                const summaryFixedEntryPlacement = normalizePlacementConfig_ACU(summaryCfg.fixedEntryPlacement, getFixedPlacementDefaultsForTable_ACU(summaryTable?.name || '总结表').entry);
-                const summaryFixedIndexPlacement = normalizePlacementConfig_ACU(summaryCfg.fixedIndexPlacement, getFixedPlacementDefaultsForTable_ACU(summaryTable?.name || '总结表').index);
-                // [修复] 自定义导出条目与全局条目必须共用同一套“数据库是否为空”判定。
-                // 否则会出现：全局条目已正确判空不注入，但自定义导出条目因为更早执行而提前被创建。
-                if (isDatabaseEmpty) {
-                    // 数据库为空：不应在世界书中固定注入任何包裹条目，顺便清理旧条目避免残留
-                    const toDelete = [];
-                    if (db2Entry)
-                        toDelete.push(db2Entry.uid);
-                    const wrapperStartOld = entries.find(e => e.comment === WRAPPER_START_COMMENT);
-                    const wrapperEndOld = entries.find(e => e.comment === WRAPPER_END_COMMENT);
-                    const memoryStartOld = entries.find(e => e.comment === (isoPrefix + (isImport ? `${IMPORT_PREFIX}TavernDB-ACU-MemoryStart` : 'TavernDB-ACU-MemoryStart')));
-                    const memoryEndOld = entries.find(e => e.comment === (isoPrefix + (isImport ? `${IMPORT_PREFIX}TavernDB-ACU-MemoryEnd` : 'TavernDB-ACU-MemoryEnd')));
-                    if (wrapperStartOld)
-                        toDelete.push(wrapperStartOld.uid);
-                    if (wrapperEndOld)
-                        toDelete.push(wrapperEndOld.uid);
-                    if (memoryStartOld)
-                        toDelete.push(memoryStartOld.uid);
-                    if (memoryEndOld)
-                        toDelete.push(memoryEndOld.uid);
-                    if (toDelete.length > 0) {
-                        await deleteLorebookEntries_ACU(primaryLorebookName, toDelete);
-                        logDebug_ACU(`Deleted ${toDelete.length} lorebook entries because database is empty/reset (readable + wrappers).`);
-                    }
-                    return; // 数据库为空时，不再继续创建或更新
-                }
-                // [修复2026-03-29] 全局条目顺序修正：当可读内容与包裹条目处于同一注入区域与深度时，使用 allocConsecutiveOrderBlock_ACU 分配连续的 3 个 order 区块
-                // 确保顺序始终为：包裹上(baseOrder) → 全局内容(baseOrder+1) → 包裹下(baseOrder+2)
-                // 当二者处于不同位置或深度时，包裹上下共享 2 槽连续区块，可读内容按自身配置分配独立 order。
-                const isSameGlobalSlot = globalFixedEntryPlacement.position === globalFixedIndexPlacement.position &&
-                    (!isAtDepthLorebookPosition_ACU(globalFixedEntryPlacement.position) ||
-                        globalFixedEntryPlacement.depth === globalFixedIndexPlacement.depth);
-                let wrapperStartOrder;
-                let globalContentOrder;
-                let wrapperEndOrder;
-                if (isSameGlobalSlot) {
-                    const globalWrapperBlockBase = allocConsecutiveOrderBlock_ACU(usedOrders, 3, globalFixedIndexPlacement.order, 1, 99999);
-                    wrapperStartOrder = globalWrapperBlockBase;
-                    globalContentOrder = globalWrapperBlockBase + 1;
-                    wrapperEndOrder = globalWrapperBlockBase + 2;
-                }
-                else {
-                    const globalWrapperBlockBase = allocConsecutiveOrderBlock_ACU(usedOrders, 2, globalFixedIndexPlacement.order, 1, 99999);
-                    wrapperStartOrder = globalWrapperBlockBase;
-                    wrapperEndOrder = globalWrapperBlockBase + 1;
-                    globalContentOrder = allocConsecutiveOrderBlock_ACU(usedOrders, 1, globalFixedEntryPlacement.order, 1, 99999);
-                }
-                if (db2Entry) {
-                    const newContent = readableText;
-                    const needsUpdate = (db2Entry.content !== newContent) ||
-                        (db2Entry.type !== 'constant') ||
-                        (db2Entry.enabled !== true) ||
-                        (db2Entry.prevent_recursion !== true) ||
-                        (getEntryOrderNumber_ACU(db2Entry) !== globalContentOrder) ||
-                        !isEntryPlacementMatched_ACU(db2Entry, globalFixedEntryPlacement);
-                    if (needsUpdate) {
-                        const updatedDb2Entry = applyPlacementToEntry_ACU({
-                            uid: db2Entry.uid,
-                            content: newContent,
-                            enabled: true,
-                            type: 'constant',
-                            order: globalContentOrder,
-                            prevent_recursion: true,
-                        }, globalFixedEntryPlacement);
-                        await setLorebookEntries_ACU(primaryLorebookName, [updatedDb2Entry]);
-                        logDebug_ACU('Successfully updated the global readable lorebook entry.');
-                    }
-                    else {
-                        logDebug_ACU('Global readable lorebook entry is already up-to-date.');
-                    }
-                }
-                else if (createIfNeeded) {
-                    const newDb2Entry = applyPlacementToEntry_ACU({
-                        comment: READABLE_LOREBOOK_COMMENT,
-                        content: readableText,
-                        keys: ['TavernDB-ACU-ReadableDataTable-Key'],
-                        enabled: true,
-                        type: 'constant',
-                        order: globalContentOrder,
-                        prevent_recursion: true,
-                    }, globalFixedEntryPlacement);
-                    await createLorebookEntries_ACU(primaryLorebookName, [newDb2Entry]);
-                    logDebug_ACU('Global readable lorebook entry not found. Created a new one.');
-                }
-                // [新增] 创建 WrapperStart 条目
-                const wrapperStartEntry = entries.find(e => e.comment === WRAPPER_START_COMMENT);
-                const wrapperStartContent = '<最新数据与记录>\n以下是在这个时间点，当前场景下剧情相关的最新数据与记录，你在进行剧情分析时必须以此最新的数据为准，以下数据与记录的优先级高于其他任何背景设定：\n\n';
-                if (!wrapperStartEntry) {
-                    await createLorebookEntries_ACU(primaryLorebookName, [applyPlacementToEntry_ACU({
-                            comment: WRAPPER_START_COMMENT,
-                            content: wrapperStartContent,
-                            keys: ['TavernDB-ACU-WrapperStart-Key'],
-                            enabled: true,
-                            type: 'constant',
-                            order: wrapperStartOrder,
-                            prevent_recursion: true,
-                        }, globalFixedIndexPlacement)]);
-                    logDebug_ACU('Created wrapper start entry.');
-                }
-                else {
-                    const wrapperStartNeedsUpdate = wrapperStartEntry.content !== wrapperStartContent ||
-                        wrapperStartEntry.enabled !== true ||
-                        wrapperStartEntry.type !== 'constant' ||
-                        wrapperStartEntry.prevent_recursion !== true ||
-                        getEntryOrderNumber_ACU(wrapperStartEntry) !== wrapperStartOrder ||
-                        !isEntryPlacementMatched_ACU(wrapperStartEntry, globalFixedIndexPlacement);
-                    if (wrapperStartNeedsUpdate) {
-                        await setLorebookEntries_ACU(primaryLorebookName, [
-                            applyPlacementToEntry_ACU({
-                                uid: wrapperStartEntry.uid,
-                                content: wrapperStartContent,
-                                enabled: true,
-                                type: 'constant',
-                                order: wrapperStartOrder,
-                                prevent_recursion: true,
-                            }, globalFixedIndexPlacement)
-                        ]);
-                    }
-                }
-                // [新增] 创建或更新 MemoryStart 条目（整合总结表表头）
-                const MEMORY_START_COMMENT = isoPrefix + (isImport ? `${IMPORT_PREFIX}TavernDB-ACU-MemoryStart` : 'TavernDB-ACU-MemoryStart');
-                const MEMORY_END_COMMENT = isoPrefix + (isImport ? `${IMPORT_PREFIX}TavernDB-ACU-MemoryEnd` : 'TavernDB-ACU-MemoryEnd');
-                const memoryStartEntry = entries.find(e => e.comment === MEMORY_START_COMMENT);
-                const memoryEndEntry = entries.find(e => e.comment === MEMORY_END_COMMENT);
-                // 对外世界书只由可见列驱动；隐藏历史数据不能制造空壳记忆条目。
-                const hasSummaryData = hasNonEmptyVisibleCell_ACU(summaryTable);
-                if (!hasSummaryData) {
-                    // [修复] 没有总结表数据时，删除已存在的 MemoryStart/MemoryEnd 条目
-                    const memoryEntriesToDelete = [];
-                    if (memoryStartEntry)
-                        memoryEntriesToDelete.push(memoryStartEntry.uid);
-                    if (memoryEndEntry)
-                        memoryEntriesToDelete.push(memoryEndEntry.uid);
-                    if (memoryEntriesToDelete.length > 0) {
-                        await deleteLorebookEntries_ACU(primaryLorebookName, memoryEntriesToDelete);
-                        logDebug_ACU(`Deleted ${memoryEntriesToDelete.length} MemoryStart/MemoryEnd entries because summary table is empty.`);
-                    }
-                }
-                else {
-                    // 有总结表数据时，正常创建或更新 MemoryStart/MemoryEnd 条目
-                    // 准备总结表表头内容
-                    let summaryHeaderContent = '';
-                    const summaryHeaders = getWorldbookBodyColumns_ACU(summaryTable)
-                        .map(column => column.header);
-                    if (summaryHeaders.length > 0) {
-                        summaryHeaderContent = `# ${summaryTable.name}\n\n| ${summaryHeaders.join(' | ')} |\n|${summaryHeaders.map(() => '---').join('|')}|`;
-                    }
-                    // 构建 MemoryStart 条目内容
-                    let memoryStartContent = '<过往记忆>\n\n以下是你回忆起的跟当前剧情有关的过往的记忆，你要特地注意该记忆所标注的时间，以及分析与当前剧情的相关性，完美地将其融入本轮的剧情编写中：\n\n';
-                    if (summaryHeaderContent) {
-                        memoryStartContent += summaryHeaderContent + '\n\n';
-                    }
-                    // =========================
-                    // [总结表] 3-depth 成组对齐：
-                    // - MemoryStart / 总结行条目 / MemoryEnd 只占用连续 3 个 order(深度)
-                    // - 这 3 个深度不能与任何已有条目重合，且必须紧挨在一起
-                    // =========================
-                    const baseSummaryPrefix2 = isImport ? `${IMPORT_PREFIX}总结条目` : '总结条目';
-                    const baseSmallSummaryPrefix2 = isImport ? `${IMPORT_PREFIX}小总结条目` : '小总结条目';
-                    const SUMMARY_ENTRY_PREFIX2 = isoPrefix + baseSummaryPrefix2;
-                    const SMALL_SUMMARY_PREFIX2 = isoPrefix + baseSmallSummaryPrefix2;
-                    const summaryOrderBlockBase = allocConsecutiveOrderBlock_ACU(usedOrders, 3, Math.max(1, summaryFixedEntryPlacement.order - 1), 1, 99999);
-                    const memoryStartOrder = summaryOrderBlockBase;
-                    const summaryDataOrder = summaryOrderBlockBase + 1;
-                    const memoryEndOrder = summaryOrderBlockBase + 2;
-                    // 将"总结条目/小总结条目"统一挪到 summaryDataOrder（多条共用同一深度）
-                    const summaryEntriesToReorder = entries.filter(e => {
-                        const c = e?.comment || '';
-                        return c.startsWith(SUMMARY_ENTRY_PREFIX2) || c.startsWith(SMALL_SUMMARY_PREFIX2);
-                    });
-                    if (summaryEntriesToReorder.length > 0) {
-                        await setLorebookEntries_ACU(primaryLorebookName, summaryEntriesToReorder.map(e => applyPlacementToEntry_ACU({ uid: e.uid, order: summaryDataOrder }, summaryFixedEntryPlacement)));
-                    }
-                    if (!memoryStartEntry) {
-                        // 创建新条目
-                        await createLorebookEntries_ACU(primaryLorebookName, [applyPlacementToEntry_ACU({
-                                comment: MEMORY_START_COMMENT,
-                                content: memoryStartContent,
-                                keys: ['AM'],
-                                enabled: true,
-                                type: 'keyword',
-                                order: memoryStartOrder,
-                                prevent_recursion: true,
-                            }, summaryFixedIndexPlacement)]);
-                    }
-                    else {
-                        // 更新现有条目（内容/深度）
-                        const needsUpdate = (memoryStartEntry.content !== memoryStartContent) ||
-                            (getEntryOrderNumber_ACU(memoryStartEntry) !== memoryStartOrder) ||
-                            !isEntryPlacementMatched_ACU(memoryStartEntry, summaryFixedIndexPlacement);
-                        if (needsUpdate) {
-                            await setLorebookEntries_ACU(primaryLorebookName, [{
-                                    ...applyPlacementToEntry_ACU({
-                                        uid: memoryStartEntry.uid,
-                                        content: memoryStartContent,
-                                        order: memoryStartOrder,
-                                        enabled: true,
-                                        type: 'keyword',
-                                        prevent_recursion: true,
-                                        keys: memoryStartEntry.keys || memoryStartEntry.key || ['AM'],
-                                    }, summaryFixedIndexPlacement)
-                                }]);
-                        }
-                    }
-                    // [新增] 创建 MemoryEnd 条目
-                    if (!memoryEndEntry) {
-                        await createLorebookEntries_ACU(primaryLorebookName, [applyPlacementToEntry_ACU({
-                                comment: MEMORY_END_COMMENT,
-                                content: '</过往记忆>',
-                                keys: ['AM'],
-                                enabled: true,
-                                type: 'keyword',
-                                order: memoryEndOrder,
-                                prevent_recursion: true,
-                            }, summaryFixedIndexPlacement)]);
-                    }
-                    else {
-                        const needsUpdate = (getEntryOrderNumber_ACU(memoryEndEntry) !== memoryEndOrder) ||
-                            !isEntryPlacementMatched_ACU(memoryEndEntry, summaryFixedIndexPlacement);
-                        if (needsUpdate) {
-                            await setLorebookEntries_ACU(primaryLorebookName, [{
-                                    ...applyPlacementToEntry_ACU({
-                                        uid: memoryEndEntry.uid,
-                                        order: memoryEndOrder,
-                                        enabled: true,
-                                        type: 'keyword',
-                                        prevent_recursion: true,
-                                        keys: memoryEndEntry.keys || memoryEndEntry.key || ['AM'],
-                                    }, summaryFixedIndexPlacement)
-                                }]);
-                        }
-                    }
-                } // end of hasSummaryData
-                // [新增] 创建 WrapperEnd 条目
-                // [修复2026-03-29] 使用 globalWrapperBlockBase + 2 作为 wrapperEndOrder（已在上方通过 allocConsecutiveOrderBlock_ACU 分配）
-                const wrapperEndEntry = entries.find(e => e.comment === WRAPPER_END_COMMENT);
-                const wrapperEndContent = '</最新数据与记录>';
-                if (!wrapperEndEntry) {
-                    await createLorebookEntries_ACU(primaryLorebookName, [applyPlacementToEntry_ACU({
-                            comment: WRAPPER_END_COMMENT,
-                            content: wrapperEndContent,
-                            keys: ['TavernDB-ACU-WrapperEnd-Key'],
-                            enabled: true,
-                            type: 'constant',
-                            order: wrapperEndOrder,
-                            prevent_recursion: true,
-                        }, globalFixedIndexPlacement)]);
-                    logDebug_ACU('Created wrapper end entry.');
-                }
-                else {
-                    const wrapperEndNeedsUpdate = wrapperEndEntry.content !== wrapperEndContent ||
-                        wrapperEndEntry.enabled !== true ||
-                        wrapperEndEntry.type !== 'constant' ||
-                        wrapperEndEntry.prevent_recursion !== true ||
-                        getEntryOrderNumber_ACU(wrapperEndEntry) !== wrapperEndOrder ||
-                        !isEntryPlacementMatched_ACU(wrapperEndEntry, globalFixedIndexPlacement);
-                    if (wrapperEndNeedsUpdate) {
-                        await setLorebookEntries_ACU(primaryLorebookName, [
-                            applyPlacementToEntry_ACU({
-                                uid: wrapperEndEntry.uid,
-                                content: wrapperEndContent,
-                                enabled: true,
-                                type: 'constant',
-                                order: wrapperEndOrder,
-                                prevent_recursion: true,
-                            }, globalFixedIndexPlacement)
-                        ]);
-                    }
-                }
-            }
-            catch (error) {
-                logError_ACU('Failed to get or update readable lorebook entry:', error);
-            }
-        }
-    }
-    async function deleteAllGeneratedEntries_ACU$1(targetLorebook = null) {
-        const primaryLorebookName = targetLorebook || (await getInjectionTargetLorebook_ACU());
-        if (!primaryLorebookName)
-            return;
-        try {
-            const allEntries = await getLorebookEntries_ACU(primaryLorebookName);
-            // [修改] 根据隔离状态构建删除逻辑
-            const isolationPrefix = getIsolationPrefix_ACU();
-            const basePrefixes = [
-                'TavernDB-ACU-ReadableDataTable',
-                'TavernDB-ACU-OutlineTable',
-                '重要人物条目',
-                'TavernDB-ACU-ImportantPersonsIndex',
-                '总结条目',
-                '小总结条目',
-                'TavernDB-ACU-CustomExport',
-                'TavernDB-ACU-WrapperStart',
-                'TavernDB-ACU-WrapperEnd',
-                'TavernDB-ACU-MemoryStart',
-                'TavernDB-ACU-MemoryEnd',
-                'TavernDB-ACU-PersonsHeader'
-            ];
-            // [修改] 使用 knownCustomEntryNames 增强删除逻辑
-            const knownNames = settings_ACU.knownCustomEntryNames || [];
-            // [新增] 获取当前配置的预期前缀作为补充 (防止 knownNames 丢失)
-            const currentConfigPrefixes = new Set();
-            if (currentJsonTableData_ACU) {
-                const tableKeys = getSortedSheetKeys_ACU(currentJsonTableData_ACU);
-                tableKeys.forEach(sheetKey => {
-                    const table = currentJsonTableData_ACU[sheetKey];
-                    if (table && table.exportConfig && table.exportConfig.enabled) {
-                        const entryName = table.exportConfig.entryName || table.name;
-                        if (entryName) {
-                            currentConfigPrefixes.add(entryName);
-                        }
-                    }
-                });
-            }
-            const importPrefix = getImportStablePrefix_ACU$1();
-            const uidsToDelete = allEntries
-                .filter(entry => {
-                if (!entry.comment)
-                    return false;
-                // [严重问题修复] 外部导入生成的条目一律不参与“自动清理”
-                // 说明：切回脚本/读不到聊天表格数据时，可能会触发 deleteAllGeneratedEntries_ACU 清理旧条目；
-                // 但外部导入条目应被视为第三方条目，只允许用户手动清理/删除。
-                if (settings_ACU.dataIsolationEnabled) {
-                    if (isolationPrefix && entry.comment.startsWith(isolationPrefix + importPrefix))
-                        return false;
-                }
-                else {
-                    if (entry.comment.startsWith(importPrefix))
-                        return false;
-                }
-                if (settings_ACU.dataIsolationEnabled) {
-                    // 隔离模式：只删除匹配当前标识前缀的
-                    if (!isolationPrefix)
-                        return false;
-                    // 1. 基础前缀
-                    if (basePrefixes.some(prefix => entry.comment.startsWith(isolationPrefix + prefix)))
-                        return true;
-                    // 2. 已知自定义条目 (Known List) - 必须匹配隔离前缀
-                    if (knownNames.includes(entry.comment) && entry.comment.startsWith(isolationPrefix))
-                        return true;
-                    // 3. 当前配置前缀 (Fallback)
-                    for (const customPrefix of currentConfigPrefixes) {
-                        if (entry.comment.startsWith(isolationPrefix + customPrefix))
-                            return true;
-                    }
-                    return false;
-                }
-                else {
-                    // 非隔离模式
-                    if (entry.comment.startsWith('ACU-['))
-                        return false; // 避开隔离数据
-                    // 1. 基础前缀
-                    if (basePrefixes.some(prefix => entry.comment.startsWith(prefix)))
-                        return true;
-                    // 2. 已知自定义条目 (Known List) - 必须不带隔离前缀(或者说我们假设knownNames存了完整名，这里只需检查它是否不以ACU-[开头)
-                    // 其实 knownNames 可能包含带隔离前缀的（如果是切模式过来的）。我们只删非隔离的。
-                    if (knownNames.includes(entry.comment) && !entry.comment.startsWith('ACU-['))
-                        return true;
-                    // 3. 当前配置前缀 (Fallback)
-                    for (const customPrefix of currentConfigPrefixes) {
-                        if (entry.comment.startsWith(customPrefix))
-                            return true;
-                    }
-                    return false;
-                }
-            })
-                .map(entry => entry.uid);
-            if (uidsToDelete.length > 0) {
-                await deleteLorebookEntries_ACU(primaryLorebookName, uidsToDelete);
-                logDebug_ACU(`Successfully deleted ${uidsToDelete.length} generated database entries for new chat.`);
-                // [新增] 清理 knownCustomEntryNames 中属于当前隔离环境的记录
-                // 因为我们已经把它们删了。
-                // 注意：如果是“新聊天”，我们其实是重置。
-                if (settings_ACU.knownCustomEntryNames) {
-                    if (settings_ACU.dataIsolationEnabled) {
-                        settings_ACU.knownCustomEntryNames = settings_ACU.knownCustomEntryNames.filter((n) => !n.startsWith(isolationPrefix));
-                    }
-                    else {
-                        settings_ACU.knownCustomEntryNames = settings_ACU.knownCustomEntryNames.filter((n) => n.startsWith('ACU-[')); // 只保留隔离的
-                    }
-                    saveSettings_ACU();
-                }
-            }
-        }
-        catch (error) {
-            logError_ACU('Failed to delete generated lorebook entries:', error);
-        }
-    }
-    function migrateLegacyAutoMergedOrderBeforeTailRepair_ACU(data) {
-        let changed = false;
-        Object.entries(data).forEach(([sheetKey, sheet]) => {
-            if (!sheetKey.startsWith('sheet_') || !sheet || typeof sheet !== 'object')
-                return;
-            const content = sheet.content;
-            const header = Array.isArray(content) ? content[0] : null;
-            if (!Array.isArray(header) || !['纪要表', '总结表'].includes(String(sheet.name || '')))
-                return;
-            content.slice(1).forEach((row) => {
-                var _a;
-                if (!Array.isArray(row) || row.length !== header.length + 1 || row[row.length - 1] !== 'auto_merged')
-                    return;
-                const rowId = String(row[0] ?? '').trim();
-                const autoMergedOrder = ((_a = settings_ACU).autoMergedOrder || (_a.autoMergedOrder = {}));
-                const order = Array.isArray(autoMergedOrder[sheetKey]) ? autoMergedOrder[sheetKey] : (autoMergedOrder[sheetKey] = []);
-                if (!rowId || order.some(id => String(id) === rowId))
-                    return;
-                order.push(rowId);
-                changed = true;
-            });
-        });
-        return changed;
-    }
-    /**
-     * 阶段 E：可选 canonical 输入。
-     *
-     * 调用链刚完成的 authoritative post-save replay（来自 applyVisualizerPendingDataOps_ACU）
-     * 可直接作为 merged refresh 的基底，避免 mergeAllIndependentTables_ACU 内部再从聊天
-     * 完整 replay 一次（v2 模式内部调用 loadTableStateFromFramesV2_ACU）。
-     *
-     * 提供 canonicalData 时：
-     * - 仍执行 loadAllChatMessages_ACU（世界书/其他派生刷新需要最新聊天数组）；
-     * - 跳过 mergeAllIndependentTables_ACU 的整链重放，直接用调用方提供的 canonical 数据；
-     * - 规范化、自愈、排序、世界书、UI 副作用照常执行（不把去重 replay 写成跳过 refresh）。
-     *
-     * 不提供时保持原行为（冷路径全量回放），兼容全部既有调用方。
-     */
-    async function refreshMergedDataAndNotify_ACU(options = {}) {
-        // 重新加载聊天记录（canonical 快照路径也保留：世界书派生刷新依赖最新聊天数组）
-        await loadAllChatMessages_ACU();
-        let removedNullRowCount = 0;
-        let canonicalIssues = [];
-        let integrityFixed = false;
-        let degraded = false;
-        let nullRowCleanupPersisted = 'skipped_no_changes';
-        let nullRowCleanupError;
-        let nullRowCleanupMessageIndex;
-        // 合并数据 (使用新的独立表合并逻辑)
-        let mergedData = null;
-        try {
-            if (options.canonicalData && typeof options.canonicalData === 'object') {
-                mergedData = JSON.parse(JSON.stringify(options.canonicalData));
-            }
-            else {
-                mergedData = await mergeAllIndependentTables_ACU();
-            }
-            // 单表隔离信息在合并函数内已做逐表 try/catch，正常路径下不会整体抛错。
-            // 这里仅用于捕获非预期异常并补充诊断上下文，不吞掉异常。
-            const quarantined = consumeLastMergeQuarantinedSheetKeys_ACU();
-            if (quarantined.length > 0) {
-                degraded = true;
-                logWarn_ACU(`[数据加载] 表格合并已隔离 ${quarantined.length} 张异常表：${quarantined.join('、')}，其余表正常加载。`);
-            }
-            const mergeWarnings = consumeLastMergeWarnings_ACU();
-            mergeWarnings.forEach(w => logWarn_ACU(w));
-        }
-        catch (error) {
-            degraded = true;
-            logError_ACU('[数据加载] 表格合并失败，已保留可用数据并降级。', error);
-            // 不吞掉异常：吞掉会让 _set_currentJsonTableData_ACU 停留在旧状态，产生更隐蔽的不一致。
-            throw error;
-        }
-        // 当回溯找不到任何表格数据时（mergedData 为 null），
-        // 优先用"已保存指导表的物化结构（不展开 seedRows）"作为基底；
-        // 若不存在指导表，才使用"模板结构（不展开预置数据）"。
-        if (!mergedData) {
-            const currentIsolationKey = getCurrentIsolationKey_ACU();
-            const guide = getChatSheetGuideDataForIsolationKey_ACU(currentIsolationKey);
-            if (guide && typeof guide === 'object' && Object.keys(guide).some(k => k.startsWith('sheet_'))) {
-                logDebug_ACU('[回溯空数据] 无历史表格数据：使用已保存指导表物化结构（不展开 seedRows）作为基底。');
-                mergedData = materializeDataFromSheetGuide_ACU(guide, { includeSeedRows: false });
-                _set_currentJsonTableData_ACU(mergedData);
-            }
-            else {
-                logDebug_ACU('[回溯空数据] 无历史表格数据且无指导表：使用模板结构（不展开预置数据）。');
-                const templateData = parseTableTemplateJson_ACU({ stripSeedRows: true }); // 仅结构，不携带模板预置数据行
-                if (templateData) {
-                    mergedData = templateData;
-                    _set_currentJsonTableData_ACU(templateData);
-                }
-                else {
-                    // 极端兜底：模板也解析失败，设为空对象
-                    mergedData = { mate: { type: 'chatSheets', version: 1 } };
-                    _set_currentJsonTableData_ACU(mergedData);
-                    logWarn_ACU('[回溯空数据] 模板解析失败，currentJsonTableData_ACU 设为最小空结构。');
-                }
-            }
-            // UI 选择器刷新由 presentation 层调用方负责
-        }
-        else {
-            // 旧版本把自动合并状态错误地追加为无表头的业务单元格；只修复精确的
-            // 历史尾标记形态，其他行宽错误仍由后续 canonical/V2 校验拒绝。
-            if (migrateLegacyAutoMergedOrderBeforeTailRepair_ACU(mergedData)) {
-                // 先迁移状态再剥离尾标记，避免下一轮自动合并重复处理历史纪要。
-                saveSettings_ACU();
-                integrityFixed = true;
-            }
-            const repairedAutoMergedSheetKeys = repairLegacyAutoMergedRowTails_ACU(mergedData);
-            if (repairedAutoMergedSheetKeys.length > 0) {
-                integrityFixed = true;
-                logDebug_ACU(`[数据修复] 已移除历史 auto_merged 越界尾列：${repairedAutoMergedSheetKeys.join('、')}`);
-            }
-            const normalization = normalizeCanonicalTableRows_ACU(mergedData);
-            removedNullRowCount = normalization.removedRows.length;
-            canonicalIssues = normalization.errors.map(issue => ({ ...issue }));
-            const cleanupSheetDataByKey = Object.fromEntries([...new Set(normalization.removedRows.map(issue => issue.sheetKey))]
-                .filter(sheetKey => sheetKey.startsWith('sheet_') && mergedData[sheetKey])
-                .map(sheetKey => [sheetKey, JSON.parse(JSON.stringify(mergedData[sheetKey]))]));
-            if (normalization.removedRows.length > 0) {
-                logWarn_ACU(`[数据修复] 已移除 ${normalization.removedRows.length} 条缺少 row_id 的损坏数据行。`);
-                integrityFixed = true;
-            }
-            if (normalization.errors.length > 0) {
-                degraded = true;
-                logWarn_ACU(`[数据修复] 发现 ${normalization.errors.length} 条无法自动合并的表格行问题。`);
-            }
-            if (normalization.removedRows.length > 0) {
-                if (normalization.errors.length > 0) {
-                    nullRowCleanupPersisted = 'skipped_invalid_data';
-                }
-                else {
-                    const cleanupResult = await persistNullRowCleanupShards_ACU({
-                        sheetDataByKey: cleanupSheetDataByKey,
-                        isolationKey: getCurrentIsolationKey_ACU(),
-                    });
-                    nullRowCleanupPersisted = cleanupResult.status;
-                    nullRowCleanupError = cleanupResult.error;
-                    nullRowCleanupMessageIndex = cleanupResult.messageIndex;
-                    if (cleanupResult.status !== 'persisted') {
-                        degraded = true;
-                    }
-                    if (cleanupResult.status === 'failed') {
-                        logWarn_ACU('[数据修复] 空 row_id 已从内存数据移除，但 V2 shard 自愈持久化失败。', cleanupResult.error);
-                    }
-                }
-            }
-            if (integrityFixed) {
-                logDebug_ACU('数据完整性已完成受控修复。');
-            }
-            // [修复] 强制稳定顺序（用户手动顺序优先，否则模板顺序）
-            const stableKeys = getSortedSheetKeys_ACU(mergedData);
-            mergedData = reorderDataBySheetKeys_ACU(mergedData, stableKeys);
-            _set_currentJsonTableData_ACU(mergedData);
-            logDebug_ACU('Updated currentJsonTableData_ACU with independently merged data.');
-            // UI 选择器刷新由 presentation 层调用方负责
-        }
-        // 更新世界书
-        try {
-            await updateReadableLorebookEntry_ACU(true, false, null, mergedData);
-            logDebug_ACU('Updated worldbook entries with merged data.');
-        }
-        catch (error) {
-            degraded = true;
-            logWarn_ACU('[数据恢复] 表格数据已加载到内存，但世界书刷新失败；保留可读和可导出数据。', error);
-        }
-        // 返回结果，UI 通知由 presentation 层调用方负责
-        return {
-            mergedData,
-            integrityFixed,
-            removedNullRowCount,
-            canonicalIssues,
-            degraded,
-            nullRowCleanupPersisted,
-            ...(nullRowCleanupError ? { nullRowCleanupError } : {}),
-            ...(nullRowCleanupMessageIndex !== undefined ? { nullRowCleanupMessageIndex } : {}),
-        };
-    }
-    async function loadAllChatMessages_ACU() {
-        if (!coreApisAreReady_ACU || !isWorldbookApiAvailable_ACU())
-            return;
-        try {
-            const chatLen = getChatLength_ACU();
-            const lastMessageId = chatLen > 0 ? chatLen - 1 : -1;
-            if (lastMessageId < 0) {
-                _set_allChatMessages_ACU([]);
-                logDebug_ACU('No chat messages (ACU).');
-                return;
-            }
-            const messagesFromApi = await getChatMessages_ACU(`0-${lastMessageId}`, {
-                include_swipes: false,
-            });
-            if (messagesFromApi && messagesFromApi.length > 0) {
-                _set_allChatMessages_ACU(messagesFromApi.map((msg, idx) => ({ ...msg, id: idx }))); // Add simple index for now
-                logDebug_ACU(`ACU Loaded ${allChatMessages_ACU.length} messages for: ${currentChatFileIdentifier_ACU}.`);
-            }
-            else {
-                _set_allChatMessages_ACU([]);
-            }
-        }
-        catch (error) {
-            logError_ACU('ACU获取聊天记录失败: ' + error.message);
-            _set_allChatMessages_ACU([]);
-        }
-    }
-    function normalizeWorldbookListNames_ACU(bookList) {
-        if (!Array.isArray(bookList))
-            return [];
-        return bookList
-            .map(item => String(typeof item === 'object' && item !== null ? item.name || '' : item || '').trim())
-            .filter(Boolean);
-    }
-    async function getWorldbookNames_ACU() {
-        const bookNames = await listLorebooks_ACU();
-        return normalizeWorldbookListNames_ACU(bookNames);
-    }
-    class StrictLorebookReadError_ACU extends Error {
-        constructor(result) {
-            super(`StrictLorebookRead:${result.status}`);
-            this.name = 'StrictLorebookReadError_ACU';
-            this.status = result.status;
-            this.source = result.source;
-            this.validationPolicy = result.validationPolicy;
-            this.runId = result.runId;
-            this.failedBooks = result.failedBooks.map(failure => ({ ...failure }));
-            this.invalidBookNames = [...result.invalidBookNames];
-            this.staleBookNames = [...result.staleBookNames];
-        }
-    }
-    function createStrictLorebookReadError_ACU(result) {
-        return new StrictLorebookReadError_ACU(result);
-    }
-    function isStrictLorebookReadError_ACU(error) {
-        if (error instanceof StrictLorebookReadError_ACU)
-            return true;
-        if (!(error instanceof Error) || error.name !== 'StrictLorebookReadError_ACU')
-            return false;
-        const candidate = error;
-        return typeof candidate.status === 'string'
-            && typeof candidate.source === 'string'
-            && typeof candidate.validationPolicy === 'string'
-            && typeof candidate.runId === 'string'
-            && Array.isArray(candidate.failedBooks)
-            && Array.isArray(candidate.invalidBookNames)
-            && Array.isArray(candidate.staleBookNames);
-    }
-    function summarizeStrictLorebookReadError_ACU(error) {
-        return summarizeStrictLorebookReadError_ACU$1(error);
-    }
-    function normalizeRequestedLorebookNames_ACU(bookNames) {
-        return [...new Set((Array.isArray(bookNames) ? bookNames : [])
-                .map(name => String(name || '').trim())
-                .filter(Boolean))];
-    }
-    function cloneLorebookReadValue_ACU(value) {
-        if (Array.isArray(value))
-            return value.map(cloneLorebookReadValue_ACU);
-        if (!value || typeof value !== 'object')
-            return value;
-        const copy = {};
-        for (const [key, item] of Object.entries(value))
-            copy[key] = cloneLorebookReadValue_ACU(item);
-        return copy;
-    }
-    function cloneLorebookEntriesForRead_ACU(entries, bookName) {
-        return (Array.isArray(entries) ? entries : []).map(entry => ({
-            ...cloneLorebookReadValue_ACU(entry),
-            book: bookName,
-        }));
-    }
-    function getStrictLorebookContextStatus_ACU(context) {
-        if (!context)
-            return null;
-        if (context.isAborted?.())
-            return 'aborted';
-        if (context.isActive && !context.isActive())
-            return 'scope_changed';
-        return null;
-    }
-    function classifyStrictLorebookReadError_ACU(error) {
-        const category = classifyLorebookReadError_ACU(error);
-        // abort/scope_changed 已由 context 状态机处理；此处只关心书级分类。
-        if (category === 'lorebook_not_found')
-            return 'lorebook_not_found';
-        if (category === 'api_unavailable')
-            return 'api_unavailable';
-        return 'unknown';
-    }
-    async function readStrictLorebookBook_ACU(bookName, context) {
-        const beforeStatus = getStrictLorebookContextStatus_ACU(context);
-        if (beforeStatus)
-            return { bookName, status: beforeStatus, entries: [] };
-        try {
-            const entries = await getLorebookEntriesRequired_ACU(bookName);
-            const afterStatus = getStrictLorebookContextStatus_ACU(context);
-            if (afterStatus)
-                return { bookName, status: afterStatus, entries: [] };
-            return { bookName, status: 'success', entries: cloneLorebookEntriesForRead_ACU(entries, bookName) };
-        }
-        catch (error) {
-            const failureStatus = getStrictLorebookContextStatus_ACU(context);
-            if (failureStatus)
-                return { bookName, status: failureStatus, entries: [] };
-            return { bookName, status: 'read_failed', entries: [], errorCategory: classifyStrictLorebookReadError_ACU(error) };
-        }
-    }
-    async function getStrictLorebookBookRead_ACU(bookName, context) {
-        if (!context)
-            return readStrictLorebookBook_ACU(bookName);
-        const existing = context.bookEntriesPromises.get(bookName);
-        if (existing)
-            return existing;
-        const promise = readStrictLorebookBook_ACU(bookName, context);
-        context.bookEntriesPromises.set(bookName, promise);
-        return promise;
-    }
-    async function getStrictLorebookAvailableBookNames_ACU(context) {
-        const availableBookNames = await (context?.availableBookNamesPromise ?? listLorebooks_ACU());
-        return normalizeWorldbookListNames_ACU(availableBookNames);
-    }
-    async function getLorebookEntriesStrict_ACU(bookNames = [], options) {
-        let requestedBookNames = normalizeRequestedLorebookNames_ACU(bookNames);
-        const baseResult = {
-            source: options.source,
-            validationPolicy: options.validationPolicy,
-            runId: options.runId,
-            entriesByBook: {},
-            invalidBookNames: [],
-            failedBookNames: [],
-            failedBooks: [],
-            staleBookNames: [],
-        };
-        const initialStatus = getStrictLorebookContextStatus_ACU(options.context);
-        if (initialStatus)
-            return { ...baseResult, status: initialStatus };
-        if (options.validationPolicy === 'enumerate_all') {
-            try {
-                requestedBookNames = await getStrictLorebookAvailableBookNames_ACU(options.context);
-            }
-            catch {
-                const failureStatus = getStrictLorebookContextStatus_ACU(options.context);
-                return { ...baseResult, status: failureStatus || 'read_failed' };
-            }
-        }
-        else if (options.validationPolicy === 'validate_list') {
-            try {
-                const availableBookNames = await getStrictLorebookAvailableBookNames_ACU(options.context);
-                const resolvedNames = requestedBookNames.map(name => ({
-                    requested: name,
-                    resolved: resolveLorebookNameFromList_ACU(name, availableBookNames),
-                }));
-                baseResult.invalidBookNames = resolvedNames.filter(item => !item.resolved).map(item => item.requested);
-                requestedBookNames = [...new Set(resolvedNames.map(item => item.resolved).filter((name) => !!name))];
-                if (baseResult.invalidBookNames.length > 0) {
-                    if (options.notFoundPolicy === 'isolate_stale') {
-                        // 候选作用域：catalog 阶段不在列表的书直接隔离（记入 stale），继续读取其余候选。
-                        baseResult.staleBookNames.push(...baseResult.invalidBookNames);
-                        baseResult.invalidBookNames = [];
-                    }
-                    else {
-                        return { ...baseResult, status: 'invalid_selection' };
-                    }
-                }
-            }
-            catch {
-                const failureStatus = getStrictLorebookContextStatus_ACU(options.context);
-                return { ...baseResult, status: failureStatus || 'read_failed' };
-            }
-        }
-        const reads = await Promise.all(requestedBookNames.map(name => getStrictLorebookBookRead_ACU(name, options.context)));
-        const finalStatus = getStrictLorebookContextStatus_ACU(options.context);
-        if (finalStatus === 'aborted' || reads.some(read => read.status === 'aborted')) {
-            return { ...baseResult, status: 'aborted' };
-        }
-        if (finalStatus === 'scope_changed' || reads.some(read => read.status === 'scope_changed')) {
-            return { ...baseResult, status: 'scope_changed' };
-        }
-        // 候选作用域读取：not-found 处理由显式 policy 决定，不再硬编码为 enumerate_all 特例。
-        const canIsolateStaleTableIndexBook = options.notFoundPolicy === 'isolate_stale';
-        for (const read of reads) {
-            if (read.status === 'success') {
-                baseResult.entriesByBook[read.bookName] = cloneLorebookEntriesForRead_ACU(read.entries, read.bookName);
-                continue;
-            }
-            if (canIsolateStaleTableIndexBook && read.errorCategory === 'lorebook_not_found') {
-                baseResult.staleBookNames.push(read.bookName);
-                continue;
-            }
-            baseResult.failedBookNames.push(read.bookName);
-            baseResult.failedBooks.push({ bookName: read.bookName, errorCategory: read.errorCategory || 'unknown' });
-        }
-        return baseResult.failedBookNames.length > 0
-            ? { ...baseResult, status: 'read_failed' }
-            : { ...baseResult, status: 'success' };
-    }
-    async function getLorebookEntriesByNames_ACU(bookNames = []) {
-        const uniqueNames = [...new Set((Array.isArray(bookNames) ? bookNames : []).map((name) => String(name || '').trim()).filter(Boolean))];
-        let readTargets = uniqueNames.map(requestedName => ({ requestedName, hostName: requestedName }));
-        const entriesMap = {};
-        const canUseTavernHelper = isWorldbookApiAvailable_ACU();
-        let fallbackBooks = null;
-        // [防御] 预先验证世界书是否真实存在，过滤掉不存在的名称
-        // 防止 SillyTavern API 返回残留/缓存的不存在世界书名称导致报错
-        try {
-            const availableBooks = await listLorebooks_ACU();
-            const availableBookNames = normalizeWorldbookListNames_ACU(availableBooks);
-            if (availableBookNames.length > 0) {
-                readTargets = readTargets.flatMap(target => {
-                    const resolvedName = resolveLorebookNameFromList_ACU(target.requestedName, availableBookNames);
-                    if (resolvedName)
-                        return [{ ...target, hostName: resolvedName }];
-                    logDebug_ACU('[Worldbook] 世界书不在当前可用列表中，跳过读取。', {
-                        phase: 'read_entries',
-                        reason: 'not_in_available_list',
-                        bookName: target.requestedName,
-                    });
-                    entriesMap[target.requestedName] = []; // 为不存在的书返回空数组，保持接口一致
-                    return [];
-                });
-            }
-        }
-        catch (_e) {
-            // listLorebooks_ACU 失败时降级为不过滤，让下方原有的 try-catch 兜底
-        }
-        if (!canUseTavernHelper) {
-            fallbackBooks = await getWorldBooks_ACU$1();
-        }
-        for (const target of readTargets) {
-            const { requestedName } = target;
-            try {
-                let entries = [];
-                let hostName = target.hostName;
-                if (canUseTavernHelper) {
-                    entries = await getLorebookEntries_ACU(hostName);
-                }
-                else if (Array.isArray(fallbackBooks)) {
-                    const fallbackName = resolveLorebookNameFromList_ACU(hostName, fallbackBooks);
-                    if (fallbackName)
-                        hostName = fallbackName;
-                    const matchedBook = fallbackBooks.find((book) => book?.name === hostName);
-                    entries = normalizeLorebookEntriesForRead_ACU(matchedBook?.entries, hostName);
-                }
-                // 返回键保留调用方请求名称以兼容现有接口；条目 book 使用真实宿主名称。
-                entriesMap[requestedName] = Array.isArray(entries) ? entries.map((entry) => ({ ...entry, book: hostName })) : [];
-            }
-            catch {
-                logWarn_ACU('[Worldbook] 获取世界书条目失败，忽略该书并继续。', {
-                    phase: 'read_entries',
-                    attempt: 1,
-                    bookName: requestedName,
-                    error: { category: 'read_failed' },
-                });
-                entriesMap[requestedName] = [];
-            }
-        }
-        return entriesMap;
-    }
-    async function getWorldBooks_ACU() {
-        const bookNames = await getWorldbookNames_ACU();
-        const entriesMap = await getLorebookEntriesByNames_ACU(bookNames);
-        return bookNames.map((name) => ({
-            name,
-            entries: Array.isArray(entriesMap[name]) ? entriesMap[name] : [],
-        }));
-    }
-    function isImportTaggedLorebookEntry_ACU(entry) {
-        const rawComment = String(entry?.comment || entry?.name || '').trim();
-        if (!rawComment)
-            return false;
-        const normalizedComment = rawComment.replace(/^ACU-\[[^\]]+\]-/, '');
-        return normalizedComment.startsWith(getImportStablePrefix_ACU$1());
-    }
-    function getWorldbookCommentInfo_ACU(entry) {
-        const rawComment = String(entry?.comment || entry?.name || '').trim();
-        let normalizedComment = rawComment.replace(/^ACU-\[[^\]]+\]-/, '');
-        normalizedComment = normalizedComment.replace(/^外部导入-(?:[^-]+-)?/, '');
-        return { rawComment, normalizedComment };
-    }
-    function getWorldbookEntryKeywords_ACU(entry) {
-        const toStrArray = (v) => {
-            if (Array.isArray(v))
-                return v.filter(x => typeof x === 'string' && x.trim());
-            if (typeof v === 'string' && v.trim())
-                return [v];
-            return [];
-        };
-        return [...new Set([...toStrArray(entry?.key), ...toStrArray(entry?.keys)])].map(k => k.toLowerCase());
-    }
-    function normalizeWorldbookRawKeyList_ACU(input) {
-        const results = [];
-        const add = (val) => {
-            if (typeof val === 'string') {
-                const trimmed = val.trim();
-                if (!trimmed)
-                    return;
-                if (/^\/.+\/[a-z]*$/i.test(trimmed)) {
-                    results.push(trimmed);
-                }
-                else {
-                    trimmed.split(/[,，]/).forEach(item => {
-                        const itemTrimmed = item.trim();
-                        if (itemTrimmed)
-                            results.push(itemTrimmed);
-                    });
-                }
-            }
-            else if (Array.isArray(val)) {
-                val.forEach(add);
-            }
-        };
-        add(input);
-        return [...new Set(results)];
-    }
-    function getWorldbookPrimaryKeys_ACU(entry) {
-        const fromKeys = normalizeWorldbookRawKeyList_ACU(entry?.keys);
-        const fromKey = normalizeWorldbookRawKeyList_ACU(entry?.key);
-        return [...new Set([...fromKeys, ...fromKey])];
-    }
-    function getWorldbookSecondaryKeys_ACU(entry) {
-        const fromSecondary = normalizeWorldbookRawKeyList_ACU(entry?.keysecondary);
-        const fromFilters = normalizeWorldbookRawKeyList_ACU(entry?.filters);
-        const fromSecondaryKeys = normalizeWorldbookRawKeyList_ACU(entry?.secondary_keys);
-        return [...new Set([...fromSecondary, ...fromFilters, ...fromSecondaryKeys])];
-    }
-    function getWorldbookLogic_ACU(entry) {
-        const rawLogic = entry?.selectiveLogic !== undefined ? entry.selectiveLogic : entry?.logic;
-        if (typeof rawLogic === 'number') {
-            switch (rawLogic) {
-                case 0: return 'and_any';
-                case 1: return 'not_all';
-                case 2: return 'not_any';
-                case 3: return 'and_all';
-                default: return 'and_any';
-            }
-        }
-        const strLogic = String(rawLogic || '').trim().toLowerCase().replace(/[-_ ]/g, '');
-        if (strLogic === 'andall' || strLogic === 'all' || strLogic === '与所有')
-            return 'and_all';
-        if (strLogic === 'notany' || strLogic === 'none' || strLogic === '非任何')
-            return 'not_any';
-        if (strLogic === 'notall' || strLogic === '非所有')
-            return 'not_all';
-        if (strLogic === 'andany' || strLogic === 'any' || strLogic === '与任意')
-            return 'and_any';
-        return 'and_any';
-    }
-    function matchSingleWorldbookKey_ACU(rawKey, text, options = {}) {
-        const trimmed = String(rawKey || '').trim();
-        if (!trimmed || !text)
-            return false;
-        // 支持正则表达式语法 /pattern/flags（默认忽略大小写）
-        const regexMatch = trimmed.match(/^\/(.+)\/([a-z]*)$/i);
-        if (regexMatch) {
-            try {
-                let flags = regexMatch[2] || '';
-                if (!flags.includes('i'))
-                    flags += 'i';
-                const regex = new RegExp(regexMatch[1], flags);
-                return regex.test(text);
-            }
-            catch {
-                return false;
-            }
-        }
-        // 整词匹配支持：条目开启 match_whole_words 时，对英文/数字关键词使用单词边界保护
-        if (options.matchWholeWords === true) {
-            try {
-                const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                const regex = new RegExp(`(?:^|\\b)${escaped}(?:\\b|$)`, 'i');
-                if (regex.test(text))
-                    return true;
-                // 中文等非 ASCII 字符无英文单词边界，平滑回退包含匹配
-                if (/[^\x00-\x7F]/.test(trimmed)) {
-                    return text.toLowerCase().includes(trimmed.toLowerCase());
-                }
-                return false;
-            }
-            catch {
-                return text.toLowerCase().includes(trimmed.toLowerCase());
-            }
-        }
-        // 普通文本一律保持统一小写匹配，不区分大小写
-        return text.toLowerCase().includes(trimmed.toLowerCase());
-    }
-    function evaluateWorldbookEntryTrigger_ACU(entry, scanText) {
-        if (!entry || typeof entry !== 'object' || !scanText)
-            return false;
-        const matchOptions = {
-            matchWholeWords: entry.match_whole_words === true,
-        };
-        const primaryKeys = getWorldbookPrimaryKeys_ACU(entry);
-        if (primaryKeys.length === 0)
-            return false;
-        const primaryMatched = primaryKeys.some(key => matchSingleWorldbookKey_ACU(key, scanText, matchOptions));
-        if (!primaryMatched)
-            return false;
-        const secondaryKeys = getWorldbookSecondaryKeys_ACU(entry);
-        if (secondaryKeys.length === 0) {
-            // 无次要过滤器时，主关键字命中即触发
-            return true;
-        }
-        const logic = getWorldbookLogic_ACU(entry);
-        const totalCount = secondaryKeys.length;
-        const matchedCount = secondaryKeys.filter(key => matchSingleWorldbookKey_ACU(key, scanText, matchOptions)).length;
-        switch (logic) {
-            case 'and_all': // 与所有
-                return matchedCount === totalCount;
-            case 'not_any': // 非任何
-                return matchedCount === 0;
-            case 'and_any': // 与任意
-                return matchedCount > 0;
-            case 'not_all': // 非所有
-                return matchedCount < totalCount;
-            default:
-                return matchedCount > 0;
-        }
-    }
-    function getWorldbookEntryPlaceholderSortKey_ACU(entry) {
-        const position = normalizeLorebookPosition_ACU(entry?.position, 'at_depth_as_system');
-        const order = getEntryOrderNumber_ACU(entry);
-        const normalizedOrder = order === null ? Number.MAX_SAFE_INTEGER : order;
-        const depthValue = typeof entry?.depth === 'number' ? entry.depth : parseInt(String(entry?.depth ?? ''), 10);
-        const normalizedDepth = Number.isFinite(depthValue) ? depthValue : 0;
-        if (position === 'before_character_definition') {
-            return { segment: 0, depthRank: 0, order: normalizedOrder };
-        }
-        if (position === 'after_character_definition') {
-            return { segment: 1, depthRank: 0, order: normalizedOrder };
-        }
-        if (position === 'before_example_messages') {
-            return { segment: 1.2, depthRank: 0, order: normalizedOrder };
-        }
-        if (position === 'after_example_messages') {
-            return { segment: 1.4, depthRank: 0, order: normalizedOrder };
-        }
-        if (position === 'before_author_note') {
-            return { segment: 1.6, depthRank: 0, order: normalizedOrder };
-        }
-        if (position === 'after_author_note') {
-            return { segment: 1.8, depthRank: 0, order: normalizedOrder };
-        }
-        return { segment: 2, depthRank: -normalizedDepth, order: normalizedOrder };
-    }
-    function compareWorldbookEntriesForPlaceholder_ACU(a, b) {
-        const keyA = getWorldbookEntryPlaceholderSortKey_ACU(a);
-        const keyB = getWorldbookEntryPlaceholderSortKey_ACU(b);
-        if (keyA.segment !== keyB.segment)
-            return keyA.segment - keyB.segment;
-        if (keyA.depthRank !== keyB.depthRank)
-            return keyA.depthRank - keyB.depthRank;
-        if (keyA.order !== keyB.order)
-            return keyA.order - keyB.order;
-        const originalIndexA = Number.isFinite(a?._acuPlaceholderOriginalIndex) ? a._acuPlaceholderOriginalIndex : Number.MAX_SAFE_INTEGER;
-        const originalIndexB = Number.isFinite(b?._acuPlaceholderOriginalIndex) ? b._acuPlaceholderOriginalIndex : Number.MAX_SAFE_INTEGER;
-        if (originalIndexA !== originalIndexB)
-            return originalIndexA - originalIndexB;
-        const bookNameA = String(a?.bookName || '');
-        const bookNameB = String(b?.bookName || '');
-        if (bookNameA !== bookNameB)
-            return bookNameA.localeCompare(bookNameB, 'zh-Hans-CN');
-        const uidA = String(a?.uid ?? '');
-        const uidB = String(b?.uid ?? '');
-        return uidA.localeCompare(uidB, 'zh-Hans-CN');
-    }
-    function buildPreTakeoverSnapshotEntryMap_ACU(snapshot, expectedSignature) {
-        if (snapshot?.active !== true)
-            return null;
-        if (!expectedSignature || snapshot.selectionSignature !== expectedSignature)
-            return null;
-        const result = new Map();
-        for (const [bookName, entries] of Object.entries(snapshot.books || {})) {
-            if (!Array.isArray(entries))
-                continue;
-            const byUid = new Map();
-            for (const entry of entries) {
-                const uid = String(entry?.uid ?? '').trim();
-                if (entry?.takeoverStatus === 'pending')
-                    continue;
-                if (uid)
-                    byUid.set(uid, entry);
-            }
-            if (byUid.size > 0)
-                result.set(bookName, byUid);
-        }
-        return result.size > 0 ? result : null;
-    }
-    function decorateWorldbookEntryStateView_ACU(entry, bookName, snapshotEntries) {
-        const snapshotEntry = snapshotEntries?.get(bookName)?.get(String(entry?.uid ?? ''));
-        if (!snapshotEntry)
-            return { entry: { ...entry }, snapshotHit: false };
-        const previousKeys = Array.isArray(snapshotEntry.previousKeys) ? [...snapshotEntry.previousKeys] : [];
-        return {
-            entry: {
-                ...entry,
-                enabled: snapshotEntry.previousEnabled !== false,
-                _acuPreTakeoverSnapshotHit: true,
-                key: previousKeys,
-                keys: [...previousKeys],
-                type: snapshotEntry.previousType,
-            },
-            snapshotHit: true,
-        };
-    }
-    async function collectCombinedWorldbookEntriesByStrategy_ACU(options = {}) {
-        const logPrefix = String(options?.logPrefix || '[Worldbook]');
-        const bookNames = [...new Set((Array.isArray(options?.bookNames) ? options.bookNames : []).map((name) => String(name || '').trim()).filter(Boolean))];
-        const excludeEntry = typeof options?.excludeEntry === 'function' ? options.excludeEntry : () => false;
-        const entryScope = typeof options?.entryScope === 'function' ? options.entryScope : () => true;
-        const includeEntry = typeof options?.includeEntry === 'function' ? options.includeEntry : () => true;
-        const isSelected = typeof options?.isSelected === 'function' ? options.isSelected : () => true;
-        const forceIncludeEntry = typeof options?.forceIncludeEntry === 'function' ? options.forceIncludeEntry : () => false;
-        const excludeDisabledEntries = options?.excludeDisabledEntries !== false;
-        const includeConstantEntriesInBaseScan = options?.includeConstantEntriesInBaseScan === true;
-        const sortEntries = typeof options?.sortEntries === 'function' ? options.sortEntries : compareWorldbookEntriesForPlaceholder_ACU;
-        const entryStateView = options?.entryStateView === 'pre_takeover' ? 'pre_takeover' : 'live';
-        const snapshotEntries = entryStateView === 'pre_takeover'
-            ? buildPreTakeoverSnapshotEntryMap_ACU(options?.entryStateSnapshot, String(options?.entryStateSnapshotSignature || '').trim())
-            : null;
-        let snapshotHitCount = 0;
-        let snapshotMissCount = 0;
-        let entryCount = 0;
-        if (bookNames.length === 0) {
-            logWarn_ACU(`${logPrefix} 没有找到任何世界书，内容将为空`);
-            return [];
-        }
-        const providedEntriesMap = options?.entriesByBook;
-        let entriesMap = providedEntriesMap && typeof providedEntriesMap === 'object'
-            ? providedEntriesMap
-            : null;
-        if (!entriesMap && options?.readContext) {
-            // 请求级上下文：只读取候选作用域内的书，物理读取由 context 去重与限流。
-            const targets = await resolveLorebookReadTargets_ACU(options.readContext, bookNames);
-            entriesMap = {};
-            await Promise.all(targets.map(async (target) => {
-                if (!target.hostName)
-                    return;
-                entriesMap[target.requestedName] = await options.readContext.readBookEntries(target.hostName);
-            }));
-        }
-        if (!entriesMap) {
-            entriesMap = await getLorebookEntriesByNames_ACU(bookNames);
-        }
-        let allEntries = [];
-        let placeholderOriginalIndex = 0;
-        for (const bookName of bookNames) {
-            const bookEntries = Array.isArray(entriesMap[bookName])
-                ? cloneLorebookEntriesForRead_ACU(entriesMap[bookName], bookName)
-                : [];
-            logDebug_ACU(`${logPrefix} 世界书 "${bookName}" 条目数量:`, bookEntries.length);
-            bookEntries.forEach(entry => {
-                entryCount++;
-                const stateViewResult = entryStateView === 'pre_takeover'
-                    ? decorateWorldbookEntryStateView_ACU(entry, bookName, snapshotEntries)
-                    : { entry: { ...entry }, snapshotHit: false };
-                if (entryStateView === 'pre_takeover')
-                    stateViewResult.snapshotHit ? snapshotHitCount++ : snapshotMissCount++;
-                const { rawComment, normalizedComment } = getWorldbookCommentInfo_ACU(stateViewResult.entry);
-                const decoratedEntry = {
-                    ...stateViewResult.entry,
-                    bookName,
-                    rawComment,
-                    normalizedComment,
-                    _acuPlaceholderOriginalIndex: placeholderOriginalIndex++,
-                };
-                if (excludeEntry(decoratedEntry) === true)
-                    return;
-                if (entryScope(decoratedEntry) === false)
-                    return;
-                if (includeEntry(decoratedEntry) === false)
-                    return;
-                allEntries.push(decoratedEntry);
-            });
-        }
-        logDebug_ACU(`${logPrefix} view=${entryStateView}; entries=${entryCount}; snapshotValid=${snapshotEntries !== null}; snapshotHits=${snapshotHitCount}; snapshotMisses=${snapshotMissCount}`);
-        const hasInvalidActivePreTakeoverSnapshot = entryStateView === 'pre_takeover'
-            && options?.entryStateSnapshot?.active === true
-            && snapshotEntries === null;
-        if (hasInvalidActivePreTakeoverSnapshot) {
-            logWarn_ACU(`${logPrefix} pre_takeover snapshot unavailable or signature mismatch; using live entry state.`);
-        }
-        if (typeof options?.onEntriesFiltered === 'function') {
-            try {
-                options.onEntriesFiltered(allEntries);
-            }
-            catch (e) { }
-        }
-        if (allEntries.length === 0) {
-            logDebug_ACU(`${logPrefix} 所选世界书在过滤后无可用条目。`);
-            return [];
-        }
-        const forcedEntries = allEntries.filter(entry => forceIncludeEntry(entry) === true);
-        const forcedEntrySet = new Set(forcedEntries);
-        let userEnabledEntries = allEntries.filter(entry => ((excludeDisabledEntries ? !!entry.enabled : true) || forcedEntrySet.has(entry)));
-        userEnabledEntries = userEnabledEntries.filter(entry => isSelected(entry) !== false);
-        if (typeof options?.onSelectedEntries === 'function') {
-            try {
-                options.onSelectedEntries(userEnabledEntries);
-            }
-            catch (e) { }
-        }
-        if (userEnabledEntries.length === 0) {
-            logDebug_ACU(`${logPrefix} 当前配置下没有启用的世界书条目。`);
-            return [];
-        }
-        let baseScanText = '';
-        if (typeof options?.baseScanText === 'string' && options.baseScanText.trim()) {
-            baseScanText = options.baseScanText;
-        }
-        else if (typeof options?.fallbackScanText === 'string' && options.fallbackScanText.trim()) {
-            baseScanText = options.fallbackScanText;
-        }
-        baseScanText = baseScanText.toLowerCase();
-        const constantEntries = userEnabledEntries.filter(entry => entry.type === 'constant');
-        let keywordEntries = userEnabledEntries.filter(entry => entry.type !== 'constant' && !forcedEntrySet.has(entry));
-        if (includeConstantEntriesInBaseScan) {
-            const constantBaseText = constantEntries
-                .filter(entry => !entry.prevent_recursion)
-                .map(entry => substituteWorldbookMacros_ACU(entry.content || ''))
-                .join('\n')
-                .toLowerCase();
-            if (constantBaseText) {
-                baseScanText = [baseScanText, constantBaseText].filter(Boolean).join('\n');
-            }
-        }
-        const triggeredEntries = new Set([...constantEntries, ...userEnabledEntries.filter(entry => forcedEntrySet.has(entry))]);
-        let recursionDepth = 0;
-        const MAX_RECURSION_DEPTH = 10;
-        while (recursionDepth < MAX_RECURSION_DEPTH) {
-            recursionDepth++;
-            let hasChangedInThisPass = false;
-            const recursionSourceContent = Array.from(triggeredEntries)
-                .filter(entry => !entry.prevent_recursion)
-                .map(entry => substituteWorldbookMacros_ACU(entry.content || ''))
-                .join('\n')
-                .toLowerCase();
-            const fullSearchText = `${baseScanText}\n${recursionSourceContent}`;
-            const remainingKeywordEntries = [];
-            for (const entry of keywordEntries) {
-                const searchText = entry.exclude_recursion ? baseScanText : fullSearchText;
-                const isTriggered = evaluateWorldbookEntryTrigger_ACU(entry, searchText);
-                if (isTriggered) {
-                    triggeredEntries.add(entry);
-                    hasChangedInThisPass = true;
-                }
-                else {
-                    remainingKeywordEntries.push(entry);
-                }
-            }
-            if (!hasChangedInThisPass) {
-                logDebug_ACU(`${logPrefix} Worldbook recursion stabilized after ${recursionDepth} passes.`);
-                break;
-            }
-            keywordEntries = remainingKeywordEntries;
-        }
-        if (recursionDepth >= MAX_RECURSION_DEPTH) {
-            logWarn_ACU(`${logPrefix} Worldbook recursion reached max depth of ${MAX_RECURSION_DEPTH}. Breaking loop.`);
-        }
-        let finalEntries = Array.from(triggeredEntries);
-        if (sortEntries) {
-            finalEntries = finalEntries.sort(sortEntries);
-        }
-        return finalEntries;
-    }
-    function formatCombinedWorldbookEntries_ACU(entries, formatEntry) {
-        const effectiveFormatEntry = typeof formatEntry === 'function'
-            ? formatEntry
-            : ((entry) => `# ${entry.comment || `Entry from ${entry.bookName}`}\n${entry.content}`);
-        return (Array.isArray(entries) ? entries : [])
-            .map(entry => {
-            const formatted = effectiveFormatEntry(entry);
-            return substituteWorldbookMacros_ACU(typeof formatted === 'string' ? formatted : String(entry?.content || ''));
-        })
-            .filter(chunk => typeof chunk === 'string' && chunk.trim())
-            .join('\n\n')
-            .trim();
-    }
-    async function buildCombinedWorldbookContentByStrategy_ACU(options = {}) {
-        const logPrefix = String(options?.logPrefix || '[Worldbook]');
-        const finalEntries = await collectCombinedWorldbookEntriesByStrategy_ACU(options);
-        let combinedContent = formatCombinedWorldbookEntries_ACU(finalEntries, options?.formatEntry);
-        if (combinedContent && combinedContent.includes('{{')) {
-            combinedContent = await substituteWorldbookMacrosAsync_ACU(combinedContent);
-        }
-        if (!combinedContent) {
-            logDebug_ACU(`${logPrefix} No worldbook entries were ultimately triggered.`);
-            return '';
-        }
-        logDebug_ACU(`${logPrefix} Combined worldbook content generated, length: ${combinedContent.length}. ${finalEntries.length} entries triggered.`);
-        return combinedContent;
-    }
-    async function getCombinedWorldbookContent_ACU(initialScanTextOverride = '', options = {}) {
-        logDebug_ACU('Starting to get combined worldbook content with advanced logic...');
-        const worldbookConfig = getCurrentWorldbookConfig_ACU();
-        const excludeImportTaggedEntries = options?.excludeImportTaggedEntries === true;
-        const includeGeneratedEntries = options?.includeGeneratedEntries === true;
-        const agentGreenlightKeySet = new Set((Array.isArray(options?.agentGreenlights) ? options.agentGreenlights : [])
-            .map((ref) => `${String(ref?.bookName || '').trim()}\u0000${String(ref?.uid || '').trim()}`)
-            .filter((key) => !key.startsWith('\u0000') && !key.endsWith('\u0000')));
-        if (!isWorldbookApiAvailable_ACU()) {
-            logWarn_ACU('[ACU] Worldbook API not available, cannot get worldbook content.');
-            return '';
-        }
-        try {
-            let bookNames = [];
-            if (worldbookConfig.source === 'manual') {
-                bookNames = worldbookConfig.manualSelection || [];
-            }
-            else { // 'character' mode
-                try {
-                    const charLorebooks = await getCharLorebooks_ACU({ type: 'all' });
-                    if (charLorebooks.primary)
-                        bookNames.push(charLorebooks.primary);
-                    if (charLorebooks.additional?.length)
-                        bookNames.push(...charLorebooks.additional);
-                }
-                catch {
-                    logError_ACU('[Worldbook] 获取角色世界书失败:', {
-                        phase: 'resolve_character',
-                        error: { category: 'read_failed' },
-                    });
-                    return '';
-                }
-            }
-            const enabledEntriesMap = worldbookConfig?.enabledEntries;
-            const hasAnySelection = enabledEntriesMap && typeof enabledEntriesMap === 'object' && Object.keys(enabledEntriesMap).length > 0;
-            const entryStateView = options?.entryStateView === 'pre_takeover' ? 'pre_takeover' : 'live';
-            return await buildCombinedWorldbookContentByStrategy_ACU({
-                logPrefix: '[Worldbook]',
-                bookNames,
-                entriesByBook: options?.entriesByBook,
-                readContext: options?.readContext,
-                formatEntry: (entry) => substituteWorldbookMacros_ACU(String(entry?.content || '')).trim(),
-                baseScanText: (typeof initialScanTextOverride === 'string' && initialScanTextOverride.trim()) ? initialScanTextOverride : '',
-                fallbackScanText: allChatMessages_ACU.map(message => message.message).join('\n'),
-                entryStateView,
-                entryStateSnapshot: options?.entryStateSnapshot,
-                entryStateSnapshotSignature: String(options?.entryStateSnapshotSignature || '').trim(),
-                excludeEntry: typeof options?.excludeEntry === 'function' ? options.excludeEntry : undefined,
-                entryScope: typeof options?.entryScope === 'function' ? options.entryScope : undefined,
-                includeEntry: (entry) => {
-                    const comment = entry.comment || '';
-                    const isAgentGreenlight = agentGreenlightKeySet.has(`${String(entry.bookName || '').trim()}\u0000${String(entry.uid || '').trim()}`);
-                    if (isAgentGreenlight)
-                        return true;
-                    if (!includeGeneratedEntries && comment.startsWith('TavernDB-ACU-'))
-                        return false;
-                    if (!includeGeneratedEntries && comment.startsWith('重要人物条目'))
-                        return false;
-                    if (!includeGeneratedEntries && comment.startsWith('总结条目'))
-                        return false;
-                    if (excludeImportTaggedEntries && isImportTaggedLorebookEntry_ACU(entry))
-                        return false;
-                    if (isEntryBlocked_ACU$1(entry))
-                        return false;
-                    return true;
-                },
-                isSelected: (entry) => {
-                    const isAgentGreenlight = agentGreenlightKeySet.has(`${String(entry.bookName || '').trim()}\u0000${String(entry.uid || '').trim()}`);
-                    if (isAgentGreenlight)
-                        return true;
-                    if (!hasAnySelection)
-                        return true;
-                    const list = enabledEntriesMap?.[entry.bookName];
-                    if (typeof list === 'undefined')
-                        return true;
-                    if (!Array.isArray(list))
-                        return true;
-                    return list.includes(entry.uid);
-                },
-                forceIncludeEntry: (entry) => {
-                    return agentGreenlightKeySet.has(`${String(entry.bookName || '').trim()}\u0000${String(entry.uid || '').trim()}`);
-                },
-                onEntriesFiltered: (entries) => {
-                    if (excludeImportTaggedEntries) {
-                        logDebug_ACU(`[Worldbook][Import] Import prompt exclusion enabled. Remaining entries after excluding import-tagged lorebook items: ${entries.length}`);
-                    }
-                },
-            });
-        }
-        catch (error) {
-            logError_ACU(`[ACU] An error occurred while processing worldbook logic:`, error);
-            return ''; // Return empty string on error to prevent breaking the generation.
-        }
-    }
-
-    /**
-     * service/worldbook/injection-engine-state.ts — 状态重置、目标获取、隔离前缀、条目清理、聊天历史清理
-     * 从 injection-engine.ts 拆出
-     */
-    async function enforceCleanupOfCharacterWorldbook_ACU() {
-        // 延迟一段时间，确保其他操作完成
-        await new Promise(resolve => setTimeout(resolve, 1500));
-        const worldbookConfig = getCurrentWorldbookConfig_ACU();
-        // 如果当前设置明确指定了注入目标不是 'character'（即不是绑定世界书）
-        if (worldbookConfig && worldbookConfig.injectionTarget && worldbookConfig.injectionTarget !== 'character') {
-            logDebug_ACU('Enforcing cleanup of character bound worldbook...');
-            try {
-                // 获取当前角色绑定的主世界书
-                const charLorebook = await getCurrentCharPrimaryLorebook_ACU();
-                if (charLorebook) {
-                    // 只有当绑定的世界书与当前配置的目标不同时才清理
-                    // (虽然 injectionTarget !== 'character' 已经暗示了这点，但如果用户手动把 injectionTarget 填成了绑定世界书的名字，就要小心了)
-                    if (charLorebook !== worldbookConfig.injectionTarget) {
-                        logDebug_ACU(`Cleaning up bound worldbook "${charLorebook}" as target is "${worldbookConfig.injectionTarget}"`);
-                        await deleteAllGeneratedEntries_ACU(charLorebook);
-                    }
-                }
-            }
-            catch (e) {
-                logWarn_ACU('Failed to enforce cleanup of character worldbook:', e);
-            }
-        }
-    }
-    async function resetScriptStateForNewChat_ACU(chatFileName) {
-        // 修复：当增量更新失败时，chatFileName 可能会暂时变为 null。
-        // 之前的逻辑会清除数据库状态，导致"初始化失败"的错误。
-        // 新逻辑：如果收到的 chatFileName 无效，则记录一个警告并忽略此事件，
-        // 以保留当前的数据库状态，等待一个有效的 CHAT_CHANGED 事件。
-        if (!chatFileName || typeof chatFileName !== 'string' || chatFileName.trim() === '' || chatFileName.trim() === 'null') {
-            if (!Array.isArray(getChatArray_ACU()) || getChatArray_ACU().length === 0) {
-                logDebug_ACU(`ACU: Received invalid chat file name "${chatFileName}" with no active chat. Clearing runtime state.`);
-                resetPlotAgentWorldbookSessionSnapshot_ACU();
-                _set_currentChatFileIdentifier_ACU('');
-                _set_currentJsonTableData_ACU(null);
-                _set_independentTableStates_ACU({});
-                _set_allChatMessages_ACU([]);
-                _set_lastTotalAiMessages_ACU(0);
-                generationGate_ACU.lastUserMessageId = null;
-                generationGate_ACU.lastUserMessageText = '';
-                generationGate_ACU.lastUserMessageAt = 0;
-                generationGate_ACU.lastUserSendIntentAt = 0;
-                generationGate_ACU.lastGeneration = null;
-                generationGate_ACU.generationSeq = 0;
-                generationGate_ACU.activeGenerations = [];
-                return;
-            }
-            logWarn_ACU(`ACU: Received invalid chat file name: "${chatFileName}". This can happen after an update error. Ignoring event to preserve current state.`);
-            // 保持当前状态不变，防止数据库被意外清除
-            return;
-        }
-        logDebug_ACU(`ACU: Resetting script state for new chat: "${chatFileName}"`);
-        // 直接使用有效的 chatFileName，不再需要调用 /getchatname 或其他回退逻辑。
-        _set_currentChatFileIdentifier_ACU(cleanChatName_ACU(chatFileName));
-        // [FIX] Reload all settings to ensure template is not stale for new chats.
-        // MUST be called AFTER setting currentChatFileIdentifier_ACU so it loads the correct character settings.
-        loadSettings_ACU();
-        // 当前角色卡绑定在后续读取时重新解析；这里只清除上一会话的内存快照。
-        // 不得删除或重写旧世界书中的持久 Agent state。
-        resetPlotAgentWorldbookSessionSnapshot_ACU();
-        _set_currentJsonTableData_ACU(null);
-        _set_independentTableStates_ACU({});
-        _set_allChatMessages_ACU([]);
-        _set_lastTotalAiMessages_ACU(0); // 重置 AI 消息计数
-        // [重构] 切换聊天时重置触发门控状态（从 init.ts CHAT_CHANGED 回调搬入 service 层）
-        generationGate_ACU.lastUserMessageId = null;
-        generationGate_ACU.lastUserMessageText = '';
-        generationGate_ACU.lastUserMessageAt = 0;
-        generationGate_ACU.lastUserSendIntentAt = 0;
-        generationGate_ACU.lastGeneration = null;
-        generationGate_ACU.generationSeq = 0;
-        generationGate_ACU.activeGenerations = [];
-        logDebug_ACU(`ACU: currentChatFileIdentifier FINAL set to: "${currentChatFileIdentifier_ACU}" (Source: CHAT_CHANGED event)`);
-        // 持久化聊天数据读取由 presentation/bootstrap/init.ts 的延迟 CHAT_CHANGED 阶段统一执行。
-        // 这里绝不从当前内存缓存派生表格/模板，避免在宿主 chatMetadata 尚未切换完成时读到旧上下文。
-        // updateCardUpdateStatusDisplay 由 presentation 层的 init.ts CHAT_CHANGED 回调执行
-        // [核心修复] 切换聊天时，强制刷新可视化编辑器数据
-        // 这确保了无论编辑器是否打开（即是否绑定了事件），数据源都被更新，并且如果有监听者则触发
-        // [优化] 增加短暂延迟，确保 DOM 渲染完成（尽管是数据层面的刷新）
-        setTimeout(() => {
-            logDebug_ACU('Triggered visualizer refresh on chat change (with delay).');
-        }, 100);
-        // [修复] 加载完成后，延迟检查并强制清理角色卡绑定世界书（如果设置了注入到其他目标）
-        enforceCleanupOfCharacterWorldbook_ACU();
-    }
-    // [新增] 获取数据注入目标世界书的函数
-    async function getInjectionTargetLorebook_ACU() {
-        const worldbookConfig = getCurrentWorldbookConfig_ACU();
-        const target = worldbookConfig.injectionTarget;
-        let lorebookName = null;
-        if (target === 'character') {
-            const binding = await getCurrentCharacterWorldbookBinding_ACU();
-            lorebookName = binding.primary;
-        }
-        else {
-            lorebookName = target || null;
-        }
-        // [防御] 验证世界书是否真实存在于 SillyTavern 的世界书列表中
-        // 防止 SillyTavern API 返回残留/缓存的不存在世界书名称导致报错
-        // 验证不通过时静默返回 null，不输出警告（避免用户看到无意义的重复警告）
-        if (lorebookName) {
-            try {
-                const resolvedLorebookName = resolveLorebookNameFromList_ACU(lorebookName, await listLorebooks_ACU());
-                if (!resolvedLorebookName) {
-                    logDebug_ACU(`[Worldbook] 注入目标世界书 "${lorebookName}" 不存在于可用列表中，静默跳过。`);
+            if (ch >= '0' && ch <= '9') {
+                const numMatch = input.slice(i).match(/^\d+(?:\.\d+)?/);
+                if (!numMatch) {
                     return null;
                 }
-                lorebookName = resolvedLorebookName;
+                const rawNum = numMatch[0];
+                // 拒绝形如 "2." 或 "2.3.4" 的非法小数尾缀
+                const nextCh = input[i + rawNum.length];
+                if (nextCh === '.') {
+                    return null;
+                }
+                const num = Number(rawNum);
+                if (!Number.isFinite(num) || num < 0) {
+                    return null;
+                }
+                tokens.push({ kind: 'number', value: num, text: rawNum });
+                i += rawNum.length;
             }
-            catch (e) {
-                // 验证失败时静默降级，不打扰用户
+            else if (ch === 'x' || ch === 'X') {
+                tokens.push({ kind: 'var', text: 'X' });
+                i += 1;
+            }
+            else if (ch === '+' || ch === '-' || ch === '*' || ch === '/') {
+                tokens.push({ kind: 'op', op: ch, text: ch });
+                i += 1;
+            }
+            else if (ch === '(') {
+                tokens.push({ kind: 'lparen', text: '(' });
+                i += 1;
+            }
+            else if (ch === ')') {
+                tokens.push({ kind: 'rparen', text: ')' });
+                i += 1;
+            }
+            else {
+                return null;
+            }
+            if (tokens.length > MAX_TOKEN_COUNT_ACU) {
                 return null;
             }
         }
-        return lorebookName;
+        return tokens;
     }
-    // [新增] 辅助函数：生成带隔离标识的条目前缀/注释
-    function getIsolationPrefix_ACU() {
-        if (settings_ACU.dataIsolationEnabled && settings_ACU.dataIsolationCode) {
-            return `ACU-[${settings_ACU.dataIsolationCode}]-`;
+    function evaluateAstRaw_ACU(node, xValue) {
+        switch (node.kind) {
+            case 'literal':
+                return node.value;
+            case 'var':
+                return xValue;
+            case 'unary': {
+                const operand = evaluateAstRaw_ACU(node.operand, xValue);
+                if (operand === null) {
+                    return null;
+                }
+                const val = node.op === '-' ? -operand : operand;
+                return Number.isFinite(val) ? val : null;
+            }
+            case 'binary': {
+                const left = evaluateAstRaw_ACU(node.left, xValue);
+                const right = evaluateAstRaw_ACU(node.right, xValue);
+                if (left === null || right === null) {
+                    return null;
+                }
+                let val;
+                switch (node.op) {
+                    case '+':
+                        val = left + right;
+                        break;
+                    case '-':
+                        val = left - right;
+                        break;
+                    case '*':
+                        val = left * right;
+                        break;
+                    case '/':
+                        if (right === 0) {
+                            return null;
+                        }
+                        val = left / right;
+                        break;
+                }
+                return Number.isFinite(val) ? val : null;
+            }
+        }
+    }
+    function parseTokensToAst_ACU(tokens) {
+        let pos = 0;
+        function peek() {
+            return tokens[pos];
+        }
+        function consume() {
+            const tok = tokens[pos];
+            pos += 1;
+            return tok;
+        }
+        function parseExpr() {
+            let node = parseTerm();
+            if (!node)
+                return null;
+            while (true) {
+                const tok = peek();
+                if (tok?.kind === 'op' && (tok.op === '+' || tok.op === '-')) {
+                    consume();
+                    const right = parseTerm();
+                    if (!right)
+                        return null;
+                    node = {
+                        kind: 'binary',
+                        op: tok.op,
+                        left: node,
+                        right,
+                        hasVariable: node.hasVariable || right.hasVariable,
+                    };
+                }
+                else {
+                    break;
+                }
+            }
+            return node;
+        }
+        function parseTerm() {
+            let node = parseUnary();
+            if (!node)
+                return null;
+            while (true) {
+                const tok = peek();
+                if (tok?.kind === 'op' && (tok.op === '*' || tok.op === '/')) {
+                    consume();
+                    const right = parseUnary();
+                    if (!right)
+                        return null;
+                    if (tok.op === '/' && !right.hasVariable) {
+                        const constantDivisor = evaluateAstRaw_ACU(right, 0);
+                        if (constantDivisor === null || constantDivisor === 0) {
+                            return null;
+                        }
+                    }
+                    node = {
+                        kind: 'binary',
+                        op: tok.op,
+                        left: node,
+                        right,
+                        hasVariable: node.hasVariable || right.hasVariable,
+                    };
+                }
+                else {
+                    break;
+                }
+            }
+            return node;
+        }
+        function parseUnary() {
+            const tok = peek();
+            if (tok?.kind === 'op' && (tok.op === '+' || tok.op === '-')) {
+                consume();
+                const operand = parseUnary();
+                if (!operand)
+                    return null;
+                return {
+                    kind: 'unary',
+                    op: tok.op,
+                    operand,
+                    hasVariable: operand.hasVariable,
+                };
+            }
+            return parsePrimary();
+        }
+        function parsePrimary() {
+            const tok = peek();
+            if (!tok)
+                return null;
+            if (tok.kind === 'number') {
+                consume();
+                return { kind: 'literal', value: tok.value, hasVariable: false };
+            }
+            if (tok.kind === 'var') {
+                consume();
+                return { kind: 'var', hasVariable: true };
+            }
+            if (tok.kind === 'lparen') {
+                consume();
+                const inner = parseExpr();
+                if (!inner)
+                    return null;
+                const closing = peek();
+                if (closing?.kind !== 'rparen') {
+                    return null;
+                }
+                consume();
+                return inner;
+            }
+            return null;
+        }
+        const ast = parseExpr();
+        if (!ast || pos !== tokens.length || !ast.hasVariable) {
+            return null;
+        }
+        return ast;
+    }
+    /**
+     * 解析「固定排除（排除最新 N 条）」输入值。
+     * 支持非负整数（如 0、5）以及含 X 的安全四则运算表达式（如 X、X-2、X/2-1、(X-2)/2），
+     * 动态表达式求值结果向下取整并限制不小于 0。
+     */
+    function parseRecentExcludeRule_ACU(raw) {
+        if (typeof raw === 'number') {
+            if (Number.isSafeInteger(raw) && raw >= 0) {
+                return {
+                    valid: true,
+                    mode: 'static',
+                    count: raw,
+                    normalizedText: String(raw),
+                };
+            }
+            return { valid: false };
+        }
+        if (typeof raw !== 'string') {
+            return { valid: false };
+        }
+        const trimmed = raw.trim();
+        if (!trimmed || trimmed.length > MAX_EXPRESSION_LENGTH_ACU) {
+            return { valid: false };
+        }
+        if (/^\d+$/.test(trimmed)) {
+            const count = Number(trimmed);
+            if (Number.isSafeInteger(count) && count >= 0) {
+                return {
+                    valid: true,
+                    mode: 'static',
+                    count,
+                    normalizedText: String(count),
+                };
+            }
+            return { valid: false };
+        }
+        const tokens = tokenizeExpression_ACU(trimmed);
+        if (!tokens || tokens.length === 0) {
+            return { valid: false };
+        }
+        const ast = parseTokensToAst_ACU(tokens);
+        if (!ast) {
+            return { valid: false };
+        }
+        const normalizedText = tokens.map((token) => token.text).join('');
+        return {
+            valid: true,
+            mode: 'dynamic',
+            normalizedText,
+            evaluate(activeAiRounds) {
+                const x = Math.max(0, Math.floor(Number(activeAiRounds) || 0));
+                const rawResult = evaluateAstRaw_ACU(ast, x);
+                if (rawResult === null || !Number.isFinite(rawResult)) {
+                    return 0;
+                }
+                return Math.max(0, Math.floor(rawResult + 1e-9));
+            },
+        };
+    }
+    /**
+     * 便捷解析并计算规则在指定活跃 AI 轮数下的排除条数；输入非法时返回 null。
+     */
+    function evaluateRecentExcludeExpression_ACU(raw, activeAiRounds) {
+        const parsed = parseRecentExcludeRule_ACU(raw);
+        if (!parsed.valid) {
+            return null;
+        }
+        if (parsed.mode === 'static') {
+            return parsed.count;
+        }
+        return parsed.evaluate(activeAiRounds);
+    }
+    /**
+     * 归一化动态排除表达式；仅保留含 X 的合法四则运算表达式，其余返回空字符串。
+     */
+    function normalizeRecentExcludeExpression_ACU(raw) {
+        if (typeof raw !== 'string') {
+            return '';
+        }
+        const parsed = parseRecentExcludeRule_ACU(raw);
+        if (parsed.valid && parsed.mode === 'dynamic') {
+            return parsed.normalizedText;
         }
         return '';
-    }
-    async function deleteAllGeneratedEntries_ACU(targetLorebook = null) {
-        const primaryLorebookName = targetLorebook || (await getInjectionTargetLorebook_ACU());
-        if (!primaryLorebookName)
-            return;
-        try {
-            const allEntries = await getLorebookEntries_ACU(primaryLorebookName);
-            // [修改] 根据隔离状态构建删除逻辑
-            const isolationPrefix = getIsolationPrefix_ACU();
-            const basePrefixes = [
-                'TavernDB-ACU-ReadableDataTable',
-                'TavernDB-ACU-OutlineTable',
-                '重要人物条目',
-                'TavernDB-ACU-ImportantPersonsIndex',
-                '总结条目',
-                '小总结条目',
-                'TavernDB-ACU-CustomExport',
-                'TavernDB-ACU-WrapperStart',
-                'TavernDB-ACU-WrapperEnd',
-                'TavernDB-ACU-MemoryStart',
-                'TavernDB-ACU-MemoryEnd',
-                'TavernDB-ACU-PersonsHeader'
-            ];
-            // [修改] 使用 knownCustomEntryNames 增强删除逻辑
-            const knownNames = settings_ACU.knownCustomEntryNames || [];
-            // [新增] 获取当前配置的预期前缀作为补充 (防止 knownNames 丢失)
-            const currentConfigPrefixes = new Set();
-            if (currentJsonTableData_ACU) {
-                const tableKeys = getSortedSheetKeys_ACU(currentJsonTableData_ACU);
-                tableKeys.forEach(sheetKey => {
-                    const table = currentJsonTableData_ACU[sheetKey];
-                    if (table && table.exportConfig && table.exportConfig.enabled) {
-                        const entryName = table.exportConfig.entryName || table.name;
-                        if (entryName) {
-                            currentConfigPrefixes.add(entryName);
-                        }
-                    }
-                });
-            }
-            const importPrefix = getImportStablePrefix_ACU$1();
-            const uidsToDelete = allEntries
-                .filter(entry => {
-                if (!entry.comment)
-                    return false;
-                // [严重问题修复] 外部导入生成的条目一律不参与"自动清理"
-                // 说明：切回脚本/读不到聊天表格数据时，可能会触发 deleteAllGeneratedEntries_ACU 清理旧条目；
-                // 但外部导入条目应被视为第三方条目，只允许用户手动清理/删除。
-                if (settings_ACU.dataIsolationEnabled) {
-                    if (isolationPrefix && entry.comment.startsWith(isolationPrefix + importPrefix))
-                        return false;
-                }
-                else {
-                    if (entry.comment.startsWith(importPrefix))
-                        return false;
-                }
-                if (settings_ACU.dataIsolationEnabled) {
-                    // 隔离模式：只删除匹配当前标识前缀的
-                    if (!isolationPrefix)
-                        return false;
-                    // 1. 基础前缀
-                    if (basePrefixes.some(prefix => entry.comment.startsWith(isolationPrefix + prefix)))
-                        return true;
-                    // 2. 已知自定义条目 (Known List) - 必须匹配隔离前缀
-                    if (knownNames.includes(entry.comment) && entry.comment.startsWith(isolationPrefix))
-                        return true;
-                    // 3. 当前配置前缀 (Fallback)
-                    for (const customPrefix of currentConfigPrefixes) {
-                        if (entry.comment.startsWith(isolationPrefix + customPrefix))
-                            return true;
-                    }
-                    return false;
-                }
-                else {
-                    // 非隔离模式
-                    if (entry.comment.startsWith('ACU-['))
-                        return false; // 避开隔离数据
-                    // 1. 基础前缀
-                    if (basePrefixes.some(prefix => entry.comment.startsWith(prefix)))
-                        return true;
-                    // 2. 已知自定义条目 (Known List) - 必须不带隔离前缀(或者说我们假设knownNames存了完整名，这里只需检查它是否不以ACU-[开头)
-                    // 其实 knownNames 可能包含带隔离前缀的（如果是切模式过来的）。我们只删非隔离的。
-                    if (knownNames.includes(entry.comment) && !entry.comment.startsWith('ACU-['))
-                        return true;
-                    // 3. 当前配置前缀 (Fallback)
-                    for (const customPrefix of currentConfigPrefixes) {
-                        if (entry.comment.startsWith(customPrefix))
-                            return true;
-                    }
-                    return false;
-                }
-            })
-                .map(entry => entry.uid);
-            if (uidsToDelete.length > 0) {
-                await deleteLorebookEntries_ACU(primaryLorebookName, uidsToDelete);
-                logDebug_ACU(`Successfully deleted ${uidsToDelete.length} generated database entries for new chat.`);
-                // [新增] 清理 knownCustomEntryNames 中属于当前隔离环境的记录
-                // 因为我们已经把它们删了。
-                // 注意：如果是"新聊天"，我们其实是重置。
-                if (settings_ACU.knownCustomEntryNames) {
-                    if (settings_ACU.dataIsolationEnabled) {
-                        settings_ACU.knownCustomEntryNames = settings_ACU.knownCustomEntryNames.filter((n) => !n.startsWith(isolationPrefix));
-                    }
-                    else {
-                        settings_ACU.knownCustomEntryNames = settings_ACU.knownCustomEntryNames.filter((n) => n.startsWith('ACU-[')); // 只保留隔离的
-                    }
-                    saveSettings_ACU();
-                }
-            }
-        }
-        catch (error) {
-            logError_ACU('Failed to delete generated lorebook entries:', error);
-        }
-    }
-    // =========================
-    // [可视化删表-硬删除] 追溯整个聊天记录，删除指定 sheetKey 的所有本地表格数据（新版+旧版）
-    // 设计目标：即使后续有"按原楼层写回"的流程，也不会把旧表复活
-    // =========================
-    async function purgeSheetKeysFromChatHistoryHardCore_ACU(keys) {
-        const chat = getChatArray_ACU();
-        if (!Array.isArray(chat) || chat.length === 0)
-            return { changed: false, changedCount: 0 };
-        const safeClone = (obj) => {
-            try {
-                return JSON.parse(JSON.stringify(obj));
-            }
-            catch (e) {
-                return obj;
-            }
-        };
-        const parseMaybeJson = (v) => {
-            if (!v)
-                return null;
-            if (typeof v === 'string') {
-                try {
-                    return JSON.parse(v);
-                }
-                catch (e) {
-                    return null;
-                }
-            }
-            if (typeof v === 'object')
-                return v;
-            return null;
-        };
-        let changedAny = false;
-        let changedCount = 0;
-        // [新增] 同步清理：聊天第一层的"空白指导表"
-        try {
-            const first = getChatFirstLayerMessage_ACU(chat);
-            if (first && first[CHAT_SHEET_GUIDE_FIELD_ACU]) {
-                const container = parseMaybeJson(first[CHAT_SHEET_GUIDE_FIELD_ACU]);
-                if (container && typeof container === 'object' && container.tags && typeof container.tags === 'object') {
-                    const nextContainer = safeClone(container) || {};
-                    Object.keys(nextContainer.tags).forEach(tagKey => {
-                        const slot = nextContainer.tags[tagKey];
-                        if (!slot || typeof slot !== 'object')
-                            return;
-                        const slotData = parseMaybeJson(slot.data);
-                        if (!slotData || typeof slotData !== 'object')
-                            return;
-                        const nextData = safeClone(slotData) || {};
-                        keys.forEach(k => { if (nextData[k])
-                            delete nextData[k]; });
-                        slot.data = nextData;
-                    });
-                    first[CHAT_SHEET_GUIDE_FIELD_ACU] = nextContainer;
-                    changedAny = true;
-                }
-            }
-        }
-        catch (e) {
-            // ignore
-        }
-        for (const msg of chat) {
-            if (!msg || msg.is_user)
-                continue;
-            // 委托给 data 层的 repository 处理单条消息的字段删除
-            const msgChanged = purgeSheetKeysFromMessage_ACU(msg, keys);
-            if (msgChanged) {
-                changedAny = true;
-                changedCount++;
-            }
-        }
-        if (changedAny) {
-            await saveChatToHost_ACU();
-            try {
-                await loadAllChatMessages_ACU();
-            }
-            catch (e) { }
-        }
-        return { changed: changedAny, changedCount };
-    }
-    async function purgeSheetKeysFromChatHistoryHard_ACU(sheetKeysToPurge) {
-        const keys = Array.isArray(sheetKeysToPurge)
-            ? [...new Set(sheetKeysToPurge.filter(k => typeof k === 'string' && k.startsWith('sheet_')))]
-            : [];
-        if (keys.length === 0)
-            return { changed: false, changedCount: 0 };
-        return runTableWriteTransaction_ACU({
-            source: 'system_cleanup',
-            reason: 'purgeSheetKeysFromChatHistoryHard',
-            isolationKey: getCurrentIsolationKey_ACU(),
-            writeSet: keys.map(sheetKey => ({ kind: 'sheet', sheetKey })),
-            maintenanceMode: 'exclusive',
-        }, () => purgeSheetKeysFromChatHistoryHardCore_ACU(keys));
     }
 
     /**
@@ -75245,6 +70343,249 @@ $CONTENT
         return estimate;
     }
 
+    function cloneJson_ACU$1(value) {
+        if (value == null)
+            return value;
+        try {
+            return JSON.parse(JSON.stringify(value));
+        }
+        catch {
+            return value;
+        }
+    }
+    function normalizeRows_ACU$1(rows) {
+        if (!Array.isArray(rows))
+            return [];
+        return rows.filter((row) => row && typeof row === 'object' && typeof row.rowKey === 'string')
+            .map((row) => ({
+            rowKey: String(row.rowKey),
+            rowId: String(row.rowId || ''),
+            rowOrder: Number.isFinite(Number(row.rowOrder)) ? Number(row.rowOrder) : 0,
+            timeSpan: String(row.timeSpan || ''),
+            location: String(row.location || ''),
+            summary: String(row.summary || ''),
+            indexCode: String(row.indexCode || ''),
+            vectorSourceText: String(row.vectorSourceText || ''),
+            chunkIds: Array.isArray(row.chunkIds) ? row.chunkIds.map((item) => String(item)) : [],
+            sourceFingerprint: typeof row.sourceFingerprint === 'string' ? row.sourceFingerprint : undefined,
+            shardIds: Array.isArray(row.shardIds) ? row.shardIds.map((item) => String(item)) : undefined,
+            chunkKeys: Array.isArray(row.chunkKeys) ? row.chunkKeys.map((item) => String(item)) : undefined,
+            status: row.status === 'removed' || row.status === 'replaced' ? row.status : 'active',
+            updatedAt: typeof row.updatedAt === 'string' ? row.updatedAt : undefined,
+        }));
+    }
+    function normalizeChunks_ACU$1(chunks) {
+        if (!Array.isArray(chunks))
+            return [];
+        return chunks.filter((chunk) => chunk && typeof chunk === 'object' && typeof chunk.chunkId === 'string')
+            .map((chunk) => {
+            const shardRole = chunk.shardRole === 'delta'
+                ? 'delta'
+                : chunk.shardRole === 'base'
+                    ? 'base'
+                    : undefined;
+            return {
+                chunkId: String(chunk.chunkId),
+                rowKey: String(chunk.rowKey || ''),
+                rowOrder: Number.isFinite(Number(chunk.rowOrder)) ? Number(chunk.rowOrder) : 0,
+                text: String(chunk.text || ''),
+                vector: Array.isArray(chunk.vector) ? chunk.vector.map((item) => Number(item)).filter((item) => Number.isFinite(item)) : [],
+                sequence: Number.isFinite(Number(chunk.sequence)) ? Number(chunk.sequence) : 0,
+                sourceFingerprint: typeof chunk.sourceFingerprint === 'string' ? chunk.sourceFingerprint : undefined,
+                textHash: typeof chunk.textHash === 'string' ? chunk.textHash : undefined,
+                shardId: typeof chunk.shardId === 'string' ? chunk.shardId : undefined,
+                shardRole,
+                chunkKeys: Array.isArray(chunk.chunkKeys) ? chunk.chunkKeys.map((item) => String(item)) : undefined,
+            };
+        })
+            .filter((chunk) => chunk.rowKey && chunk.text);
+    }
+    function cloneSummaryVectorIndexState_ACU$1(state) {
+        if (!state || typeof state !== 'object')
+            return null;
+        const rows = normalizeRows_ACU$1(state.rows);
+        const chunks = normalizeChunks_ACU$1(state.chunks);
+        const manifest = state.manifest && typeof state.manifest === 'object'
+            ? cloneJson_ACU$1(state.manifest)
+            : undefined;
+        if (rows.length === 0 && !manifest)
+            return null;
+        return {
+            version: Number.isFinite(Number(state.version)) ? Number(state.version) : 1,
+            backend: state.backend === 'st-files' ? 'st-files' : state.backend === 'embedded' ? 'embedded' : manifest ? 'st-files' : 'embedded',
+            status: state.status || manifest?.status || 'ready',
+            indexId: typeof state.indexId === 'string' ? state.indexId : manifest?.indexId,
+            snapshotMessageId: String(state.snapshotMessageId || manifest?.snapshotMessageId || ''),
+            sourceTableKey: String(state.sourceTableKey || manifest?.sourceTableKey || ''),
+            sourceTableName: String(state.sourceTableName || manifest?.sourceTableName || ''),
+            indexedAt: String(state.indexedAt || manifest?.indexedAt || new Date().toISOString()),
+            rowCount: Number.isFinite(Number(state.rowCount)) ? Number(state.rowCount) : rows.length,
+            chunkCount: Number.isFinite(Number(state.chunkCount)) ? Number(state.chunkCount) : chunks.length,
+            skippedRowCount: Number.isFinite(Number(state.skippedRowCount)) ? Number(state.skippedRowCount) : 0,
+            rows,
+            ...(chunks.length > 0 ? { chunks } : {}),
+            ...(manifest ? { manifest } : {}),
+        };
+    }
+    function assignSummaryVectorIndexStateToTagData_ACU(tagData, state, manifest) {
+        if (!tagData || typeof tagData !== 'object')
+            return;
+        if (!state) {
+            delete tagData.summaryVectorIndexState;
+            delete tagData.summaryVectorIndexManifest;
+            return;
+        }
+        const nextState = cloneSummaryVectorIndexState_ACU$1(state) || state;
+        if (manifest) {
+            nextState.backend = 'st-files';
+            nextState.status = manifest.status;
+            nextState.indexId = manifest.indexId;
+            nextState.manifest = cloneJson_ACU$1(manifest);
+            delete nextState.chunks;
+            tagData.summaryVectorIndexManifest = cloneJson_ACU$1(manifest);
+        }
+        else if (nextState.manifest) {
+            nextState.backend = 'st-files';
+            delete nextState.chunks;
+            tagData.summaryVectorIndexManifest = cloneJson_ACU$1(nextState.manifest);
+        }
+        else {
+            tagData.summaryVectorIndexManifest = null;
+        }
+        tagData.summaryVectorIndexState = nextState;
+    }
+    function readSummaryVectorIndexStateFromTagData_ACU(tagData) {
+        if (!tagData)
+            return null;
+        const state = cloneSummaryVectorIndexState_ACU$1(tagData.summaryVectorIndexState);
+        const manifest = tagData.summaryVectorIndexManifest;
+        if (state && manifest && !state.manifest) {
+            state.manifest = cloneJson_ACU$1(manifest);
+            state.backend = 'st-files';
+            state.status = manifest.status;
+            state.indexId = manifest.indexId;
+        }
+        if (!state && manifest) {
+            return {
+                version: 1,
+                backend: 'st-files',
+                status: manifest.status,
+                indexId: manifest.indexId,
+                snapshotMessageId: manifest.snapshotMessageId,
+                sourceTableKey: manifest.sourceTableKey,
+                sourceTableName: manifest.sourceTableName,
+                indexedAt: manifest.indexedAt,
+                rowCount: manifest.rowCount,
+                chunkCount: manifest.chunkCount,
+                skippedRowCount: manifest.skippedRowCount,
+                rows: [],
+                manifest: cloneJson_ACU$1(manifest),
+            };
+        }
+        return state;
+    }
+    /**
+     * 枚举聊天中全部 tag slot 的向量索引层。
+     *
+     * 这里返回的是聊天槽位 isolationKey（默认槽可能是空字符串），而 manifest 内
+     * isolationKey 是外置存储 canonical scope（默认值为 default）。两者不得混用。
+     */
+    function getAllSummaryVectorIndexSnapshotLayers_ACU() {
+        const chat = getChatArray_ACU();
+        if (!Array.isArray(chat) || chat.length === 0)
+            return [];
+        const layers = [];
+        chat.forEach((message, messageIndex) => {
+            if (!message || message.is_user)
+                return;
+            const isolatedData = readIsolatedDataContainer_ACU(message);
+            if (!isolatedData)
+                return;
+            Object.entries(isolatedData).forEach(([isolationKey, tagData]) => {
+                const state = readSummaryVectorIndexStateFromTagData_ACU(tagData);
+                if (!state)
+                    return;
+                layers.push({ messageIndex, isolationKey, summaryVectorIndexState: state, tagData });
+            });
+        });
+        return layers;
+    }
+    function getAggregatedSummaryVectorIndexSnapshot_ACU() {
+        const chat = getChatArray_ACU();
+        if (!Array.isArray(chat) || chat.length === 0)
+            return null;
+        const isolationKey = getCurrentIsolationKey_ACU();
+        const layers = [];
+        const rowOwners = new Map();
+        const mergedRows = new Map();
+        const mergedChunks = new Map();
+        let latestState = null;
+        chat.forEach((message, messageIndex) => {
+            if (!message || message.is_user)
+                return;
+            const tagData = readIsolatedTagData_ACU(message, isolationKey);
+            const state = readSummaryVectorIndexStateFromTagData_ACU(tagData);
+            if (!state)
+                return;
+            layers.push({ messageIndex, isolationKey, summaryVectorIndexState: state, tagData });
+            latestState = state;
+            state.rows.forEach((row) => {
+                if (row.status === 'removed') {
+                    mergedRows.delete(row.rowKey);
+                    rowOwners.delete(row.rowKey);
+                    return;
+                }
+                mergedRows.set(row.rowKey, row);
+                rowOwners.set(row.rowKey, { messageIndex, row });
+            });
+            (state.chunks || []).forEach((chunk) => mergedChunks.set(chunk.chunkId, chunk));
+        });
+        if (layers.length === 0 || !latestState)
+            return null;
+        const rows = Array.from(mergedRows.values());
+        const chunks = Array.from(mergedChunks.values()).filter((chunk) => mergedRows.has(chunk.rowKey));
+        const summaryVectorIndexState = {
+            ...latestState,
+            rows,
+            ...(chunks.length > 0 ? { chunks } : {}),
+            rowCount: rows.length || latestState.rowCount,
+            chunkCount: chunks.length || latestState.chunkCount,
+        };
+        return { summaryVectorIndexState, layers, rowOwners };
+    }
+    function getLatestSummaryVectorIndexSnapshotState_ACU() {
+        const chat = getChatArray_ACU();
+        if (!Array.isArray(chat) || chat.length === 0)
+            return null;
+        const isolationKey = getCurrentIsolationKey_ACU();
+        for (let messageIndex = chat.length - 1; messageIndex >= 0; messageIndex -= 1) {
+            const message = chat[messageIndex];
+            if (!message || message.is_user)
+                continue;
+            const tagData = readIsolatedTagData_ACU(message, isolationKey);
+            const state = readSummaryVectorIndexStateFromTagData_ACU(tagData);
+            if (!state)
+                continue;
+            const activeRowKeys = new Set(state.manifest?.snapshot?.activeRowKeys || []);
+            const rows = activeRowKeys.size > 0
+                ? state.rows.filter((row) => activeRowKeys.has(row.rowKey) && row.status !== 'removed')
+                : state.rows.filter((row) => row.status !== 'removed');
+            const summaryVectorIndexState = {
+                ...state,
+                rows,
+                rowCount: rows.length || state.rowCount,
+            };
+            const rowOwners = new Map();
+            rows.forEach((row) => rowOwners.set(row.rowKey, { messageIndex, row }));
+            return {
+                summaryVectorIndexState,
+                layers: [{ messageIndex, isolationKey, summaryVectorIndexState, tagData }],
+                rowOwners,
+            };
+        }
+        return null;
+    }
+
     const DEFAULT_SHARD_CHUNK_LIMIT_ACU = 128;
     const SUMMARY_VECTOR_INDEX_PACK_CHUNK_LIMIT_ACU = 64;
     // 第一版保守止血：不再按 retention 删除历史快照，避免回退到旧楼层时找不到外置文件。
@@ -75367,7 +70708,7 @@ $CONTENT
         });
         return Array.from(byPath.values()).reduce((sum, file) => sum + Math.max(0, Number(file.byteSize) || 0), 0);
     }
-    function normalizeRows_ACU$1(rows) {
+    function normalizeRows_ACU(rows) {
         return (Array.isArray(rows) ? rows : [])
             .filter((row) => row?.rowKey && Array.isArray(row.chunkIds) && row.chunkIds.length > 0)
             .map((row) => {
@@ -75385,7 +70726,7 @@ $CONTENT
         })
             .sort((left, right) => left.rowOrder - right.rowOrder || left.rowKey.localeCompare(right.rowKey));
     }
-    function normalizeChunks_ACU$1(chunks) {
+    function normalizeChunks_ACU(chunks) {
         return (Array.isArray(chunks) ? chunks : [])
             .filter((chunk) => chunk?.chunkId && chunk?.rowKey && chunk?.text && Array.isArray(chunk.vector) && chunk.vector.length > 0)
             .map((chunk, index) => ({ ...chunk, sequence: index }));
@@ -76430,8 +71771,8 @@ $CONTENT
         const isolationKey = normalizeSummaryVectorIsolationKey_ACU(options.isolationKey || getCurrentIsolationKey_ACU());
         const indexedAt = options.indexedAt || new Date().toISOString();
         const indexId = buildIndexId_ACU({ chatKey, isolationKey, sourceTableKey: options.sourceTableKey, snapshotMessageId: options.snapshotMessageId, indexedAt });
-        const rows = normalizeRows_ACU$1(options.rows);
-        const chunks = normalizeChunks_ACU$1(options.chunks);
+        const rows = normalizeRows_ACU(options.rows);
+        const chunks = normalizeChunks_ACU(options.chunks);
         if (rows.length === 0 || chunks.length === 0) {
             throw new Error('交火向量索引为空，拒绝写入外置文件。');
         }
@@ -76584,8 +71925,8 @@ $CONTENT
         const indexedAt = options.indexedAt || new Date().toISOString();
         const snapshotRevision = Math.max(1, Math.floor(Number(options.snapshotRevision) || 0) + 1);
         const indexId = buildVersionedSnapshotIndexId_ACU({ chatKey, isolationKey, sourceTableKey, snapshotRevision });
-        const rows = normalizeRows_ACU$1(options.rows);
-        const allChunks = normalizeChunks_ACU$1(options.chunks);
+        const rows = normalizeRows_ACU(options.rows);
+        const allChunks = normalizeChunks_ACU(options.chunks);
         const activeRowKeys = Array.from(new Set(options.activeRowKeys?.length ? options.activeRowKeys : rows.map((row) => row.rowKey)));
         const activeChunkIds = Array.from(new Set(options.activeChunkIds?.length ? options.activeChunkIds : rows.flatMap((row) => row.chunkIds || [])));
         const activeRowKeySet = new Set(activeRowKeys);
@@ -81912,247 +77253,5920 @@ $CONTENT
         return purgeSheetKeysFromMessage_ACU(msg, targetSheetKeys);
     }
 
-    function cloneJson_ACU$1(value) {
-        if (value == null)
-            return value;
-        try {
-            return JSON.parse(JSON.stringify(value));
-        }
-        catch {
-            return value;
-        }
-    }
-    function normalizeRows_ACU(rows) {
-        if (!Array.isArray(rows))
-            return [];
-        return rows.filter((row) => row && typeof row === 'object' && typeof row.rowKey === 'string')
-            .map((row) => ({
-            rowKey: String(row.rowKey),
-            rowId: String(row.rowId || ''),
-            rowOrder: Number.isFinite(Number(row.rowOrder)) ? Number(row.rowOrder) : 0,
-            timeSpan: String(row.timeSpan || ''),
-            location: String(row.location || ''),
-            summary: String(row.summary || ''),
-            indexCode: String(row.indexCode || ''),
-            vectorSourceText: String(row.vectorSourceText || ''),
-            chunkIds: Array.isArray(row.chunkIds) ? row.chunkIds.map((item) => String(item)) : [],
-            sourceFingerprint: typeof row.sourceFingerprint === 'string' ? row.sourceFingerprint : undefined,
-            shardIds: Array.isArray(row.shardIds) ? row.shardIds.map((item) => String(item)) : undefined,
-            chunkKeys: Array.isArray(row.chunkKeys) ? row.chunkKeys.map((item) => String(item)) : undefined,
-            status: row.status === 'removed' || row.status === 'replaced' ? row.status : 'active',
-            updatedAt: typeof row.updatedAt === 'string' ? row.updatedAt : undefined,
-        }));
-    }
-    function normalizeChunks_ACU(chunks) {
-        if (!Array.isArray(chunks))
-            return [];
-        return chunks.filter((chunk) => chunk && typeof chunk === 'object' && typeof chunk.chunkId === 'string')
-            .map((chunk) => {
-            const shardRole = chunk.shardRole === 'delta'
-                ? 'delta'
-                : chunk.shardRole === 'base'
-                    ? 'base'
-                    : undefined;
-            return {
-                chunkId: String(chunk.chunkId),
-                rowKey: String(chunk.rowKey || ''),
-                rowOrder: Number.isFinite(Number(chunk.rowOrder)) ? Number(chunk.rowOrder) : 0,
-                text: String(chunk.text || ''),
-                vector: Array.isArray(chunk.vector) ? chunk.vector.map((item) => Number(item)).filter((item) => Number.isFinite(item)) : [],
-                sequence: Number.isFinite(Number(chunk.sequence)) ? Number(chunk.sequence) : 0,
-                sourceFingerprint: typeof chunk.sourceFingerprint === 'string' ? chunk.sourceFingerprint : undefined,
-                textHash: typeof chunk.textHash === 'string' ? chunk.textHash : undefined,
-                shardId: typeof chunk.shardId === 'string' ? chunk.shardId : undefined,
-                shardRole,
-                chunkKeys: Array.isArray(chunk.chunkKeys) ? chunk.chunkKeys.map((item) => String(item)) : undefined,
-            };
-        })
-            .filter((chunk) => chunk.rowKey && chunk.text);
-    }
-    function cloneSummaryVectorIndexState_ACU$1(state) {
-        if (!state || typeof state !== 'object')
-            return null;
-        const rows = normalizeRows_ACU(state.rows);
-        const chunks = normalizeChunks_ACU(state.chunks);
-        const manifest = state.manifest && typeof state.manifest === 'object'
-            ? cloneJson_ACU$1(state.manifest)
-            : undefined;
-        if (rows.length === 0 && !manifest)
-            return null;
-        return {
-            version: Number.isFinite(Number(state.version)) ? Number(state.version) : 1,
-            backend: state.backend === 'st-files' ? 'st-files' : state.backend === 'embedded' ? 'embedded' : manifest ? 'st-files' : 'embedded',
-            status: state.status || manifest?.status || 'ready',
-            indexId: typeof state.indexId === 'string' ? state.indexId : manifest?.indexId,
-            snapshotMessageId: String(state.snapshotMessageId || manifest?.snapshotMessageId || ''),
-            sourceTableKey: String(state.sourceTableKey || manifest?.sourceTableKey || ''),
-            sourceTableName: String(state.sourceTableName || manifest?.sourceTableName || ''),
-            indexedAt: String(state.indexedAt || manifest?.indexedAt || new Date().toISOString()),
-            rowCount: Number.isFinite(Number(state.rowCount)) ? Number(state.rowCount) : rows.length,
-            chunkCount: Number.isFinite(Number(state.chunkCount)) ? Number(state.chunkCount) : chunks.length,
-            skippedRowCount: Number.isFinite(Number(state.skippedRowCount)) ? Number(state.skippedRowCount) : 0,
-            rows,
-            ...(chunks.length > 0 ? { chunks } : {}),
-            ...(manifest ? { manifest } : {}),
-        };
-    }
-    function assignSummaryVectorIndexStateToTagData_ACU(tagData, state, manifest) {
-        if (!tagData || typeof tagData !== 'object')
-            return;
-        if (!state) {
-            delete tagData.summaryVectorIndexState;
-            delete tagData.summaryVectorIndexManifest;
-            return;
-        }
-        const nextState = cloneSummaryVectorIndexState_ACU$1(state) || state;
-        if (manifest) {
-            nextState.backend = 'st-files';
-            nextState.status = manifest.status;
-            nextState.indexId = manifest.indexId;
-            nextState.manifest = cloneJson_ACU$1(manifest);
-            delete nextState.chunks;
-            tagData.summaryVectorIndexManifest = cloneJson_ACU$1(manifest);
-        }
-        else if (nextState.manifest) {
-            nextState.backend = 'st-files';
-            delete nextState.chunks;
-            tagData.summaryVectorIndexManifest = cloneJson_ACU$1(nextState.manifest);
-        }
-        else {
-            tagData.summaryVectorIndexManifest = null;
-        }
-        tagData.summaryVectorIndexState = nextState;
-    }
-    function readSummaryVectorIndexStateFromTagData_ACU(tagData) {
-        if (!tagData)
-            return null;
-        const state = cloneSummaryVectorIndexState_ACU$1(tagData.summaryVectorIndexState);
-        const manifest = tagData.summaryVectorIndexManifest;
-        if (state && manifest && !state.manifest) {
-            state.manifest = cloneJson_ACU$1(manifest);
-            state.backend = 'st-files';
-            state.status = manifest.status;
-            state.indexId = manifest.indexId;
-        }
-        if (!state && manifest) {
-            return {
-                version: 1,
-                backend: 'st-files',
-                status: manifest.status,
-                indexId: manifest.indexId,
-                snapshotMessageId: manifest.snapshotMessageId,
-                sourceTableKey: manifest.sourceTableKey,
-                sourceTableName: manifest.sourceTableName,
-                indexedAt: manifest.indexedAt,
-                rowCount: manifest.rowCount,
-                chunkCount: manifest.chunkCount,
-                skippedRowCount: manifest.skippedRowCount,
-                rows: [],
-                manifest: cloneJson_ACU$1(manifest),
-            };
-        }
-        return state;
+    const DYNAMIC_WINDOW_CHAT_FIELD_ACU = 'TavernDB_ACU_DynamicWindowChatId';
+    const DYNAMIC_WINDOW_START_INDEX_FIELD_ACU = 'TavernDB_ACU_DynamicWindowPromptStartIndex';
+    const DYNAMIC_WINDOW_TOUCH_FIELD_ACU = 'TavernDB_ACU_DynamicWindowLastTouchAt';
+    const RECENT_PRE_GEN_DEDUPE_TTL_MS_ACU = 1500;
+    const PROMPT_MASK_FAILSAFE_TIMEOUT_MS_ACU = 10000;
+    const promptStartIndexByChat_ACU = new Map();
+    const lastTouchAtByChat_ACU = new Map();
+    let lastPreGenPassStamp_ACU = null;
+    let activePromptMask_ACU = null;
+    function __resetDynamicContextWindowStateForTests_ACU() {
+        disarmPromptOnlyDynamicContextWindowMask_ACU('test_reset');
+        promptStartIndexByChat_ACU.clear();
+        lastTouchAtByChat_ACU.clear();
+        lastPreGenPassStamp_ACU = null;
     }
     /**
-     * 枚举聊天中全部 tag slot 的向量索引层。
-     *
-     * 这里返回的是聊天槽位 isolationKey（默认槽可能是空字符串），而 manifest 内
-     * isolationKey 是外置存储 canonical scope（默认值为 default）。两者不得混用。
+     * 判定消息是否为可计入对话轮次的 AI 正式回复楼层（与纪要表 1:1 对应）。
      */
-    function getAllSummaryVectorIndexSnapshotLayers_ACU() {
-        const chat = getChatArray_ACU();
-        if (!Array.isArray(chat) || chat.length === 0)
-            return [];
-        const layers = [];
-        chat.forEach((message, messageIndex) => {
-            if (!message || message.is_user)
-                return;
-            const isolatedData = readIsolatedDataContainer_ACU(message);
-            if (!isolatedData)
-                return;
-            Object.entries(isolatedData).forEach(([isolationKey, tagData]) => {
-                const state = readSummaryVectorIndexStateFromTagData_ACU(tagData);
-                if (!state)
-                    return;
-                layers.push({ messageIndex, isolationKey, summaryVectorIndexState: state, tagData });
-            });
-        });
-        return layers;
+    function isCountableAiMessage_ACU(msg) {
+        return Boolean(msg && !msg.is_user && !msg._qrf_from_planning && msg?.extra?.type !== 'narrator');
     }
-    function getAggregatedSummaryVectorIndexSnapshot_ACU() {
-        const chat = getChatArray_ACU();
-        if (!Array.isArray(chat) || chat.length === 0)
-            return null;
-        const isolationKey = getCurrentIsolationKey_ACU();
-        const layers = [];
-        const rowOwners = new Map();
-        const mergedRows = new Map();
-        const mergedChunks = new Map();
-        let latestState = null;
-        chat.forEach((message, messageIndex) => {
-            if (!message || message.is_user)
-                return;
-            const tagData = readIsolatedTagData_ACU(message, isolationKey);
-            const state = readSummaryVectorIndexStateFromTagData_ACU(tagData);
-            if (!state)
-                return;
-            layers.push({ messageIndex, isolationKey, summaryVectorIndexState: state, tagData });
-            latestState = state;
-            state.rows.forEach((row) => {
-                if (row.status === 'removed') {
-                    mergedRows.delete(row.rowKey);
-                    rowOwners.delete(row.rowKey);
-                    return;
-                }
-                mergedRows.set(row.rowKey, row);
-                rowOwners.set(row.rowKey, { messageIndex, row });
-            });
-            (state.chunks || []).forEach((chunk) => mergedChunks.set(chunk.chunkId, chunk));
-        });
-        if (layers.length === 0 || !latestState)
-            return null;
-        const rows = Array.from(mergedRows.values());
-        const chunks = Array.from(mergedChunks.values()).filter((chunk) => mergedRows.has(chunk.rowKey));
-        const summaryVectorIndexState = {
-            ...latestState,
-            rows,
-            ...(chunks.length > 0 ? { chunks } : {}),
-            rowCount: rows.length || latestState.rowCount,
-            chunkCount: chunks.length || latestState.chunkCount,
-        };
-        return { summaryVectorIndexState, layers, rowOwners };
+    function getResolvedChatKey_ACU(chatKey) {
+        if (typeof chatKey === 'string' && chatKey.trim()) {
+            return chatKey.trim();
+        }
+        const apiChatId = String(SillyTavern_API_ACU?.chatId ?? '').trim();
+        if (apiChatId && apiChatId !== 'null') {
+            return apiChatId;
+        }
+        const runtimeChatId = String(currentChatFileIdentifier_ACU || '').trim();
+        return runtimeChatId || '__default_chat__';
     }
-    function getLatestSummaryVectorIndexSnapshotState_ACU() {
-        const chat = getChatArray_ACU();
-        if (!Array.isArray(chat) || chat.length === 0)
-            return null;
-        const isolationKey = getCurrentIsolationKey_ACU();
-        for (let messageIndex = chat.length - 1; messageIndex >= 0; messageIndex -= 1) {
-            const message = chat[messageIndex];
-            if (!message || message.is_user)
+    function isMessageUserManuallyHidden_ACU(chat, index, msg) {
+        if (msg?.is_system !== true) {
+            return false;
+        }
+        if (activePromptMask_ACU && activePromptMask_ACU.chatRef === chat && activePromptMask_ACU.maskedSet.has(index)) {
+            return false;
+        }
+        return true;
+    }
+    /**
+     * 检查当前聊天是否已经持久化过动态上下文窗口裁剪锚点（含显式保存的 0）。
+     */
+    function hasStoredDynamicContextWindowAnchor_ACU(chatKey) {
+        const resolvedKey = getResolvedChatKey_ACU(chatKey);
+        if (promptStartIndexByChat_ACU.has(resolvedKey)) {
+            return true;
+        }
+        const metadata = SillyTavern_API_ACU?.chatMetadata;
+        if (metadata && typeof metadata === 'object') {
+            const storedChatId = String(metadata[DYNAMIC_WINDOW_CHAT_FIELD_ACU] ?? '').trim();
+            const rawStoredIdx = metadata[DYNAMIC_WINDOW_START_INDEX_FIELD_ACU];
+            const storedIdx = typeof rawStoredIdx === 'number' || typeof rawStoredIdx === 'string'
+                ? Number(rawStoredIdx)
+                : Number.NaN;
+            const sameChat = !storedChatId || storedChatId === resolvedKey || resolvedKey === '__default_chat__';
+            if (sameChat && rawStoredIdx !== '' && rawStoredIdx !== null && rawStoredIdx !== undefined && Number.isFinite(storedIdx)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    function findKeepStartIndexForAiFloor_ACU(chat, aiIndex, lowerBound) {
+        let keepStartIndex = aiIndex;
+        for (let j = aiIndex - 1; j >= lowerBound; j -= 1) {
+            const prev = chat[j];
+            if (!prev || isMessageUserManuallyHidden_ACU(chat, j, prev)) {
+                break;
+            }
+            if (prev.is_user === true) {
+                keepStartIndex = j;
                 continue;
-            const tagData = readIsolatedTagData_ACU(message, isolationKey);
-            const state = readSummaryVectorIndexStateFromTagData_ACU(tagData);
-            if (!state)
-                continue;
-            const activeRowKeys = new Set(state.manifest?.snapshot?.activeRowKeys || []);
-            const rows = activeRowKeys.size > 0
-                ? state.rows.filter((row) => activeRowKeys.has(row.rowKey) && row.status !== 'removed')
-                : state.rows.filter((row) => row.status !== 'removed');
-            const summaryVectorIndexState = {
-                ...state,
-                rows,
-                rowCount: rows.length || state.rowCount,
-            };
-            const rowOwners = new Map();
-            rows.forEach((row) => rowOwners.set(row.rowKey, { messageIndex, row }));
+            }
+            break;
+        }
+        return keepStartIndex;
+    }
+    /**
+     * 纯函数：按照「满 N 截回 M」的正常运行锯齿周期，从当前总 AI 轮数反推此时理应活跃的轮数与起点锚点。
+     * 不读取既有 promptStartIndex，避免在删楼越界自动重算时产生递归。
+     */
+    function computeDynamicContextWindowRecalcAnchor_ACU(chat, options) {
+        const safeChat = Array.isArray(chat) ? chat : [];
+        const maxAiRounds = Math.max(2, Math.floor(Number(options.maxAiRounds) || 15));
+        const keepAiRounds = Math.min(maxAiRounds - 1, Math.max(1, Math.floor(Number(options.keepAiRounds) || 5)));
+        const excludeTrailingUserMessage = options.excludeTrailingUserMessage !== false;
+        let completedEndIndex = safeChat.length - 1;
+        if (excludeTrailingUserMessage && completedEndIndex >= 0 && safeChat[completedEndIndex]?.is_user === true) {
+            completedEndIndex -= 1;
+        }
+        if (completedEndIndex < 0) {
             return {
-                summaryVectorIndexState,
-                layers: [{ messageIndex, isolationKey, summaryVectorIndexState, tagData }],
-                rowOwners,
+                totalAiRounds: 0,
+                targetActiveAiRounds: 0,
+                targetPromptStartIndex: 0,
+                boundaryStartIndex: 0,
             };
         }
+        let boundaryStartIndex = 0;
+        const eligibleAiIndices = [];
+        for (let i = completedEndIndex; i >= 0; i -= 1) {
+            const msg = safeChat[i];
+            if (!msg)
+                continue;
+            if (isMessageUserManuallyHidden_ACU(safeChat, i, msg)) {
+                boundaryStartIndex = i + 1;
+                break;
+            }
+            if (isCountableAiMessage_ACU(msg)) {
+                eligibleAiIndices.push(i);
+            }
+        }
+        eligibleAiIndices.reverse();
+        const totalAiRounds = eligibleAiIndices.length;
+        if (totalAiRounds <= maxAiRounds) {
+            return {
+                totalAiRounds,
+                targetActiveAiRounds: totalAiRounds,
+                targetPromptStartIndex: 0,
+                boundaryStartIndex,
+            };
+        }
+        const step = maxAiRounds - keepAiRounds + 1;
+        const targetActiveAiRounds = keepAiRounds + ((totalAiRounds - maxAiRounds - 1) % step);
+        const oldestKeptAiIndex = eligibleAiIndices[totalAiRounds - targetActiveAiRounds];
+        const targetPromptStartIndex = findKeepStartIndexForAiFloor_ACU(safeChat, oldestKeptAiIndex, boundaryStartIndex);
+        return {
+            totalAiRounds,
+            targetActiveAiRounds,
+            targetPromptStartIndex,
+            boundaryStartIndex,
+        };
+    }
+    /**
+     * 获取当前聊天持久化的提示词裁剪起点锚点（0 表示未省略任何旧楼层）。
+     * 锚点仅保存在 chatMetadata + 内存 Map 中，绝不修改楼层在聊天 UI 中的显示状态。
+     */
+    function getDynamicContextWindowPromptStartIndex_ACU(chatInput, chatKey) {
+        const chat = Array.isArray(chatInput) ? chatInput : getChatArray_ACU();
+        if (!Array.isArray(chat) || chat.length === 0) {
+            return 0;
+        }
+        const resolvedKey = getResolvedChatKey_ACU(chatKey);
+        let stored = promptStartIndexByChat_ACU.get(resolvedKey);
+        if (typeof stored !== 'number' || !Number.isFinite(stored)) {
+            const metadata = SillyTavern_API_ACU?.chatMetadata;
+            if (metadata && typeof metadata === 'object') {
+                const storedChatId = String(metadata[DYNAMIC_WINDOW_CHAT_FIELD_ACU] ?? '').trim();
+                const rawStoredIdx = metadata[DYNAMIC_WINDOW_START_INDEX_FIELD_ACU];
+                const storedIdx = typeof rawStoredIdx === 'number' || typeof rawStoredIdx === 'string'
+                    ? Number(rawStoredIdx)
+                    : Number.NaN;
+                const sameChat = !storedChatId || storedChatId === resolvedKey || resolvedKey === '__default_chat__';
+                if (sameChat && rawStoredIdx !== '' && rawStoredIdx !== null && rawStoredIdx !== undefined && Number.isFinite(storedIdx)) {
+                    stored = storedIdx;
+                }
+            }
+        }
+        const normalized = typeof stored === 'number' && Number.isFinite(stored) ? Math.floor(stored) : 0;
+        if (normalized <= 0) {
+            return 0;
+        }
+        const effectiveUpperBound = chat[chat.length - 1]?.is_user === true ? chat.length - 1 : chat.length;
+        // 若用户删楼回档导致原锚点越界，按照当前配置与历史总轮数动态重算窗口锚点
+        if (normalized >= chat.length || (effectiveUpperBound > 0 && normalized >= effectiveUpperBound)) {
+            const config = getCurrentVectorMemoryConfig_ACU();
+            const recalc = computeDynamicContextWindowRecalcAnchor_ACU(chat, {
+                maxAiRounds: config?.dynamicContextWindowMaxAiRounds,
+                keepAiRounds: config?.dynamicContextWindowKeepAiRounds,
+            });
+            promptStartIndexByChat_ACU.set(resolvedKey, recalc.targetPromptStartIndex);
+            const metadata = SillyTavern_API_ACU?.chatMetadata;
+            if (metadata && typeof metadata === 'object' && !Array.isArray(metadata)) {
+                metadata[DYNAMIC_WINDOW_CHAT_FIELD_ACU] = resolvedKey;
+                metadata[DYNAMIC_WINDOW_START_INDEX_FIELD_ACU] = recalc.targetPromptStartIndex;
+            }
+            return recalc.targetPromptStartIndex;
+        }
+        return normalized;
+    }
+    async function setDynamicContextWindowPromptStartIndex_ACU(startIndex, chatKey) {
+        const next = Math.max(0, Math.floor(Number(startIndex) || 0));
+        const resolvedKey = getResolvedChatKey_ACU(chatKey);
+        promptStartIndexByChat_ACU.set(resolvedKey, next);
+        const metadata = SillyTavern_API_ACU?.chatMetadata;
+        if (metadata && typeof metadata === 'object' && !Array.isArray(metadata)) {
+            metadata[DYNAMIC_WINDOW_CHAT_FIELD_ACU] = resolvedKey;
+            metadata[DYNAMIC_WINDOW_START_INDEX_FIELD_ACU] = next;
+        }
+        await saveChatMetadataToHost_ACU();
+    }
+    /**
+     * 统计当前提示词有效上下文窗口（[promptStartIndex .. completedEndIndex]，遇到用户手动隐藏的楼层即止）。
+     */
+    function getActiveContextWindowStats_ACU(chatInput, options) {
+        const chat = Array.isArray(chatInput) ? chatInput : getChatArray_ACU();
+        const excludeTrailingUserMessage = options?.excludeTrailingUserMessage !== false;
+        let completedEndIndex = chat.length - 1;
+        if (excludeTrailingUserMessage && completedEndIndex >= 0 && chat[completedEndIndex]?.is_user === true) {
+            completedEndIndex -= 1;
+        }
+        const totalCompletedFloors = Math.max(0, completedEndIndex + 1);
+        const rawPromptStartIndex = getDynamicContextWindowPromptStartIndex_ACU(chat);
+        const promptStartIndex = Math.min(rawPromptStartIndex, totalCompletedFloors);
+        const activeFloorIndices = [];
+        const activeAiIndices = [];
+        for (let i = completedEndIndex; i >= promptStartIndex; i -= 1) {
+            const msg = chat[i];
+            if (!msg)
+                continue;
+            if (isMessageUserManuallyHidden_ACU(chat, i, msg)) {
+                break;
+            }
+            activeFloorIndices.push(i);
+            if (isCountableAiMessage_ACU(msg)) {
+                activeAiIndices.push(i);
+            }
+        }
+        activeFloorIndices.reverse();
+        activeAiIndices.reverse();
+        return {
+            completedEndIndex,
+            promptStartIndex,
+            promptExcludedFloorCount: promptStartIndex,
+            activeFloorIndices,
+            activeFloorCount: activeFloorIndices.length,
+            activeAiIndices,
+            activeAiRounds: activeAiIndices.length,
+            hiddenFloorCount: promptStartIndex,
+            totalCompletedFloors,
+        };
+    }
+    /**
+     * 解析当前轮次真正生效的「排除最新 N 条纪要」数量。
+     * 当配置为含 X 的四则运算表达式时，根据当前提示词窗口内的活跃 AI 回复轮数动态求值（向下取整且不小于 0）。
+     */
+    function resolveEffectiveRecentExcludeCount_ACU(configInput, chatInput, options) {
+        const expr = normalizeRecentExcludeExpression_ACU(configInput?.recentFixedExcludeExpression);
+        if (expr) {
+            const parsed = parseRecentExcludeRule_ACU(expr);
+            if (parsed.valid && parsed.mode === 'dynamic') {
+                const stats = getActiveContextWindowStats_ACU(chatInput, options);
+                return {
+                    count: parsed.evaluate(stats.activeAiRounds),
+                    mode: 'dynamic',
+                    expression: parsed.normalizedText,
+                    activeAiRounds: stats.activeAiRounds,
+                };
+            }
+        }
+        const staticCount = Math.max(0, Math.floor(Number(configInput?.recentFixedExcludeCount ?? configInput?.summaryIndexRecentFixedExcludeCount) || 0));
+        return {
+            count: staticCount,
+            mode: 'static',
+            expression: '',
+            activeAiRounds: 0,
+        };
+    }
+    function getDynamicContextWindowLastTouchAt_ACU(chatKey) {
+        const resolvedKey = getResolvedChatKey_ACU(chatKey);
+        const inMemory = lastTouchAtByChat_ACU.get(resolvedKey);
+        if (typeof inMemory === 'number' && Number.isFinite(inMemory) && inMemory > 0) {
+            return inMemory;
+        }
+        const metadata = SillyTavern_API_ACU?.chatMetadata;
+        if (metadata && typeof metadata === 'object') {
+            const storedChatId = String(metadata[DYNAMIC_WINDOW_CHAT_FIELD_ACU] ?? '').trim();
+            const storedTs = Number(metadata[DYNAMIC_WINDOW_TOUCH_FIELD_ACU]);
+            const sameChat = !storedChatId || storedChatId === resolvedKey || resolvedKey === '__default_chat__';
+            if (sameChat && Number.isFinite(storedTs) && storedTs > 0) {
+                return storedTs;
+            }
+        }
+        return 0;
+    }
+    function touchDynamicContextWindowActivity_ACU(chatKey, now = Date.now()) {
+        if (!Number.isFinite(now) || now <= 0)
+            return;
+        const resolvedKey = getResolvedChatKey_ACU(chatKey);
+        lastTouchAtByChat_ACU.set(resolvedKey, now);
+        const metadata = SillyTavern_API_ACU?.chatMetadata;
+        if (metadata && typeof metadata === 'object' && !Array.isArray(metadata)) {
+            metadata[DYNAMIC_WINDOW_CHAT_FIELD_ACU] = resolvedKey;
+            metadata[DYNAMIC_WINDOW_TOUCH_FIELD_ACU] = now;
+        }
+    }
+    /**
+     * 纯规划函数：计算是否需要推进提示词裁剪起点锚点（包含第 0 楼开场白）。
+     */
+    function computeDynamicContextWindowShrinkPlan_ACU(chat, options) {
+        const safeChat = Array.isArray(chat) ? chat : [];
+        const maxAiRounds = Math.max(2, Math.floor(Number(options.maxAiRounds) || 15));
+        const keepAiRounds = Math.min(maxAiRounds - 1, Math.max(1, Math.floor(Number(options.keepAiRounds) || 5)));
+        const idleShrinkMinutes = Math.max(0, Math.floor(Number(options.idleShrinkMinutes) || 0));
+        const lastTouchAt = Number(options.lastTouchAt) || 0;
+        const now = Number.isFinite(options.now) ? Number(options.now) : Date.now();
+        const stats = getActiveContextWindowStats_ACU(safeChat, {
+            excludeTrailingUserMessage: options.excludeTrailingUserMessage,
+        });
+        const manualTriggered = options.force === true && stats.activeAiRounds > keepAiRounds;
+        const exceededMax = stats.activeAiRounds > maxAiRounds;
+        const elapsedMs = lastTouchAt > 0 ? Math.max(0, now - lastTouchAt) : 0;
+        const idleTriggered = !manualTriggered
+            && !exceededMax
+            && idleShrinkMinutes > 0
+            && lastTouchAt > 0
+            && elapsedMs >= idleShrinkMinutes * 60000
+            && stats.activeAiRounds > keepAiRounds;
+        if ((!manualTriggered && !exceededMax && !idleTriggered) || stats.activeAiIndices.length <= keepAiRounds) {
+            return {
+                shouldShrink: false,
+                reason: 'none',
+                keepStartIndex: stats.promptStartIndex,
+                newlyExcludedCount: 0,
+                stats,
+            };
+        }
+        const oldestKeptAiIndex = stats.activeAiIndices[stats.activeAiIndices.length - keepAiRounds];
+        const keepStartIndex = findKeepStartIndexForAiFloor_ACU(safeChat, oldestKeptAiIndex, stats.promptStartIndex);
+        const newlyExcludedCount = Math.max(0, keepStartIndex - stats.promptStartIndex);
+        const reason = manualTriggered
+            ? 'manual'
+            : exceededMax
+                ? 'max_floors'
+                : 'idle_timeout';
+        return {
+            shouldShrink: newlyExcludedCount > 0,
+            reason,
+            keepStartIndex,
+            newlyExcludedCount,
+            stats,
+        };
+    }
+    function shouldRunDynamicContextWindowForGeneration_ACU(type, params, dryRun) {
+        const config = getCurrentVectorMemoryConfig_ACU();
+        if (config?.dynamicContextWindowEnabled !== true) {
+            return false;
+        }
+        if (dryRun) {
+            return false;
+        }
+        if (isQuietLikeGeneration_ACU(type, params)) {
+            return false;
+        }
+        if (params?.automatic_trigger) {
+            return false;
+        }
+        if (type === 'regenerate' || type === 'swipe' || type === 'impersonate') {
+            return false;
+        }
+        return true;
+    }
+    /**
+     * 仅在提示词组装窗口期间，在内存中临时将 [0 .. promptStartIndex - 1] 标记为 is_system=true；
+     * 随后会在提示词组装完成事件或超时兜底时立即恢复原值，确保聊天 UI 完全不隐藏、不持久化。
+     */
+    function armPromptOnlyDynamicContextWindowMask_ACU(options) {
+        disarmPromptOnlyDynamicContextWindowMask_ACU('rearm');
+        const config = getCurrentVectorMemoryConfig_ACU();
+        if (config?.dynamicContextWindowEnabled !== true) {
+            return { armed: false, maskedCount: 0, promptStartIndex: 0 };
+        }
+        if (options?.params?._acu_plot_aborted === true) {
+            return { armed: false, maskedCount: 0, promptStartIndex: 0 };
+        }
+        if (isQuietLikeGeneration_ACU(options?.type, options?.params)) {
+            return { armed: false, maskedCount: 0, promptStartIndex: 0 };
+        }
+        if (options?.params?.automatic_trigger) {
+            return { armed: false, maskedCount: 0, promptStartIndex: 0 };
+        }
+        const chat = getChatArray_ACU();
+        const promptStartIndex = getDynamicContextWindowPromptStartIndex_ACU(chat);
+        if (promptStartIndex <= 0) {
+            return { armed: false, maskedCount: 0, promptStartIndex: 0 };
+        }
+        const upperBound = Math.min(promptStartIndex, chat.length);
+        const maskedIndices = [];
+        for (let i = 0; i < upperBound; i += 1) {
+            const msg = chat[i];
+            if (msg && typeof msg === 'object' && msg.is_system !== true) {
+                msg.is_system = true;
+                maskedIndices.push(i);
+            }
+        }
+        if (maskedIndices.length === 0) {
+            return { armed: false, maskedCount: 0, promptStartIndex };
+        }
+        const timerId = setTimeout(() => {
+            disarmPromptOnlyDynamicContextWindowMask_ACU('timeout');
+        }, PROMPT_MASK_FAILSAFE_TIMEOUT_MS_ACU);
+        if (typeof timerId?.unref === 'function') {
+            timerId.unref();
+        }
+        activePromptMask_ACU = {
+            chatRef: chat,
+            maskedIndices,
+            maskedSet: new Set(maskedIndices),
+            timerId,
+        };
+        logDebug_ACU(`[动态上下文窗口] 提示词组装期临时屏蔽前 ${maskedIndices.length} 层（promptStartIndex=${promptStartIndex}，UI 保持完整显示）`);
+        return {
+            armed: true,
+            maskedCount: maskedIndices.length,
+            promptStartIndex,
+        };
+    }
+    /**
+     * 立即撤除内存中的提示词临时屏蔽标记，恢复 chat[i].is_system = false。
+     */
+    function disarmPromptOnlyDynamicContextWindowMask_ACU(reason = 'unknown') {
+        if (!activePromptMask_ACU) {
+            return 0;
+        }
+        const { chatRef, maskedIndices, timerId } = activePromptMask_ACU;
+        activePromptMask_ACU = null;
+        if (timerId !== null) {
+            clearTimeout(timerId);
+        }
+        let restoredCount = 0;
+        for (const idx of maskedIndices) {
+            const msg = chatRef?.[idx];
+            if (msg && typeof msg === 'object') {
+                msg.is_system = false;
+                restoredCount += 1;
+            }
+        }
+        if (restoredCount > 0 && reason !== 'test_reset') {
+            logDebug_ACU(`[动态上下文窗口] 已恢复 ${restoredCount} 层内存标记（reason=${reason}）`);
+        }
+        return restoredCount;
+    }
+    /**
+     * 在请求发送前执行动态上下文窗口检查：
+     * - 未超限且未空闲超时：保持提示词锚点不变，纯尾部追加以锁定前缀缓存；
+     * - 超限或空闲超时：推进持久化锚点 promptStartIndex，仅在提示词组装时省略旧楼层（含第 0 楼），UI 不隐藏。
+     */
+    async function applyDynamicContextWindowBeforeGeneration_ACU(options) {
+        const params = options?.params;
+        if (params && typeof params === 'object' && params._acu_dynamic_window_processed) {
+            return {
+                applied: false,
+                skipped: true,
+                reason: 'already_processed',
+                hiddenCount: 0,
+                promptStartIndex: getDynamicContextWindowPromptStartIndex_ACU(),
+                activeAiRoundsBefore: 0,
+                activeAiRoundsAfter: 0,
+            };
+        }
+        if (!shouldRunDynamicContextWindowForGeneration_ACU(options?.type, params, options?.dryRun)) {
+            return {
+                applied: false,
+                skipped: true,
+                reason: 'gated_out',
+                hiddenCount: 0,
+                promptStartIndex: getDynamicContextWindowPromptStartIndex_ACU(),
+                activeAiRoundsBefore: 0,
+                activeAiRoundsAfter: 0,
+            };
+        }
+        const chat = getChatArray_ACU();
+        const chatKey = getResolvedChatKey_ACU();
+        const now = Number.isFinite(options?.now) ? Number(options?.now) : Date.now();
+        const hadStoredAnchor = hasStoredDynamicContextWindowAnchor_ACU(chatKey);
+        const statsBefore = getActiveContextWindowStats_ACU(chat);
+        if (lastPreGenPassStamp_ACU
+            && lastPreGenPassStamp_ACU.chatKey === chatKey
+            && lastPreGenPassStamp_ACU.completedEndIndex === statsBefore.completedEndIndex
+            && now - lastPreGenPassStamp_ACU.at <= RECENT_PRE_GEN_DEDUPE_TTL_MS_ACU) {
+            if (params && typeof params === 'object') {
+                params._acu_dynamic_window_processed = true;
+            }
+            return {
+                applied: false,
+                skipped: true,
+                reason: 'deduped_pre_gen',
+                hiddenCount: 0,
+                promptStartIndex: statsBefore.promptStartIndex,
+                activeAiRoundsBefore: statsBefore.activeAiRounds,
+                activeAiRoundsAfter: statsBefore.activeAiRounds,
+            };
+        }
+        if (params && typeof params === 'object') {
+            params._acu_dynamic_window_processed = true;
+        }
+        lastPreGenPassStamp_ACU = {
+            chatKey,
+            completedEndIndex: statsBefore.completedEndIndex,
+            at: now,
+        };
+        const config = getCurrentVectorMemoryConfig_ACU();
+        const maxAiRounds = Math.max(2, Math.floor(Number(config.dynamicContextWindowMaxAiRounds) || 15));
+        const keepAiRounds = Math.min(maxAiRounds - 1, Math.max(1, Math.floor(Number(config.dynamicContextWindowKeepAiRounds) || 5)));
+        // 首次对已有长对话启用且尚未持久化锚点时，按 N/M 锯齿周期反推应活跃轮数（而非直接从 0 截回 M）
+        if (!hadStoredAnchor && statsBefore.activeAiRounds > maxAiRounds) {
+            const recalc = computeDynamicContextWindowRecalcAnchor_ACU(chat, {
+                maxAiRounds,
+                keepAiRounds,
+            });
+            if (recalc.targetPromptStartIndex > 0 && recalc.targetActiveAiRounds !== keepAiRounds) {
+                try {
+                    await setDynamicContextWindowPromptStartIndex_ACU(recalc.targetPromptStartIndex, chatKey);
+                    const statsAfter = getActiveContextWindowStats_ACU(chat);
+                    logDebug_ACU(`[动态上下文窗口] 首次对长对话初始化按周期重算锚点（source=${options?.source || 'unknown'}）：`
+                        + `promptStartIndex 0 -> ${recalc.targetPromptStartIndex}（省略 ${recalc.targetPromptStartIndex} 层），`
+                        + `活跃 AI 轮次 ${statsBefore.activeAiRounds} -> ${statsAfter.activeAiRounds}（UI 不隐藏）`);
+                    touchDynamicContextWindowActivity_ACU(chatKey, now);
+                    return {
+                        applied: true,
+                        reason: 'initial_recalc',
+                        hiddenCount: recalc.targetPromptStartIndex,
+                        promptStartIndex: recalc.targetPromptStartIndex,
+                        activeAiRoundsBefore: statsBefore.activeAiRounds,
+                        activeAiRoundsAfter: statsAfter.activeAiRounds,
+                    };
+                }
+                catch (error) {
+                    logWarn_ACU('[动态上下文窗口] 初始化重算提示词锚点失败，本轮保持原样继续生成:', error);
+                    touchDynamicContextWindowActivity_ACU(chatKey, now);
+                    return {
+                        applied: false,
+                        reason: 'anchor_update_failed',
+                        hiddenCount: 0,
+                        promptStartIndex: statsBefore.promptStartIndex,
+                        activeAiRoundsBefore: statsBefore.activeAiRounds,
+                        activeAiRoundsAfter: statsBefore.activeAiRounds,
+                    };
+                }
+            }
+        }
+        const lastTouchAt = getDynamicContextWindowLastTouchAt_ACU(chatKey);
+        const plan = computeDynamicContextWindowShrinkPlan_ACU(chat, {
+            maxAiRounds: config.dynamicContextWindowMaxAiRounds,
+            keepAiRounds: config.dynamicContextWindowKeepAiRounds,
+            idleShrinkMinutes: config.dynamicContextWindowIdleShrinkMinutes,
+            lastTouchAt,
+            now,
+        });
+        if (plan.shouldShrink) {
+            try {
+                await setDynamicContextWindowPromptStartIndex_ACU(plan.keepStartIndex, chatKey);
+                const statsAfter = getActiveContextWindowStats_ACU(chat);
+                logDebug_ACU(`[动态上下文窗口] 推进提示词裁剪锚点（source=${options?.source || 'unknown'}, reason=${plan.reason}）：`
+                    + `promptStartIndex ${plan.stats.promptStartIndex} -> ${plan.keepStartIndex}（新增省略 ${plan.newlyExcludedCount} 层），`
+                    + `活跃 AI 轮次 ${plan.stats.activeAiRounds} -> ${statsAfter.activeAiRounds}（UI 不隐藏）`);
+                touchDynamicContextWindowActivity_ACU(chatKey, now);
+                return {
+                    applied: true,
+                    reason: plan.reason,
+                    hiddenCount: plan.newlyExcludedCount,
+                    promptStartIndex: plan.keepStartIndex,
+                    activeAiRoundsBefore: plan.stats.activeAiRounds,
+                    activeAiRoundsAfter: statsAfter.activeAiRounds,
+                };
+            }
+            catch (error) {
+                logWarn_ACU('[动态上下文窗口] 推进提示词锚点失败，本轮保持原样继续生成:', error);
+                touchDynamicContextWindowActivity_ACU(chatKey, now);
+                return {
+                    applied: false,
+                    reason: 'anchor_update_failed',
+                    hiddenCount: 0,
+                    promptStartIndex: plan.stats.promptStartIndex,
+                    activeAiRoundsBefore: plan.stats.activeAiRounds,
+                    activeAiRoundsAfter: plan.stats.activeAiRounds,
+                };
+            }
+        }
+        touchDynamicContextWindowActivity_ACU(chatKey, now);
+        return {
+            applied: false,
+            reason: 'within_window',
+            hiddenCount: 0,
+            promptStartIndex: plan.stats.promptStartIndex,
+            activeAiRoundsBefore: plan.stats.activeAiRounds,
+            activeAiRoundsAfter: plan.stats.activeAiRounds,
+        };
+    }
+    /**
+     * 手动立即将提示词窗口收缩到 M 轮（不受总开关与空闲时间限制，不影响界面显示）。
+     */
+    async function shrinkDynamicContextWindowNow_ACU() {
+        const chat = getChatArray_ACU();
+        const config = getCurrentVectorMemoryConfig_ACU();
+        const plan = computeDynamicContextWindowShrinkPlan_ACU(chat, {
+            maxAiRounds: config.dynamicContextWindowMaxAiRounds,
+            keepAiRounds: config.dynamicContextWindowKeepAiRounds,
+            idleShrinkMinutes: config.dynamicContextWindowIdleShrinkMinutes,
+            lastTouchAt: 0,
+            force: true,
+        });
+        if (!plan.shouldShrink) {
+            return {
+                ok: true,
+                hiddenCount: 0,
+                activeAiRoundsBefore: plan.stats.activeAiRounds,
+                activeAiRoundsAfter: plan.stats.activeAiRounds,
+            };
+        }
+        await setDynamicContextWindowPromptStartIndex_ACU(plan.keepStartIndex);
+        touchDynamicContextWindowActivity_ACU();
+        const statsAfter = getActiveContextWindowStats_ACU(chat);
+        return {
+            ok: true,
+            hiddenCount: plan.newlyExcludedCount,
+            activeAiRoundsBefore: plan.stats.activeAiRounds,
+            activeAiRoundsAfter: statsAfter.activeAiRounds,
+        };
+    }
+    /**
+     * 按照「满 N 截回 M」的正常运行规则，根据当前总 AI 轮数手动重算提示词窗口锚点（不影响界面显示）。
+     */
+    async function recalculateDynamicContextWindowAnchor_ACU(options) {
+        const chat = Array.isArray(options?.chatInput) ? options.chatInput : getChatArray_ACU();
+        const chatKey = options?.chatKey;
+        const prevPromptStartIndex = getDynamicContextWindowPromptStartIndex_ACU(chat, chatKey);
+        const statsBefore = getActiveContextWindowStats_ACU(chat, {
+            excludeTrailingUserMessage: options?.excludeTrailingUserMessage,
+        });
+        const config = getCurrentVectorMemoryConfig_ACU();
+        const recalc = computeDynamicContextWindowRecalcAnchor_ACU(chat, {
+            maxAiRounds: config.dynamicContextWindowMaxAiRounds,
+            keepAiRounds: config.dynamicContextWindowKeepAiRounds,
+            excludeTrailingUserMessage: options?.excludeTrailingUserMessage,
+        });
+        disarmPromptOnlyDynamicContextWindowMask_ACU('manual_recalc');
+        await setDynamicContextWindowPromptStartIndex_ACU(recalc.targetPromptStartIndex, chatKey);
+        touchDynamicContextWindowActivity_ACU(chatKey);
+        const statsAfter = getActiveContextWindowStats_ACU(chat, {
+            excludeTrailingUserMessage: options?.excludeTrailingUserMessage,
+        });
+        return {
+            ok: true,
+            changed: prevPromptStartIndex !== recalc.targetPromptStartIndex,
+            prevPromptStartIndex,
+            promptStartIndex: recalc.targetPromptStartIndex,
+            activeAiRoundsBefore: statsBefore.activeAiRounds,
+            activeAiRoundsAfter: statsAfter.activeAiRounds,
+            totalAiRounds: recalc.totalAiRounds,
+        };
+    }
+    /**
+     * 首次为尚未记录过锚点的已有长对话开启开关时，按「满 N 截回 M」规则初始化提示词窗口锚点。
+     */
+    async function initializeDynamicContextWindowIfNeeded_ACU(options) {
+        const chat = Array.isArray(options?.chatInput) ? options.chatInput : getChatArray_ACU();
+        const chatKey = options?.chatKey;
+        if (hasStoredDynamicContextWindowAnchor_ACU(chatKey)) {
+            return {
+                initialized: false,
+                promptStartIndex: getDynamicContextWindowPromptStartIndex_ACU(chat, chatKey),
+                activeAiRoundsBefore: 0,
+                activeAiRoundsAfter: 0,
+                totalAiRounds: 0,
+            };
+        }
+        const config = getCurrentVectorMemoryConfig_ACU();
+        const recalc = computeDynamicContextWindowRecalcAnchor_ACU(chat, {
+            maxAiRounds: config.dynamicContextWindowMaxAiRounds,
+            keepAiRounds: config.dynamicContextWindowKeepAiRounds,
+        });
+        if (recalc.targetPromptStartIndex <= 0) {
+            return {
+                initialized: false,
+                promptStartIndex: 0,
+                activeAiRoundsBefore: recalc.totalAiRounds,
+                activeAiRoundsAfter: recalc.totalAiRounds,
+                totalAiRounds: recalc.totalAiRounds,
+            };
+        }
+        await setDynamicContextWindowPromptStartIndex_ACU(recalc.targetPromptStartIndex, chatKey);
+        touchDynamicContextWindowActivity_ACU(chatKey, options?.now);
+        const statsAfter = getActiveContextWindowStats_ACU(chat);
+        return {
+            initialized: true,
+            promptStartIndex: recalc.targetPromptStartIndex,
+            activeAiRoundsBefore: recalc.totalAiRounds,
+            activeAiRoundsAfter: statsAfter.activeAiRounds,
+            totalAiRounds: recalc.totalAiRounds,
+        };
+    }
+    /**
+     * 重置动态上下文窗口裁剪锚点到第 0 楼（提示词重新包含全量未隐藏历史）。
+     */
+    async function resetDynamicContextWindowAnchor_ACU() {
+        const chat = getChatArray_ACU();
+        const prev = getDynamicContextWindowPromptStartIndex_ACU(chat);
+        disarmPromptOnlyDynamicContextWindowMask_ACU('manual_reset');
+        if (prev <= 0) {
+            return { ok: true, restoredCount: 0 };
+        }
+        await setDynamicContextWindowPromptStartIndex_ACU(0);
+        touchDynamicContextWindowActivity_ACU();
+        return { ok: true, restoredCount: prev };
+    }
+    const restoreAllHiddenFloors_ACU = resetDynamicContextWindowAnchor_ACU;
+
+    /**
+     * service/runtime/plot-runtime/plot-tag-utils.ts
+     * 剧情推进 — 模板变量隔离/渲染 + XML 标签提取/占位符 + task 结果排序/聚合/构建
+     * 从 helpers-plot-runtime.ts 拆出（L222-L531）
+     */
+    function getNormalizedPlotMessageRole_ACU(role) {
+        const ru = String(role || '').toUpperCase();
+        if (ru === 'AI' || ru === 'ASSISTANT')
+            return 'assistant';
+        if (ru === 'SYSTEM')
+            return 'system';
+        if (ru === 'USER')
+            return 'user';
+        return String(role || 'user').toLowerCase();
+    }
+    async function tryRenderPlotTemplateWithEjs_ACU(content) {
+        if (!content)
+            return '';
+        if (window.EjsTemplate && typeof window.EjsTemplate.evalTemplate === 'function') {
+            try {
+                const context = await window.EjsTemplate.prepareContext();
+                if (typeof window.Mvu !== 'undefined' && window.Mvu.getMvuData) {
+                    try {
+                        const mvuObj = window.Mvu.getMvuData({ type: 'message', message_id: 'latest' });
+                        if (mvuObj && mvuObj.stat_data) {
+                            context.mvu = mvuObj.stat_data;
+                        }
+                    }
+                    catch (e) {
+                        logWarn_ACU('[剧情推进] 获取 MVU 数据失败:', e);
+                    }
+                }
+                return await window.EjsTemplate.evalTemplate(content, context);
+            }
+            catch (e) {
+                logWarn_ACU('[剧情推进] 提示词模板渲染失败，将使用原始文本:', e);
+                return content;
+            }
+        }
+        return content;
+    }
+    function clonePlotTemplateVariableMap_ACU(store) {
+        return store && typeof store === 'object' ? { ...store } : {};
+    }
+    function capturePlotTemplateVariables_ACU() {
+        const stores = getTemplateVariableStores_ACU();
+        return {
+            randomVariables: clonePlotTemplateVariableMap_ACU(stores.randomVariables_ACU),
+            calcVariables: clonePlotTemplateVariableMap_ACU(stores.calcVariables_ACU),
+            maxVariables: clonePlotTemplateVariableMap_ACU(stores.maxVariables_ACU),
+            minVariables: clonePlotTemplateVariableMap_ACU(stores.minVariables_ACU),
+        };
+    }
+    function restorePlotTemplateVariables_ACU(snapshot) {
+        setTemplateVariableStores_ACU({
+            randomVariables_ACU: clonePlotTemplateVariableMap_ACU(snapshot?.randomVariables),
+            calcVariables_ACU: clonePlotTemplateVariableMap_ACU(snapshot?.calcVariables),
+            maxVariables_ACU: clonePlotTemplateVariableMap_ACU(snapshot?.maxVariables),
+            minVariables_ACU: clonePlotTemplateVariableMap_ACU(snapshot?.minVariables),
+        });
+    }
+    function runWithIsolatedPlotTemplateVariables_ACU(callback) {
+        const previousSnapshot = capturePlotTemplateVariables_ACU();
+        restorePlotTemplateVariables_ACU(null);
+        try {
+            return callback();
+        }
+        finally {
+            restorePlotTemplateVariables_ACU(previousSnapshot);
+        }
+    }
+    function renderPlotTaskContentWithIsolatedVariables_ACU(content, sharedContext) {
+        const contextForCalc = { allTablesJson: sharedContext.allTablesJson };
+        const contextForIf = {
+            seedContent: sharedContext.seedContentForConditional,
+            allTablesJson: sharedContext.allTablesJson,
+            plotContent: sharedContext.taskPlotContent || sharedContext.lastPlotContent || '',
+        };
+        return runWithIsolatedPlotTemplateVariables_ACU(() => {
+            let renderedContent = content;
+            renderedContent = parseRandomTags_ACU(renderedContent);
+            renderedContent = replaceRandomVariables_ACU(renderedContent);
+            renderedContent = parseCalcTags_ACU(renderedContent, contextForCalc);
+            renderedContent = parseMaxTags_ACU(renderedContent, contextForCalc);
+            renderedContent = parseMinTags_ACU(renderedContent, contextForCalc);
+            renderedContent = replaceCalcVariables_ACU(renderedContent);
+            renderedContent = replaceMaxVariables_ACU(renderedContent);
+            renderedContent = replaceMinVariables_ACU(renderedContent);
+            // [P4] {[db...]}/{[sql...]} 值替换（SQLite 模式下，在 <if> 之前执行）
+            renderedContent = replaceDbSqlVariables(renderedContent);
+            return parseIfBlockRecursive_ACU(renderedContent, contextForIf, 0);
+        });
+    }
+    // ═══ XML 标签提取与占位符 ═══
+    function extractLastTagContent_ACU(text, rawTagName) {
+        if (!text || !rawTagName)
+            return null;
+        const tagName = String(rawTagName).trim();
+        if (!tagName)
+            return null;
+        const sanitized = stripAngleBracketsInsideThinkingBlocks_ACU(String(text));
+        const lower = sanitized.toLowerCase();
+        const open = `<${tagName.toLowerCase()}>`;
+        const close = `</${tagName.toLowerCase()}>`;
+        const closeIdx = lower.lastIndexOf(close);
+        if (closeIdx === -1)
+            return null;
+        const openIdx = lower.lastIndexOf(open, closeIdx);
+        if (openIdx === -1)
+            return null;
+        const contentStart = openIdx + open.length;
+        return sanitized.slice(contentStart, closeIdx);
+    }
+    function extractPlotTagsFromResponse_ACU(text, extractTags, extractInjectTags = '') {
+        const injectTagNames = String(extractInjectTags || '')
+            .split(',')
+            .map((tag) => tag.trim())
+            .filter(Boolean);
+        const normalTagNames = String(extractTags || '')
+            .split(',')
+            .map((tag) => tag.trim())
+            .filter(Boolean);
+        // 构建注入标签集合（优先级高）
+        const injectTagNameSet = new Set(injectTagNames.map((t) => t.toLowerCase()));
+        const extractedTags = {};
+        const injectedFragments = [];
+        // 新增：注入标签专用集合（不参与尾追加）
+        const injectOnlyTags = {};
+        const injectOnlyFragments = [];
+        // 标记哪些 tagName 来自 extractInjectTags
+        const injectOnlyTagNames = [];
+        // 先提取 extractInjectTags 的标签
+        injectTagNames.forEach((tagName) => {
+            const content = extractLastTagContent_ACU(text, tagName);
+            if (content !== null) {
+                injectOnlyTags[tagName] = content;
+                injectOnlyFragments.push(`<${tagName}>${content}</${tagName}>`);
+                injectOnlyTagNames.push(tagName);
+                // 同时放入 extractedTags 以支持跨任务传递和占位替换
+                extractedTags[tagName] = content;
+                injectedFragments.push(`<${tagName}>${content}</${tagName}>`);
+            }
+        });
+        // 再提取 extractTags 的标签（同名标签被 extractInjectTags 覆盖，不重复提取）
+        normalTagNames.forEach((tagName) => {
+            if (injectTagNameSet.has(tagName.toLowerCase())) {
+                // 同名标签已被 extractInjectTags 处理，跳过
+                return;
+            }
+            const content = extractLastTagContent_ACU(text, tagName);
+            if (content !== null) {
+                extractedTags[tagName] = content;
+                injectedFragments.push(`<${tagName}>${content}</${tagName}>`);
+            }
+        });
+        return {
+            tagNames: [...injectTagNames, ...normalTagNames],
+            extractedTags,
+            injectedFragments,
+            injectOnlyTags,
+            injectOnlyFragments,
+            injectOnlyTagNames,
+        };
+    }
+    function extractAllTagContents_ACU(text, rawTagName) {
+        if (!text || !rawTagName)
+            return [];
+        const tagName = String(rawTagName).trim();
+        if (!tagName)
+            return [];
+        const source = stripAngleBracketsInsideThinkingBlocks_ACU(String(text));
+        const lower = source.toLowerCase();
+        const open = `<${tagName.toLowerCase()}>`;
+        const close = `</${tagName.toLowerCase()}>`;
+        const contents = [];
+        let searchIndex = 0;
+        while (searchIndex < lower.length) {
+            const openIdx = lower.indexOf(open, searchIndex);
+            if (openIdx === -1)
+                break;
+            const contentStart = openIdx + open.length;
+            const closeIdx = lower.indexOf(close, contentStart);
+            if (closeIdx === -1)
+                break;
+            contents.push(source.slice(contentStart, closeIdx));
+            searchIndex = closeIdx + close.length;
+        }
+        return contents;
+    }
+    // 透传给外部 fetch 拦截器（如防截断脚本的 {{no_tool}}）或宿主的占位符，不得被剧情标签替换器吞掉或改写为 XML 空标签。
+    const RESERVED_PLOT_PASSTHROUGH_PLACEHOLDERS_ACU = new Set(['no_tool']);
+    function isReservedPlotPassthroughPlaceholder_ACU(tagName) {
+        return RESERVED_PLOT_PASSTHROUGH_PLACEHOLDERS_ACU.has(String(tagName || '').trim().toLowerCase());
+    }
+    function getPlotPlaceholderTagNames_ACU(text) {
+        const placeholderPattern = /\{\{(\w+)\}\}/g;
+        const names = [];
+        let match;
+        while ((match = placeholderPattern.exec(String(text || ''))) !== null) {
+            const tagName = String(match[1] || '').trim();
+            if (tagName && !isReservedPlotPassthroughPlaceholder_ACU(tagName))
+                names.push(tagName);
+        }
+        return [...new Set(names)];
+    }
+    function buildPlotTagMapFromText_ACU(text, requestedTagNames = null) {
+        const sourceText = stripAngleBracketsInsideThinkingBlocks_ACU(String(text || ''));
+        const tagMap = new Map();
+        if (!sourceText.trim())
+            return tagMap;
+        if (Array.isArray(requestedTagNames) && requestedTagNames.length > 0) {
+            [...new Set(requestedTagNames.map((tagName) => String(tagName || '').trim()).filter(Boolean))].forEach((tagName) => {
+                const contents = extractAllTagContents_ACU(sourceText, tagName);
+                if (contents.length > 0) {
+                    tagMap.set(tagName, contents);
+                }
+            });
+            return tagMap;
+        }
+        const tagPattern = /<(\w+)>([\s\S]*?)<\/\1>/g;
+        let match;
+        while ((match = tagPattern.exec(sourceText)) !== null) {
+            const tagName = String(match[1] || '').trim();
+            if (!tagName)
+                continue;
+            if (!tagMap.has(tagName))
+                tagMap.set(tagName, []);
+            tagMap.get(tagName).push(match[2] ?? '');
+        }
+        return tagMap;
+    }
+    function buildPlotTagBlock_ACU(tagName, contents) {
+        const normalizedTagName = String(tagName || '').trim();
+        if (!normalizedTagName)
+            return '';
+        const normalizedContents = (Array.isArray(contents) ? contents : [contents]).map((content) => content ?? '');
+        if (!normalizedContents.length)
+            return '';
+        return `<${normalizedTagName}>${normalizedContents.join('\n\n')}</${normalizedTagName}>`;
+    }
+    function hasMeaningfulTagContents_ACU(contents) {
+        if (Array.isArray(contents)) {
+            return contents.some((content) => String(content ?? '').trim() !== '');
+        }
+        return String(contents ?? '').trim() !== '';
+    }
+    function getPlotTagMapValue_ACU(tagSourceMap, rawTagName) {
+        const normalizedTagName = String(rawTagName || '').trim();
+        if (!(tagSourceMap instanceof Map) || !normalizedTagName) {
+            return { found: false, value: undefined, actualTagName: '' };
+        }
+        if (tagSourceMap.has(normalizedTagName)) {
+            return {
+                found: true,
+                value: tagSourceMap.get(normalizedTagName),
+                actualTagName: normalizedTagName,
+            };
+        }
+        const loweredTagName = normalizedTagName.toLowerCase();
+        for (const [candidateTagName, candidateValue] of tagSourceMap.entries()) {
+            if (String(candidateTagName || '').trim().toLowerCase() === loweredTagName) {
+                return {
+                    found: true,
+                    value: candidateValue,
+                    actualTagName: String(candidateTagName || '').trim(),
+                };
+            }
+        }
+        return { found: false, value: undefined, actualTagName: '' };
+    }
+    function resolvePlotTagValueWithFallback_ACU(primaryTagMap, fallbackTagMap, rawTagName) {
+        const primaryValue = getPlotTagMapValue_ACU(primaryTagMap, rawTagName);
+        if (primaryValue.found && hasMeaningfulTagContents_ACU(primaryValue.value)) {
+            return primaryValue;
+        }
+        return getPlotTagMapValue_ACU(fallbackTagMap, rawTagName);
+    }
+    function replacePlotTagPlaceholders_ACU(text, tagSourceMap, fallbackTagSourceMap = new Map()) {
+        const sourceText = String(text || '');
+        if (!sourceText)
+            return '';
+        const placeholderPattern = /\{\{(\w+)\}\}/g;
+        return sourceText.replace(placeholderPattern, (placeholder, tagName) => {
+            if (isReservedPlotPassthroughPlaceholder_ACU(tagName))
+                return placeholder;
+            const resolvedValue = resolvePlotTagValueWithFallback_ACU(tagSourceMap, fallbackTagSourceMap, tagName);
+            return buildPlotTagBlock_ACU(tagName, resolvedValue.value);
+        });
+    }
+    // ═══ 任务级世界书触发文本构造 ═══
+    /**
+     * 基于当前任务 prompt 中实际使用的 {{tag}} 占位符，提取对应标签文本，
+     * 拼接为变量世界书的触发扫描文本。
+     *
+     * 标签内容来源优先级：
+     * 1. 若提供了 relayTagMap（本轮先前阶段的聚合结果），优先从中取标签内容
+     * 2. 否则从 plotContent（上轮剧情历史）中按 tagName 提取 XML 标签内容
+     *
+     * 这保证世界书触发依据与 renderPlotTaskMessages_ACU 中的 {{tag}} 注入来源一致：
+     * - 第一阶段（useHistoryRelay=true）：relayTagMap 为空，走 plotContent（上一轮历史）
+     * - 后续阶段（useHistoryRelay=false）：relayTagMap 含本轮先前阶段结果，从中取标签
+     *
+     * @param taskPromptGroup - 当前任务的 promptGroup（数组，每项有 content 字段）
+     * @param plotContent - 上轮剧情历史内容（lastPlotContent）
+     * @param relayTagMap - 本轮先前阶段的聚合标签结果（Map<string, string[]>），可选
+     * @returns 拼接后的世界书触发文本；无匹配标签时返回空字符串
+     */
+    function buildTaskWorldbookTriggerText_ACU(taskPromptGroup, plotContent, relayTagMap, fallbackTagMap) {
+        const messages = Array.isArray(taskPromptGroup) ? taskPromptGroup : [];
+        const sourcePlotContent = String(plotContent || '');
+        if (!messages.length)
+            return '';
+        // 1. 从所有 prompt segment 中汇总 {{tag}} 名称
+        const allTagNames = [];
+        const seenTagNames = new Set();
+        for (const seg of messages) {
+            if (!seg || typeof seg.content !== 'string')
+                continue;
+            const names = getPlotPlaceholderTagNames_ACU(seg.content);
+            for (const name of names) {
+                if (!seenTagNames.has(name)) {
+                    seenTagNames.add(name);
+                    allTagNames.push(name);
+                }
+            }
+        }
+        if (!allTagNames.length)
+            return '';
+        // 2. 确定标签内容来源：优先使用 relayTagMap（本轮先前阶段结果），
+        //    否则从上轮剧情历史文本中提取
+        const blocks = [];
+        const historyTagMap = fallbackTagMap instanceof Map
+            ? fallbackTagMap
+            : buildPlotTagMapFromText_ACU(sourcePlotContent, allTagNames);
+        for (const tagName of allTagNames) {
+            const resolvedValue = resolvePlotTagValueWithFallback_ACU(relayTagMap instanceof Map ? relayTagMap : new Map(), historyTagMap, tagName);
+            if (!resolvedValue.found || !hasMeaningfulTagContents_ACU(resolvedValue.value))
+                continue;
+            const block = buildPlotTagBlock_ACU(tagName, resolvedValue.value);
+            if (block)
+                blocks.push(block);
+        }
+        return blocks.join('\n');
+    }
+    // ═══ Task 结果排序/聚合/构建 ═══
+    function sortPlotTaskResults_ACU(results) {
+        return (Array.isArray(results) ? [...results] : [])
+            .filter(Boolean)
+            .sort((a, b) => (normalizePositiveInteger_ACU$1(a?.stage, 1) - normalizePositiveInteger_ACU$1(b?.stage, 1)) || ((a?.order ?? 0) - (b?.order ?? 0)));
+    }
+    function aggregatePlotTaskTags_ACU(taskResults) {
+        const aggregated = new Map();
+        // 新增：记录哪些 tagName 来自 extractInjectTags（不参与尾追加）
+        const injectOnlyTagNames = new Set();
+        const sortedResults = sortPlotTaskResults_ACU(taskResults);
+        sortedResults.forEach((result) => {
+            if (!result?.success || !result.extractedTags || typeof result.extractedTags !== 'object')
+                return;
+            Object.entries(result.extractedTags).forEach(([tagName, content]) => {
+                if (!aggregated.has(tagName))
+                    aggregated.set(tagName, []);
+                aggregated.get(tagName).push(content ?? '');
+            });
+            // 收集 injectOnly 标签名
+            if (Array.isArray(result.injectOnlyTagNames)) {
+                result.injectOnlyTagNames.forEach((name) => injectOnlyTagNames.add(name));
+            }
+        });
+        return { aggregated, injectOnlyTagNames };
+    }
+    function buildAggregatedPlotTagBlocks_ACU(aggregatedTags) {
+        if (!(aggregatedTags instanceof Map) || aggregatedTags.size === 0)
+            return '';
+        const blocks = [];
+        aggregatedTags.forEach((contents, tagName) => {
+            const block = buildPlotTagBlock_ACU(tagName, contents);
+            if (block)
+                blocks.push(block);
+        });
+        return blocks.join('\n\n');
+    }
+    function buildPlotRawFallbackText_ACU(taskResults) {
+        const successfulResults = sortPlotTaskResults_ACU(taskResults)
+            .filter(result => result?.success && typeof result.rawResponse === 'string' && result.rawResponse.trim());
+        if (successfulResults.length === 0)
+            return '';
+        if (successfulResults.length === 1) {
+            return successfulResults[0].rawResponse.trim();
+        }
+        return successfulResults
+            .map(result => `【剧情任务：${result.taskName || result.taskId || '未命名任务'}】\n${result.rawResponse.trim()}`)
+            .join('\n\n');
+    }
+    function buildPlotSaveContentFromTaskResults_ACU(taskResults) {
+        return buildPlotRawFallbackText_ACU(taskResults);
+    }
+    function collectDirectivePlaceholderNames_ACU(directive) {
+        const placeholderPattern = /\{\{(\w+)\}\}/g;
+        const names = [];
+        let match;
+        while ((match = placeholderPattern.exec(directive)) !== null) {
+            if (!isReservedPlotPassthroughPlaceholder_ACU(match[1])) {
+                names.push(match[1]);
+            }
+        }
+        return names;
+    }
+    function replaceDirectivePlaceholders_ACU(directive, aggregatedTags, matchedTags) {
+        let hasInjectedTag = false;
+        const placeholderPattern = /\{\{(\w+)\}\}/g;
+        const rendered = directive.replace(placeholderPattern, (placeholder, tagName) => {
+            if (isReservedPlotPassthroughPlaceholder_ACU(tagName))
+                return placeholder;
+            if (!(aggregatedTags instanceof Map) || aggregatedTags.size === 0)
+                return '';
+            const resolvedValue = getPlotTagMapValue_ACU(aggregatedTags, tagName);
+            matchedTags.add(String(tagName || '').toLowerCase());
+            if (resolvedValue.found) {
+                matchedTags.add(String(resolvedValue.actualTagName || '').toLowerCase());
+            }
+            const contents = resolvedValue.value;
+            if (hasMeaningfulTagContents_ACU(contents)) {
+                hasInjectedTag = true;
+                return buildPlotTagBlock_ACU(tagName, contents);
+            }
+            return '';
+        });
+        return { rendered, hasInjectedTag };
+    }
+    function collectUnusedTagBlocks_ACU(aggregatedTags, matchedTags, injectOnlyTagNamesLower) {
+        if (!(aggregatedTags instanceof Map) || aggregatedTags.size === 0)
+            return '';
+        const unusedTagBlocks = [];
+        aggregatedTags.forEach((contents, tagName) => {
+            const loweredTagName = String(tagName || '').toLowerCase();
+            if (matchedTags.has(loweredTagName))
+                return;
+            // injectOnly 标签（extractInjectTags 提取的）即使未使用也不追加到末尾
+            if (injectOnlyTagNamesLower.has(loweredTagName))
+                return;
+            if (!hasMeaningfulTagContents_ACU(contents))
+                return;
+            const block = buildPlotTagBlock_ACU(tagName, contents);
+            if (block)
+                unusedTagBlocks.push(block);
+        });
+        return unusedTagBlocks.join('\n\n').trim();
+    }
+    function buildFinalPlotInjectionMessage_ACU(finalSystemDirectiveContent, taskResults, aggregatedTags, injectOnlyTagNames = new Set(), finalCodeInjectionDirectiveContent = '') {
+        const defaultDirective = '[SYSTEM_DIRECTIVE: You are a storyteller. The following <plot> block is your absolute script for this turn. You MUST follow the <directive> within it to generate the story.]';
+        const baseDirective = String(finalSystemDirectiveContent || '').trim() || defaultDirective;
+        const codeDirective = String(finalCodeInjectionDirectiveContent || '').trim();
+        const rawFallbackText = buildPlotRawFallbackText_ACU(taskResults);
+        const hasAggregatedTags = aggregatedTags instanceof Map && aggregatedTags.size > 0;
+        const matchedTags = new Set();
+        const injectOnlyTagNamesLower = new Set(Array.from(injectOnlyTagNames).map((name) => String(name || '').toLowerCase()));
+        const basePlaceholders = collectDirectivePlaceholderNames_ACU(baseDirective);
+        const userSection = basePlaceholders.length > 0
+            ? replaceDirectivePlaceholders_ACU(baseDirective, aggregatedTags, matchedTags).rendered.trim()
+            : baseDirective;
+        if (!codeDirective) {
+            const trailingContent = hasAggregatedTags
+                ? collectUnusedTagBlocks_ACU(aggregatedTags, matchedTags, injectOnlyTagNamesLower)
+                : rawFallbackText;
+            return [userSection, trailingContent].filter(Boolean).join('\n');
+        }
+        const codePlaceholders = collectDirectivePlaceholderNames_ACU(codeDirective);
+        let codeSection = '';
+        let trailingContent = '';
+        if (hasAggregatedTags) {
+            if (codePlaceholders.length > 0) {
+                const codeResult = replaceDirectivePlaceholders_ACU(codeDirective, aggregatedTags, matchedTags);
+                if (codeResult.hasInjectedTag) {
+                    codeSection = codeResult.rendered.trim();
+                }
+            }
+            trailingContent = collectUnusedTagBlocks_ACU(aggregatedTags, matchedTags, injectOnlyTagNamesLower);
+            if (codePlaceholders.length === 0 && trailingContent) {
+                codeSection = codeDirective;
+            }
+        }
+        else if (rawFallbackText) {
+            if (codePlaceholders.length === 0) {
+                codeSection = codeDirective;
+            }
+            trailingContent = rawFallbackText;
+        }
+        const codeBlock = [codeSection, trailingContent].filter(Boolean).join('\n');
+        return [userSection, codeBlock].filter(Boolean).join('\n\n');
+    }
+
+    function normalizeId_ACU(value) {
+        return String(value || '').trim();
+    }
+    function refKey_ACU(bookName, uid) {
+        return `${bookName}\u0000${String(uid)}`;
+    }
+    function getMessageText_ACU(message) {
+        if (!message)
+            return '';
+        return String(message.mes ?? message.message ?? message.content ?? '').trim();
+    }
+    function getMessageSpeaker_ACU(message, fallback) {
+        const name = String(message?.name || '').trim();
+        return name || fallback;
+    }
+    function getPlotTextFromMessage_ACU(message) {
+        if (!message)
+            return '';
+        const directPlot = typeof message.qrf_plot === 'string' ? message.qrf_plot.trim() : '';
+        if (directPlot)
+            return directPlot;
+        const taskPlots = message.qrf_plot_tasks;
+        if (!taskPlots || typeof taskPlots !== 'object' || Array.isArray(taskPlots))
+            return '';
+        return Object.entries(taskPlots)
+            .map(([taskId, content]) => {
+            const text = typeof content === 'string' ? content.trim() : '';
+            return text ? `【${taskId}】\n${text}` : '';
+        })
+            .filter(Boolean)
+            .join('\n\n');
+    }
+    function normalizeMessageArray_ACU(value) {
+        return Array.isArray(value) ? value.filter(item => item && typeof item === 'object') : [];
+    }
+    function resolveAgentContextMessages_ACU(sharedContext, key) {
+        if (sharedContext && Object.prototype.hasOwnProperty.call(sharedContext, key)) {
+            return normalizeMessageArray_ACU(sharedContext[key]);
+        }
+        const fallbackMessages = normalizeMessageArray_ACU(sharedContext?.recentContextMessages);
+        if (fallbackMessages.length > 0)
+            return fallbackMessages;
+        try {
+            return normalizeMessageArray_ACU(getChatArray_ACU());
+        }
+        catch {
+            return [];
+        }
+    }
+    function collectRecentAiLayerPairs_ACU(messages, layerLimit) {
+        const limit = normalizePositiveInteger_ACU$1(layerLimit, 1);
+        const pairs = [];
+        for (let i = messages.length - 1; i >= 0 && pairs.length < limit; i--) {
+            const ai = messages[i];
+            if (!ai || ai.is_user || ai._qrf_from_planning)
+                continue;
+            const previous = i > 0 && messages[i - 1]?.is_user ? messages[i - 1] : undefined;
+            pairs.unshift({ user: previous, ai });
+        }
+        return pairs;
+    }
+    function formatRecentContextByAiLayers_ACU(messages, layerLimit) {
+        const pairs = collectRecentAiLayerPairs_ACU(messages, layerLimit);
+        return pairs
+            .map((pair, index) => {
+            const isLatestLayer = index === pairs.length - 1;
+            const lines = [`【最近上下文 AI层 ${index + 1}】`];
+            if (isLatestLayer) {
+                const userText = getMessageText_ACU(pair.user);
+                if (userText)
+                    lines.push(`${getMessageSpeaker_ACU(pair.user, '用户')}: ${userText}`);
+                const userPlot = getPlotTextFromMessage_ACU(pair.user);
+                if (userPlot)
+                    lines.push(`剧情推进记录: ${userPlot}`);
+            }
+            const aiText = getMessageText_ACU(pair.ai);
+            if (aiText)
+                lines.push(`${getMessageSpeaker_ACU(pair.ai, 'AI')}: ${aiText}`);
+            return lines.join('\n');
+        })
+            .filter(Boolean)
+            .join('\n\n');
+    }
+    function resolveLegacyPreviousPlotPlaceholder_ACU(recentContext, legacyPlotContent) {
+        if (recentContext)
+            return recentContext;
+        return String(legacyPlotContent || '').trim();
+    }
+    function extractJsonObjectText_ACU(text) {
+        const cleaned = String(text || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/```$/i, '').trim();
+        const start = cleaned.indexOf('{');
+        const end = cleaned.lastIndexOf('}');
+        if (start < 0 || end <= start)
+            return null;
+        return cleaned.slice(start, end + 1);
+    }
+    function emptyDecision_ACU(effectiveTasks, fallbackReason) {
+        return {
+            active: false,
+            fallbackReason,
+            taskPlan: [],
+            plotGreenlights: {},
+            finalGenerationGreenlights: [],
+            effectiveTasks,
+        };
+    }
+    function isAgentModeEnabled_ACU(control) {
+        return control.enabled === true && control.mode === 'agent';
+    }
+    function resolveResolvedAgentWorldbookControl_ACU(params) {
+        const direct = params.agentWorldbookControl;
+        if (direct && typeof direct === 'object')
+            return direct;
+        const fromContext = params.sharedContext?.agentWorldbookControl;
+        if (fromContext && typeof fromContext === 'object')
+            return fromContext;
+        const fromPlotSettings = params.plotSettings?.agentWorldbookControl;
+        return fromPlotSettings && typeof fromPlotSettings === 'object' ? fromPlotSettings : null;
+    }
+    function parseAgentDecisionResponse_ACU(responseText) {
+        const jsonText = extractJsonObjectText_ACU(responseText);
+        if (!jsonText)
+            return null;
+        try {
+            return JSON.parse(jsonText);
+        }
+        catch {
+            return null;
+        }
+    }
+    function resolveWorldbookEntryTk_ACU(entry, meta, comment) {
+        const metaTk = Number(meta?.tk);
+        if (Number.isFinite(metaTk) && metaTk > 0)
+            return Math.trunc(metaTk);
+        return estimateTextTk_ACU(entry?.content || comment);
+    }
+    function hasUsableWorldbookSkillMeta_ACU(meta) {
+        return !!meta && (!!String(meta.description || '').trim() || !!String(meta.triggerWhen || '').trim());
+    }
+    function buildFallbackWorldbookSummaryText_ACU(entry, comment, keys) {
+        const normalizedComment = stripWorldbookSkillMetaBlock_ACU(stripAgentTakeoverMetaBlockStrict_ACU(comment)).trim();
+        const name = String(entry?.name || '').trim();
+        const description = normalizedComment || name || keys.join('、') || '未命名世界书条目';
+        const triggerWhen = keys.length > 0
+            ? `关键词：${keys.join('、')}`
+            : '未提供 Skill 元数据；请根据条目名称与上下文判断是否相关';
+        return { description, triggerWhen };
+    }
+    async function collectWorldbookSummariesFromSnapshot_ACU(contextSettings, readContext) {
+        const snapshot = await refreshPlotAgentWorldbookSnapshotFromWorldbooks_ACU(readContext);
+        const summaries = [];
+        const allowedKeys = new Set();
+        for (const [bookName, snapshotEntries] of Object.entries(snapshot.books || {})) {
+            const entries = await getAgentRuntimeLorebookEntries_ACU(bookName, readContext);
+            const list = Array.isArray(snapshotEntries) ? snapshotEntries : [];
+            for (const snapshotEntry of list) {
+                const uid = snapshotEntry?.uid;
+                if (uid === null || uid === undefined || String(uid).trim() === '')
+                    continue;
+                const entry = (entries || []).find(item => String(item?.uid) === String(uid));
+                if (!entry)
+                    continue;
+                const comment = String(entry.comment || entry.name || '');
+                const meta = parseWorldbookSkillMetaFromComment_ACU(comment);
+                const keys = getWorldbookEntryKeywordsForSkillify_ACU(entry);
+                const fallback = hasUsableWorldbookSkillMeta_ACU(meta) ? null : buildFallbackWorldbookSummaryText_ACU(entry, comment, keys);
+                allowedKeys.add(refKey_ACU(bookName, uid));
+                const index = summaries.length + 1;
+                summaries.push({
+                    bookName,
+                    uid,
+                    index,
+                    comment,
+                    keys,
+                    description: meta?.description || fallback?.description || '',
+                    triggerWhen: meta?.triggerWhen || fallback?.triggerWhen || '',
+                    tk: resolveWorldbookEntryTk_ACU(entry, meta, comment),
+                });
+            }
+        }
+        if (allowedKeys.size > 0) {
+            return { summaries, allowedKeys };
+        }
+        const bookNames = await resolveAgentWorldbookScopeBookNames_ACU();
+        const candidates = await collectWorldbookSkillifyCandidates_ACU(bookNames, { maxEntries: contextSettings.decisionWorldbookCandidateLimit });
+        for (const candidate of candidates) {
+            const meta = candidate.existingSkillMeta;
+            if (!hasUsableWorldbookSkillMeta_ACU(meta))
+                continue;
+            allowedKeys.add(refKey_ACU(candidate.bookName, candidate.uid));
+            const index = summaries.length + 1;
+            summaries.push({
+                bookName: candidate.bookName,
+                uid: candidate.uid,
+                index,
+                comment: candidate.comment,
+                keys: candidate.keys,
+                description: meta?.description || '',
+                triggerWhen: meta?.triggerWhen || '',
+                tk: candidate.tk,
+            });
+        }
+        return { summaries, allowedKeys };
+    }
+    function formatWorldbookPromptEntries_ACU(summaries, limit) {
+        return summaries.slice(0, limit).map((summary, index) => ({
+            index: summary.index || index + 1,
+            bookName: summary.bookName,
+            uid: summary.uid,
+            description: summary.description || '',
+            triggerWhen: summary.triggerWhen || '',
+            tk: summary.tk,
+            tokenEstimate: summary.tk,
+            tokenDescription: `预计消耗 ${summary.tk} Token；tk 是兼容字段，与 tokenEstimate 含义相同`,
+        }));
+    }
+    function trimGreenlightReason_ACU(value) {
+        const reason = String(value || '').trim();
+        return reason.length > 120 ? `${reason.slice(0, 120)}…` : reason;
+    }
+    function findWorldbookSummaryByIndex_ACU(index, summaries) {
+        const rawIndex = Number(index);
+        if (!Number.isFinite(rawIndex) || rawIndex <= 0)
+            return null;
+        const normalizedIndex = Math.trunc(rawIndex);
+        return summaries.find(summary => summary.index === normalizedIndex) || summaries[normalizedIndex - 1] || null;
+    }
+    function pushWorldbookRef_ACU(refs, seen, allowedKeys, bookName, uid, reason) {
+        if (!bookName || uid === null || uid === undefined || String(uid).trim() === '')
+            return;
+        const key = refKey_ACU(bookName, uid);
+        if (!allowedKeys.has(key) || seen.has(key))
+            return;
+        seen.add(key);
+        refs.push({ bookName, uid, reason: trimGreenlightReason_ACU(reason) });
+    }
+    function normalizeIndexedWorldbookRefs_ACU(item, summaries, allowedKeys, refs, seen) {
+        if (typeof item === 'number' || typeof item === 'string') {
+            const summary = findWorldbookSummaryByIndex_ACU(item, summaries);
+            if (!summary)
+                return true;
+            pushWorldbookRef_ACU(refs, seen, allowedKeys, summary.bookName, summary.uid, '');
+            return true;
+        }
+        if (!item || typeof item !== 'object')
+            return false;
+        const raw = item;
+        if (Array.isArray(raw.entries)) {
+            for (const index of raw.entries) {
+                const summary = findWorldbookSummaryByIndex_ACU(index, summaries);
+                if (summary)
+                    pushWorldbookRef_ACU(refs, seen, allowedKeys, summary.bookName, summary.uid, raw.reason);
+            }
+            return true;
+        }
+        if (Object.prototype.hasOwnProperty.call(raw, 'index')) {
+            const summary = findWorldbookSummaryByIndex_ACU(raw.index, summaries);
+            if (summary)
+                pushWorldbookRef_ACU(refs, seen, allowedKeys, summary.bookName, summary.uid, raw.reason);
+            return true;
+        }
+        return false;
+    }
+    function normalizeWorldbookRefs_ACU(value, allowedKeys, summaries) {
+        if (!Array.isArray(value))
+            return [];
+        const refs = [];
+        const seen = new Set();
+        for (const item of value) {
+            if (normalizeIndexedWorldbookRefs_ACU(item, summaries, allowedKeys, refs, seen))
+                continue;
+            const bookName = String(item?.bookName || '').trim();
+            const uid = item?.uid;
+            pushWorldbookRef_ACU(refs, seen, allowedKeys, bookName, uid, item?.reason);
+        }
+        return refs;
+    }
+    function applyGreenlightTkBudget_ACU(refs, summaries, maxBudget, maxEntries) {
+        const entryLimit = normalizePositiveInteger_ACU$1(maxEntries, refs.length || 1);
+        const tkLimit = normalizeTkBudgetNumber_ACU(maxBudget, 0);
+        const tkByRef = new Map(summaries.map(summary => [refKey_ACU(summary.bookName, summary.uid), summary.tk]));
+        const selected = [];
+        let usedTk = 0;
+        for (const ref of refs) {
+            if (selected.length >= entryLimit)
+                break;
+            const tk = normalizeTkBudgetNumber_ACU(tkByRef.get(refKey_ACU(ref.bookName, ref.uid)), 0);
+            if (tkLimit > 0 && usedTk + tk > tkLimit)
+                continue;
+            usedTk += tk;
+            selected.push({ bookName: ref.bookName, uid: ref.uid, reason: ref.reason });
+        }
+        return selected;
+    }
+    function shouldSendPlotTaskToAgent_ACU(task) {
+        if (task?.agentControl?.selectable === false)
+            return false;
+        const description = String(task?.description || '').trim();
+        const triggerWhen = String(task?.triggerWhen || '').trim();
+        return !!(description || triggerWhen);
+    }
+    function hasDependencyCycle_ACU(taskIds, tasksById) {
+        const visiting = new Set();
+        const visited = new Set();
+        const visit = (taskId) => {
+            if (visited.has(taskId))
+                return false;
+            if (visiting.has(taskId))
+                return true;
+            visiting.add(taskId);
+            const deps = Array.isArray(tasksById.get(taskId)?.agentControl?.dependsOnTaskIds)
+                ? tasksById.get(taskId).agentControl.dependsOnTaskIds
+                : [];
+            for (const dep of deps) {
+                const depId = normalizeId_ACU(dep);
+                if (taskIds.has(depId) && visit(depId))
+                    return true;
+            }
+            visiting.delete(taskId);
+            visited.add(taskId);
+            return false;
+        };
+        return Array.from(taskIds).some(visit);
+    }
+    function sortEffectiveTasks_ACU(tasks) {
+        return tasks
+            .map((task, index) => ({ task, index }))
+            .sort((left, right) => {
+            const leftStage = normalizePositiveInteger_ACU$1(left.task?.stage, 1);
+            const rightStage = normalizePositiveInteger_ACU$1(right.task?.stage, 1);
+            if (leftStage !== rightStage)
+                return leftStage - rightStage;
+            const leftOrder = normalizeNonNegativeInteger_ACU$1(left.task?.order, 0);
+            const rightOrder = normalizeNonNegativeInteger_ACU$1(right.task?.order, 0);
+            if (leftOrder !== rightOrder)
+                return leftOrder - rightOrder;
+            return left.index - right.index;
+        })
+            .map(item => item.task);
+    }
+    function normalizeTaskPlan_ACU(rawPlan, enabledTasks, userOrderedTasks = []) {
+        const normalizedTasks = enabledTasks.map((task, index) => normalizePlotTask_ACU(task, { index, fallbackTask: task }));
+        const normalizedUserOrderedTasks = userOrderedTasks.map((task, index) => normalizePlotTask_ACU(task, { index, fallbackTask: task }));
+        if (!Array.isArray(rawPlan)) {
+            if (normalizedTasks.length === 0 && normalizedUserOrderedTasks.length > 0) {
+                return { plan: [], effectiveTasks: sortEffectiveTasks_ACU(normalizedUserOrderedTasks) };
+            }
+            if (normalizedTasks.length === 0)
+                return { plan: [], effectiveTasks: [] };
+            return { plan: [], effectiveTasks: enabledTasks, reason: 'missing_task_plan' };
+        }
+        const tasksById = new Map(normalizedTasks.map(task => [String(task.id), task]));
+        const plan = [];
+        const effectiveTasks = [];
+        const selectedIds = new Set();
+        for (const item of rawPlan) {
+            const taskId = normalizeId_ACU(item?.taskId);
+            const sourceTask = tasksById.get(taskId);
+            if (!sourceTask)
+                continue;
+            if (sourceTask.agentControl?.selectable === false) {
+                plan.push({ taskId, run: false, effectiveStage: sourceTask.stage || 1, effectiveOrder: sourceTask.order || 0, mode: String(item?.mode || '').trim(), reason: 'task_not_selectable' });
+                continue;
+            }
+            const run = item?.run !== false;
+            const effectiveStage = normalizePositiveInteger_ACU$1(item?.effectiveStage, sourceTask.stage || 1);
+            const effectiveOrder = normalizeNonNegativeInteger_ACU$1(item?.effectiveOrder, sourceTask.order || 0);
+            plan.push({ taskId, run, effectiveStage, effectiveOrder, mode: String(item?.mode || '').trim(), reason: String(item?.reason || '').trim() });
+            if (run) {
+                selectedIds.add(taskId);
+                effectiveTasks.push({ ...sourceTask, stage: effectiveStage, order: effectiveOrder, __agentEffective: true });
+            }
+        }
+        const effectiveIds = new Set(effectiveTasks.map(task => String(task.id)));
+        for (const task of normalizedUserOrderedTasks) {
+            if (!task.id || effectiveIds.has(String(task.id)))
+                continue;
+            effectiveIds.add(String(task.id));
+            effectiveTasks.push(task);
+        }
+        if (plan.length === 0) {
+            if (effectiveTasks.length > 0)
+                return { plan: [], effectiveTasks: sortEffectiveTasks_ACU(effectiveTasks) };
+            if (normalizedTasks.length === 0)
+                return { plan: [], effectiveTasks: [] };
+            return { plan: [], effectiveTasks: enabledTasks, reason: 'no_valid_task_plan_items' };
+        }
+        if (selectedIds.size > 0 && hasDependencyCycle_ACU(selectedIds, tasksById)) {
+            return { plan: [], effectiveTasks: enabledTasks, reason: 'task_dependency_cycle' };
+        }
+        return { plan, effectiveTasks: sortEffectiveTasks_ACU(effectiveTasks) };
+    }
+    function createAgentDecisionShards_ACU(summaries, candidateLimit, configuredConcurrency, minTkBudget, maxTkBudget) {
+        const candidates = summaries.slice(0, normalizePositiveInteger_ACU$1(candidateLimit, summaries.length || 1));
+        if (candidates.length === 0)
+            return [];
+        const shardCount = Math.min(candidates.length, Math.max(1, Math.min(Number.MAX_SAFE_INTEGER, Math.trunc(Number(configuredConcurrency) || 1))));
+        const entriesPerShard = Math.floor(candidates.length / shardCount);
+        const entryRemainder = candidates.length % shardCount;
+        const totalMinBudget = normalizeTkBudgetNumber_ACU(minTkBudget, 0);
+        const budgetPerShard = Math.floor(totalMinBudget / shardCount);
+        const budgetRemainder = totalMinBudget % shardCount;
+        const totalMaxBudget = normalizeTkBudgetNumber_ACU(maxTkBudget, 0);
+        const maxBudgetPerShard = Math.floor(totalMaxBudget / shardCount);
+        const maxBudgetRemainder = totalMaxBudget % shardCount;
+        const shards = [];
+        let offset = 0;
+        for (let index = 0; index < shardCount; index++) {
+            const size = entriesPerShard + (index < entryRemainder ? 1 : 0);
+            const shardSummaries = candidates.slice(offset, offset + size).map((summary, localIndex) => ({ ...summary, index: localIndex + 1 }));
+            offset += size;
+            shards.push({
+                index,
+                summaries: shardSummaries,
+                allowedKeys: new Set(shardSummaries.map(summary => refKey_ACU(summary.bookName, summary.uid))),
+                minTkBudget: budgetPerShard + (index < budgetRemainder ? 1 : 0),
+                maxTkBudget: maxBudgetPerShard + (index < maxBudgetRemainder ? 1 : 0),
+            });
+        }
+        return shards;
+    }
+    function mergeWorldbookRefs_ACU(groups) {
+        const seen = new Set();
+        const result = [];
+        for (const refs of groups) {
+            for (const ref of refs) {
+                const key = refKey_ACU(ref.bookName, ref.uid);
+                if (seen.has(key))
+                    continue;
+                seen.add(key);
+                result.push(ref);
+            }
+        }
+        return result;
+    }
+    function buildAgentDecisionPrompt_ACU(params) {
+        const taskSummaries = params.enabledTasks.map((task, index) => {
+            const normalized = normalizePlotTask_ACU(task, { index, fallbackTask: task });
+            return {
+                taskId: normalized.id,
+                name: normalized.name,
+                stage: normalized.stage,
+                order: normalized.order,
+                description: normalized.description || '',
+                triggerWhen: normalized.triggerWhen || '',
+                agentControl: normalized.agentControl || {},
+            };
+        }).filter(task => shouldSendPlotTaskToAgent_ACU(task));
+        const control = params.plotSettings?.agentWorldbookControl || {};
+        const recentContextMessages = resolveAgentContextMessages_ACU(params.sharedContext, 'recentContextMessages');
+        const recentContext = formatRecentContextByAiLayers_ACU(recentContextMessages, params.contextSettings.decisionRecentContextCharLimit)
+            || String(params.sharedContext?.seedContentForConditional || '').trim();
+        const previousPlot = resolveLegacyPreviousPlotPlaceholder_ACU(recentContext, params.sharedContext?.lastPlotContent);
+        const placeholders = {
+            'agent.userMessage': params.userMessage || '',
+            'agent.previousPlot': previousPlot,
+            'agent.recentContext': recentContext,
+            'agent.tasksJson': taskSummaries,
+            'agent.worldbookEntriesJson': formatWorldbookPromptEntries_ACU(params.worldbookSummaries, params.contextSettings.decisionWorldbookCandidateLimit),
+            'agent.maxEntriesPerChannelJson': control.maxEntriesPerChannel || {},
+            'agent.greenlightTkBudgetJson': {
+                unit: 'Token',
+                min: params.minTkBudget ?? params.contextSettings.greenlightMinTkBudget,
+                max: params.maxTkBudget ?? params.contextSettings.greenlightMaxTkBudget,
+                selectionRule: '每个通道和每个任务必须优先选择相关条目；相关条目足够时尽可能超过 min；相关条目总 Token 不足 min 时全选相关条目；任何情况下不得超过 max；不得为凑 min 选择无关条目。',
+            },
+            'agent.shard.index': (params.shardIndex ?? 0) + 1,
+            'agent.shard.count': params.shardCount ?? 1,
+            'agent.shard.candidateCount': params.worldbookSummaries.length,
+            'agent.outputSchemaJson': {
+                taskPlan: [{ taskId: '...', run: true, effectiveStage: 1, effectiveOrder: 0, mode: 'sequential', reason: '...' }],
+                plotGreenlights: { taskId: [{ entries: [1, 2], reason: '每个编号一句话说明；也兼容旧 bookName/uid 格式' }] },
+                finalGenerationGreenlights: [{ entries: [1], reason: '一句话说明；也兼容旧 bookName/uid 格式' }],
+                fallbackMode: false,
+                reason: '...',
+            },
+        };
+        const messages = renderAgentPromptSegments_ACU(control.agentDecisionPromptSegments || getDefaultAgentDecisionPromptSegments_ACU(), placeholders, { enableSqlRender: true, promptKind: 'decision' });
+        return messages.length > 0
+            ? messages
+            : renderAgentPromptSegments_ACU(getDefaultAgentDecisionPromptSegments_ACU(), placeholders, { enableSqlRender: true, promptKind: 'decision' });
+    }
+    function normalizePlotGreenlights_ACU(raw, allowedKeys, enabledTaskIds, summaries, maxBudget, maxEntriesPerChannel, applyLimits = true) {
+        const result = {};
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+            return result;
+        for (const [taskIdRaw, refs] of Object.entries(raw)) {
+            const taskId = normalizeId_ACU(taskIdRaw);
+            if (!enabledTaskIds.has(taskId))
+                continue;
+            const resolvedRefs = normalizeWorldbookRefs_ACU(refs, allowedKeys, summaries);
+            const normalizedRefs = applyLimits
+                ? applyGreenlightTkBudget_ACU(resolvedRefs, summaries, maxBudget, maxEntriesPerChannel.plot)
+                : resolvedRefs;
+            if (normalizedRefs.length > 0)
+                result[taskId] = normalizedRefs;
+        }
+        return result;
+    }
+    async function runAgentDecisionShard_ACU(params) {
+        const messages = buildAgentDecisionPrompt_ACU({
+            plotSettings: params.plotSettings,
+            userMessage: params.userMessage,
+            sharedContext: params.sharedContext,
+            enabledTasks: params.enabledTasks,
+            worldbookSummaries: params.shard.summaries,
+            contextSettings: params.contextSettings,
+            minTkBudget: params.shard.minTkBudget,
+            maxTkBudget: params.shard.maxTkBudget,
+            shardIndex: params.shard.index,
+            shardCount: params.shardCount,
+        });
+        let rawResponse = '';
+        let failureReason = 'empty_agent_response';
+        for (let attempt = 1; attempt <= params.maxAiAttempts; attempt++) {
+            try {
+                rawResponse = await callAIWithPreset_ACU(messages, params.presetName);
+            }
+            catch (error) {
+                failureReason = 'agent_request_error';
+                logWarn_ACU(`[Agent决策] 分片 ${params.shard.index + 1}/${params.shardCount} 第 ${attempt}/${params.maxAiAttempts} 次请求失败；候选 ${params.shard.summaries.length} 条：${String(error?.message || 'unknown')}`);
+                continue;
+            }
+            if (!rawResponse) {
+                failureReason = 'empty_agent_response';
+                continue;
+            }
+            const parsed = parseAgentDecisionResponse_ACU(rawResponse);
+            if (parsed && parsed.fallbackMode !== true)
+                return { shard: params.shard, rawResponse, parsed };
+            failureReason = parsed?.reason || 'invalid_agent_response';
+        }
+        throw new Error(`agent_decision_shard_${params.shard.index + 1}_failed:${failureReason}`);
+    }
+    async function runAgentDecisionForPlot_ACU(params) {
+        const originalTasks = Array.isArray(params.enabledTasks) ? params.enabledTasks : [];
+        try {
+            const control = resolveResolvedAgentWorldbookControl_ACU(params);
+            if (!isAgentModeEnabled_ACU(control))
+                return emptyDecision_ACU(originalTasks, 'agent_mode_disabled');
+            const effectivePlotSettings = { ...params.plotSettings, agentWorldbookControl: control };
+            const contextSettings = normalizeAgentContextSettings_ACU(control.contextSettings);
+            const maxAiAttempts = Math.max(1, Math.min(Number.MAX_SAFE_INTEGER, Math.trunc(Number(contextSettings.agentAiMaxRetries) || 1)));
+            const readContext = params.sharedContext?.worldbookReadContext;
+            const { summaries } = await collectWorldbookSummariesFromSnapshot_ACU(contextSettings, readContext);
+            const shards = createAgentDecisionShards_ACU(summaries, contextSettings.decisionWorldbookCandidateLimit, control.agentDecisionConcurrency, contextSettings.greenlightMinTkBudget, contextSettings.greenlightMaxTkBudget);
+            if (shards.length === 0)
+                return emptyDecision_ACU(originalTasks, 'empty_worldbook_scope');
+            const agentDecidableTasks = originalTasks.filter(task => shouldSendPlotTaskToAgent_ACU(normalizePlotTask_ACU(task, { fallbackTask: task })));
+            const userOrderedTasks = originalTasks.filter(task => !shouldSendPlotTaskToAgent_ACU(normalizePlotTask_ACU(task, { fallbackTask: task })) && task?.agentControl?.selectable !== false);
+            const presetName = String(control.agentApiPreset || '').trim();
+            const settled = await Promise.allSettled(shards.map(shard => runAgentDecisionShard_ACU({
+                shard,
+                shardCount: shards.length,
+                plotSettings: effectivePlotSettings,
+                userMessage: params.userMessage,
+                sharedContext: params.sharedContext,
+                enabledTasks: agentDecidableTasks,
+                contextSettings,
+                presetName,
+                maxAiAttempts,
+            })));
+            const successfulShards = settled
+                .filter((result) => result.status === 'fulfilled')
+                .map(result => result.value)
+                .sort((left, right) => left.shard.index - right.shard.index);
+            if (successfulShards.length === 0) {
+                const firstFailure = settled.find((result) => result.status === 'rejected');
+                const reason = String(firstFailure?.reason?.message || 'agent_decision_error').split(':').pop() || 'agent_decision_error';
+                return emptyDecision_ACU(originalTasks, reason);
+            }
+            if (successfulShards.length !== shards.length) {
+                logWarn_ACU(`[Agent决策] 分片部分失败，成功 ${successfulShards.length}/${shards.length}；仅合并成功分片结果。`);
+            }
+            const authority = successfulShards.find(result => result.shard.index === 0);
+            const normalizedPlan = params.requireTaskPlan === false || !authority
+                ? { plan: [], effectiveTasks: originalTasks }
+                : normalizeTaskPlan_ACU(authority.parsed.taskPlan, agentDecidableTasks, userOrderedTasks);
+            if (authority && params.requireTaskPlan !== false && normalizedPlan.reason)
+                return emptyDecision_ACU(originalTasks, normalizedPlan.reason);
+            const effectivePlan = normalizedPlan.reason
+                ? { plan: [], effectiveTasks: originalTasks }
+                : normalizedPlan;
+            const enabledTaskIds = new Set(agentDecidableTasks
+                .map((task, index) => normalizePlotTask_ACU(task, { index, fallbackTask: task }))
+                .filter(task => task.agentControl?.selectable !== false)
+                .map(task => task.id)
+                .filter(Boolean));
+            const maxEntriesPerChannel = control?.maxEntriesPerChannel || {
+                plot: 0,
+                tableFill: 0,
+                finalGeneration: 0,
+            };
+            const plotRefsByTask = {};
+            const finalRefGroups = [];
+            for (const result of successfulShards) {
+                const shardPlotGreenlights = normalizePlotGreenlights_ACU(result.parsed.plotGreenlights, result.shard.allowedKeys, enabledTaskIds, result.shard.summaries, contextSettings.greenlightMaxTkBudget, maxEntriesPerChannel, false);
+                for (const [taskId, refs] of Object.entries(shardPlotGreenlights)) {
+                    (plotRefsByTask[taskId] || (plotRefsByTask[taskId] = [])).push(refs);
+                }
+                finalRefGroups.push(normalizeWorldbookRefs_ACU(result.parsed.finalGenerationGreenlights, result.shard.allowedKeys, result.shard.summaries));
+            }
+            const plotGreenlights = {};
+            for (const [taskId, groups] of Object.entries(plotRefsByTask)) {
+                const refs = applyGreenlightTkBudget_ACU(mergeWorldbookRefs_ACU(groups), summaries, contextSettings.greenlightMaxTkBudget, maxEntriesPerChannel.plot);
+                if (refs.length > 0)
+                    plotGreenlights[taskId] = refs;
+            }
+            const finalGenerationGreenlights = applyGreenlightTkBudget_ACU(mergeWorldbookRefs_ACU(finalRefGroups), summaries, contextSettings.greenlightMaxTkBudget, maxEntriesPerChannel.finalGeneration);
+            return {
+                active: true,
+                rawResponse: authority?.rawResponse || successfulShards[0].rawResponse,
+                taskPlan: effectivePlan.plan,
+                plotGreenlights,
+                finalGenerationGreenlights,
+                effectiveTasks: effectivePlan.effectiveTasks,
+            };
+        }
+        catch (error) {
+            logWarn_ACU('[Agent决策] 决策失败，回退原剧情推进逻辑:', error);
+            return emptyDecision_ACU(originalTasks, 'agent_decision_error');
+        }
+    }
+
+    /**
+     * service/runtime/plot-runtime/plot-task-engine.ts
+     * 剧情推进 — Task 执行引擎（排序/分组/上下文构建/单任务执行/运行时调度）+ 世界书内容获取
+     * 从 helpers-plot-runtime.ts 拆出（L532-L1023 + L1513-L1618）
+     */
+    const CHARACTER_LOREBOOK_RETRY_DELAY_MS_ACU = 300;
+    class CharacterLorebookScopeChangedError_ACU extends Error {
+        constructor() {
+            super('CharacterLorebookScopeChanged');
+            this.name = 'CharacterLorebookScopeChangedError_ACU';
+        }
+    }
+    function hasPlotTaskAgentSkill_ACU(task) {
+        return !!String(task?.description || '').trim() || !!String(task?.triggerWhen || '').trim();
+    }
+    function isAgentControlledFinalPromptWorldbookEntry_ACU(entry) {
+        if (!entry)
+            return false;
+        if (String(entry.type || '').trim().toLowerCase() === 'constant')
+            return false;
+        if (isDatabaseGeneratedWorldbookEntryForAgent_ACU(entry))
+            return false;
+        return getWorldbookEntryKeywordsForSkillify_ACU(entry).length > 0;
+    }
+    function isAgentControlledWorldbookEntryForPlot_ACU(entry) {
+        if (!entry || isDatabaseGeneratedWorldbookEntryForAgent_ACU(entry))
+            return false;
+        return hasUsableWorldbookSkillMeta_ACU$1(entry?.comment || entry?.rawComment || entry?.name);
+    }
+    function shouldUseAgentWorldbookForPlotTask_ACU(task, agentDecision) {
+        return agentDecision?.active === true && task?.agentControl?.selectable !== false && hasPlotTaskAgentSkill_ACU(task);
+    }
+    function normalizePlotWorldbookContentOptions_ACU(options = []) {
+        if (Array.isArray(options)) {
+            return { agentGreenlights: options, agentMode: (options.length > 0 ? 'agent-controlled' : 'normal') };
+        }
+        const agentMode = options?.agentMode === 'agent-controlled' ? 'agent-controlled' : 'normal';
+        return {
+            agentGreenlights: Array.isArray(options?.agentGreenlights) ? options.agentGreenlights : [],
+            agentMode,
+            excludeEntry: typeof options?.excludeEntry === 'function' ? options.excludeEntry : undefined,
+            entryScope: typeof options?.entryScope === 'function' ? options.entryScope : undefined,
+            includeGeneratedEntries: options?.includeGeneratedEntries === true,
+            readContext: options?.readContext,
+            entriesByBook: options?.entriesByBook && typeof options.entriesByBook === 'object' ? options.entriesByBook : undefined,
+        };
+    }
+    function checkPlotAbortRequested_ACU() {
+        if (abortController_ACU && abortController_ACU.signal.aborted) {
+            throw new Error('TaskAbortedByUser');
+        }
+    }
+    function getPlotTaskApiPresetOverrides_ACU$1() {
+        if (!settings_ACU.plotTaskApiPresetOverridesById || typeof settings_ACU.plotTaskApiPresetOverridesById !== 'object' || Array.isArray(settings_ACU.plotTaskApiPresetOverridesById)) {
+            settings_ACU.plotTaskApiPresetOverridesById = {};
+        }
+        return settings_ACU.plotTaskApiPresetOverridesById;
+    }
+    function resolvePlotTaskApiPreset_ACU(task) {
+        const taskId = String(task?.id || '').trim();
+        if (taskId) {
+            const mappedPreset = String(getPlotTaskApiPresetOverrides_ACU$1()[taskId] || '').trim();
+            if (mappedPreset)
+                return mappedPreset;
+        }
+        const legacyTaskPreset = String(task?.taskApiPreset || '').trim();
+        if (legacyTaskPreset)
+            return legacyTaskPreset;
+        return String(settings_ACU.plotApiPreset || '').trim();
+    }
+    function willPlotUseMainApiGenerateRaw_ACU(taskApiPreset = '') {
+        try {
+            const effectivePreset = String(taskApiPreset || '').trim() || String(settings_ACU.plotApiPreset || '').trim();
+            const apiPresetConfig = getApiConfigByPreset_ACU(effectivePreset) || {};
+            const effectiveApiMode = apiPresetConfig.apiMode ?? settings_ACU.apiMode;
+            const effectiveApiConfig = apiPresetConfig.apiConfig || settings_ACU.apiConfig || {};
+            return effectiveApiMode !== 'tavern' && !!effectiveApiConfig.useMainApi;
+        }
+        catch (e) {
+            return settings_ACU.apiMode !== 'tavern' && !!settings_ACU.useMainApi;
+        }
+    }
+    function sortPlotTasksForRuntime_ACU(tasks) {
+        return (Array.isArray(tasks) ? [...tasks] : [])
+            .filter(Boolean)
+            .sort((a, b) => (normalizePositiveInteger_ACU$1(a?.stage, 1) - normalizePositiveInteger_ACU$1(b?.stage, 1)) || ((a?.order ?? 0) - (b?.order ?? 0)));
+    }
+    function groupPlotTasksByStage_ACU(tasks) {
+        const stageGroups = [];
+        sortPlotTasksForRuntime_ACU(tasks).forEach((task) => {
+            const stageNo = normalizePositiveInteger_ACU$1(task?.stage, 1);
+            let currentGroup = stageGroups[stageGroups.length - 1];
+            if (!currentGroup || currentGroup.stage !== stageNo) {
+                currentGroup = { stage: stageNo, tasks: [] };
+                stageGroups.push(currentGroup);
+            }
+            currentGroup.tasks.push(task);
+        });
+        return stageGroups;
+    }
+    function getEnabledPlotTasks_ACU(plotSettings) {
+        return sortPlotTasksForRuntime_ACU(normalizePlotTasks_ACU(plotSettings)
+            .filter((task) => task && task.enabled !== false));
+    }
+    async function buildPlotSharedContext_ACU(plotSettings, userMessage, runtimeOptions = {}) {
+        const readContext = runtimeOptions.readContext;
+        const chat = getChatArray_ACU();
+        const contextTurnCount = plotSettings.contextTurnCount ?? 1;
+        let slicedContext = [];
+        let contextEndIndex = (chat?.length || 0) - 1;
+        if (contextEndIndex >= 0 && chat[contextEndIndex] && chat[contextEndIndex].is_user) {
+            if (String(chat[contextEndIndex].mes || '') === String(userMessage || '')) {
+                contextEndIndex -= 1;
+            }
+        }
+        const agentContextMessages = contextEndIndex >= 0 ? chat.slice(0, contextEndIndex + 1) : [];
+        if (contextTurnCount > 0) {
+            let aiCount = 0;
+            const extracted = [];
+            for (let i = contextEndIndex; i >= 0 && aiCount < contextTurnCount; i--) {
+                const msg = chat[i];
+                if (!msg)
+                    continue;
+                if (msg.is_user)
+                    continue;
+                if (msg._qrf_from_planning)
+                    continue;
+                let content = msg.mes;
+                const extractTags = (plotSettings.contextExtractTags || '').trim();
+                const extractRules = normalizeExtractRules_ACU(plotSettings.contextExtractRules, extractTags);
+                const excludeTags = (plotSettings.contextExcludeTags || '').trim();
+                const excludeRules = normalizeExcludeRules_ACU(plotSettings.contextExcludeRules, excludeTags);
+                if (extractTags || extractRules.length > 0 || excludeTags || excludeRules.length > 0) {
+                    content = applyContextTagFilters_ACU(content, { extractTags, extractRules, excludeTags, excludeRules });
+                }
+                extracted.unshift({ role: 'assistant', content });
+                aiCount++;
+            }
+            slicedContext = extracted;
+        }
+        const historyAnchorText = String(runtimeOptions.inputForHash ?? userMessage ?? '');
+        const historyLookupOptions = runtimeOptions.hasExistingUserMessage && historyAnchorText.trim()
+            ? {
+                beforeUserInputHash: hashUserInput_ACU(historyAnchorText),
+                beforeUserInputText: historyAnchorText,
+            }
+            : {};
+        const lastPlotContent = getPlotFromHistory_ACU(historyLookupOptions);
+        logDebug_ACU('[剧情推进] $6 上轮规划数据:', lastPlotContent ? `长度=${lastPlotContent.length}` : '(空)');
+        // 世界书内容不再在此处用整段 lastPlotContent 预计算，
+        // 而是延迟到 executeSinglePlotTask_ACU 中按任务实际 {{tag}} 注入内容按需计算。
+        let worldbookContent = '';
+        logDebug_ACU('[剧情推进] $1 世界书内容: 延迟到任务级计算');
+        let outlineTableContent = '';
+        let effectiveRecentExcludeCount = 0;
+        try {
+            if (!currentJsonTableData_ACU || typeof currentJsonTableData_ACU !== 'object') {
+                try {
+                    const merged = await mergeAllIndependentTables_ACU();
+                    if (merged && typeof merged === 'object') {
+                        _set_currentJsonTableData_ACU(merged);
+                    }
+                }
+                catch (e) {
+                    logWarn_ACU('[剧情任务] 合并表格数据失败, 剧情推进可能使用过时数据:', e);
+                }
+            }
+            const vectorConfig = getCurrentVectorMemoryConfig_ACU();
+            const customPlotColumns = Array.isArray(vectorConfig?.summaryIndexPlotInjectColumns)
+                ? vectorConfig.summaryIndexPlotInjectColumns.filter(Boolean)
+                : [];
+            const isolationKey = settings_ACU?.dataIsolationEnabled ? String(settings_ACU?.dataIsolationCode || '') : '';
+            const isCrossfireModeEnabled = globalMeta_ACU?.summaryVectorIndexModeGlobal === true
+                || settings_ACU?.summaryVectorIndexModeDefault === true;
+            const rawRecallSnapshot = getLatestSummaryVectorRecallSnapshot_ACU(currentChatFileIdentifier_ACU || undefined, isolationKey);
+            const recallSnapshot = isCrossfireModeEnabled ? rawRecallSnapshot : null;
+            const resolvedRecentExclude = resolveEffectiveRecentExcludeCount_ACU(vectorConfig);
+            const rawRecentExcludeCount = resolvedRecentExclude.count;
+            if (resolvedRecentExclude.mode === 'dynamic') {
+                logDebug_ACU(`[剧情推进] 动态固定排除表达式 ${resolvedRecentExclude.expression}：活跃 AI 轮次=${resolvedRecentExclude.activeAiRounds}，本轮排除最新 ${rawRecentExcludeCount} 条。`);
+            }
+            // 固定排除永远生效，与交火模式是否开启无关；仅当交火模式开启且已触发向量召回（存在 recallSnapshot）时，
+            // 初筛结果已排除最新 N 条，避免对召回结果二次排除。
+            effectiveRecentExcludeCount = rawRecentExcludeCount;
+            const plotExcludeRecentCount = (!recallSnapshot && effectiveRecentExcludeCount > 0)
+                ? effectiveRecentExcludeCount
+                : 0;
+            const plotExcludeRecentCodes = (plotExcludeRecentCount > 0 && currentJsonTableData_ACU && typeof currentJsonTableData_ACU === 'object')
+                ? (() => {
+                    const summaryInfo = extractAllAmCodesFromSummaryTable_ACU(currentJsonTableData_ACU);
+                    return summaryInfo.codes.length > 0
+                        ? summaryInfo.codes.slice(-plotExcludeRecentCount)
+                        : [];
+                })()
+                : [];
+            if (customPlotColumns.length > 0 && currentJsonTableData_ACU && typeof currentJsonTableData_ACU === 'object') {
+                const projected = formatSummaryRowsForPlotByColumns_ACU(currentJsonTableData_ACU, {
+                    columns: customPlotColumns,
+                    filterIndexCodes: recallSnapshot ? recallSnapshot.indexCodes : null,
+                    excludeRecentCount: plotExcludeRecentCount,
+                });
+                if (projected.success) {
+                    outlineTableContent = projected.content;
+                    logDebug_ACU(`[剧情推进] $5 使用自定义投影列(${customPlotColumns.join('、')})，行数=${projected.rowCount}`
+                        + (recallSnapshot
+                            ? `（经交火初筛 ${recallSnapshot.indexCodes.length} 个编码）`
+                            : (plotExcludeRecentCount > 0 ? `（未触发向量召回，已固定排除最新 ${plotExcludeRecentCount} 条）` : '')));
+                }
+            }
+            if (!outlineTableContent) {
+                const summaryIndexWorldbookContent = await getSummaryIndexContentForPlot_ACU(plotSettings);
+                if (typeof summaryIndexWorldbookContent === 'string' && summaryIndexWorldbookContent.trim()) {
+                    outlineTableContent = plotExcludeRecentCount > 0
+                        ? excludeRecentRowsFromSummaryIndexContent_ACU(summaryIndexWorldbookContent, {
+                            excludeRecentCount: plotExcludeRecentCount,
+                            excludeIndexCodes: plotExcludeRecentCodes,
+                        })
+                        : summaryIndexWorldbookContent;
+                    logDebug_ACU('[剧情推进] $5 使用世界书纪要索引条目内容'
+                        + (plotExcludeRecentCount > 0 ? `（未触发向量召回，已固定排除最新 ${plotExcludeRecentCount} 条）` : ''));
+                }
+                else if (currentJsonTableData_ACU && typeof currentJsonTableData_ACU === 'object') {
+                    const rawTableExcludeCount = effectiveRecentExcludeCount;
+                    const summaryIndexResult = rawTableExcludeCount > 0
+                        ? formatSummaryIndexForPlot_ACU(currentJsonTableData_ACU, { excludeRecentCount: rawTableExcludeCount })
+                        : formatSummaryIndexForPlot_ACU(currentJsonTableData_ACU);
+                    if (summaryIndexResult.success) {
+                        outlineTableContent = summaryIndexResult.content;
+                        logDebug_ACU('[剧情推进] $5 未找到世界书纪要索引条目，使用纪要表的概要和编码索引列'
+                            + (rawTableExcludeCount > 0 ? `（已固定排除最新 ${rawTableExcludeCount} 条）` : ''));
+                    }
+                    else {
+                        logDebug_ACU('[剧情推进] $5 纪要表读取失败，回退使用总体大纲表。原因:', summaryIndexResult.content);
+                        outlineTableContent = rawTableExcludeCount > 0
+                            ? formatOutlineTableForPlot_ACU(currentJsonTableData_ACU, { excludeRecentCount: rawTableExcludeCount })
+                            : formatOutlineTableForPlot_ACU(currentJsonTableData_ACU);
+                        logDebug_ACU('[剧情推进] $5 回退使用总体大纲表内容');
+                    }
+                }
+                else {
+                    outlineTableContent = '纪要索引：当前未加载到数据库数据。';
+                }
+            }
+        }
+        catch (error) {
+            logError_ACU('[剧情推进] 生成纪要索引($5)时出错:', error);
+            outlineTableContent = '{"error": "加载表格数据时发生错误"}';
+        }
+        const plotExcludeTags = (plotSettings.contextExcludeTags || '').trim();
+        const plotExcludeRules = normalizeExcludeRules_ACU(plotSettings.contextExcludeRules, plotExcludeTags);
+        const filterPlotInjectedContent = (value, placeholderKey = '') => {
+            const text = value !== undefined && value !== null ? String(value) : '';
+            if (!['$1', '$5', '$6', '$7', '$8', '$9', '$U', '$C'].includes(placeholderKey))
+                return text;
+            return applyExcludeRulesToText_ACU(text, { excludeRules: plotExcludeRules, excludeTags: plotExcludeTags });
+        };
+        const isUniqueCurrentTableName = (tableName, tableData) => {
+            const normalizedTableName = String(tableName || '').trim();
+            if (!normalizedTableName || !tableData || typeof tableData !== 'object')
+                return false;
+            return Object.values(tableData).filter((table) => (table
+                && typeof table === 'object'
+                && String(table.name || '').trim() === normalizedTableName)).length === 1;
+        };
+        const wrapWorldbookContext = (content, placeholderKey) => {
+            const filteredContent = filterPlotInjectedContent(content, placeholderKey);
+            return filteredContent ? `\n<worldbook_context>\n${filteredContent}\n</worldbook_context>\n` : '';
+        };
+        const resolveTableWorldbookContent = async (tableName, extraBaseText = '', worldbookOptions = []) => {
+            const normalizedTableName = String(tableName || '').trim();
+            const tableData = currentJsonTableData_ACU;
+            const validIdentity = isUniqueCurrentTableName(normalizedTableName, tableData);
+            if (!validIdentity) {
+                logDebug_ACU('[剧情推进][世界书] 表名占位符观测', { phase: 'table_token', tokenCount: 1, validIdentityCount: 0, candidateBookCount: 0, indexBuildCount: readContext?.tableIndexBuildCount ?? 0 });
+                return null;
+            }
+            try {
+                if (!readContext)
+                    throw new Error('StrictLorebookRead:missing_context');
+                const [index, scopedKeys] = await Promise.all([
+                    readContext.tableWorldbookIndexPromise,
+                    readContext.getTableWorldbookScopedKeys(normalizedTableName, tableData),
+                ]);
+                logDebug_ACU('[剧情推进][世界书] 表名占位符观测', {
+                    phase: 'table_token',
+                    tokenCount: 1,
+                    validIdentityCount: 1,
+                    candidateBookCount: Object.keys(index?.entriesByBook || {}).length,
+                    indexBuildCount: readContext?.tableIndexBuildCount ?? 0,
+                });
+                if (scopedKeys.size === 0)
+                    return '';
+                const content = await getWorldbookContentForPlot_ACU(plotSettings, userMessage, extraBaseText, {
+                    ...worldbookOptions,
+                    includeGeneratedEntries: true,
+                    entryScope: (entry) => scopedKeys.has(`${String(entry.bookName || '').trim()}\u0000${String(entry.uid || '').trim()}`),
+                    readContext,
+                    entriesByBook: index.entriesByBook,
+                });
+                return wrapWorldbookContext(content, '$1');
+            }
+            catch (error) {
+                if (String(error?.message || '').startsWith('StrictLorebookRead:'))
+                    throw error;
+                logWarn_ACU('[剧情推进][世界书] 表名占位符解析失败，保留原 token。', {
+                    phase: 'table_token',
+                    scope: summarizePlotRuntimeScope_ACU(capturePlotRuntimeScope_ACU()),
+                    error: summarizePlotRuntimeError_ACU(error),
+                });
+                return null;
+            }
+        };
+        const resolveTableWorldbookTokens = async (text, extraBaseText = '', worldbookOptions = []) => {
+            if (!text || !text.includes('{{'))
+                return text;
+            const resolvedByToken = new Map();
+            const tokens = [...text.matchAll(/\{\{([^{}]+)\}\}/g)];
+            for (const token of tokens) {
+                const rawToken = token[0];
+                if (resolvedByToken.has(rawToken))
+                    continue;
+                resolvedByToken.set(rawToken, await resolveTableWorldbookContent(token[1], extraBaseText, worldbookOptions));
+            }
+            return text.replace(/\{\{([^{}]+)\}\}/g, (rawToken) => resolvedByToken.get(rawToken) ?? rawToken);
+        };
+        const sanitizeHtml = (htmlString) => {
+            if (!htmlString)
+                return '';
+            return String(htmlString)
+                .replace(/<br\s*\/?>/gi, '\n')
+                .replace(/<\/?[^>]+(>|$)/g, '')
+                .replace(/&amp;/g, '&')
+                .replace(/&lt;/g, '<')
+                .replace(/&gt;/g, '>')
+                .replace(/&quot;/g, '"')
+                .replace(/&#039;/g, "'")
+                .replace(/&nbsp;/g, ' ')
+                .trim();
+        };
+        const formattedHistory = (slicedContext && Array.isArray(slicedContext) ? slicedContext : [])
+            .map(msg => `assistant："${sanitizeHtml(msg.content)}"`)
+            .join(' \n ');
+        const contextInjectionText = formattedHistory && formattedHistory.trim()
+            ? `以下是前文的故事发展（AI输出），给你用作参考：\n ${formattedHistory}`
+            : '';
+        let userInfoContent_Plot = '';
+        try {
+            userInfoContent_Plot = getPersonaDescription_ACU();
+            logDebug_ACU(`[剧情推进] $U (persona_description) 获取结果: ${userInfoContent_Plot ? '成功' : '为空'}`);
+        }
+        catch (e) {
+            logWarn_ACU('[剧情推进] 获取用户设定描述时出错:', e);
+            userInfoContent_Plot = '';
+        }
+        let charInfoContent_Plot = '';
+        try {
+            charInfoContent_Plot = getCharDescription_ACU();
+            logDebug_ACU(`[剧情推进] $C (char_description) 获取结果: ${charInfoContent_Plot ? '成功，长度=' + charInfoContent_Plot.length : '为空'}`);
+        }
+        catch (e) {
+            logWarn_ACU('[剧情推进] 获取角色描述时出错:', e);
+            charInfoContent_Plot = '';
+        }
+        const replacements = {
+            sulv1: plotSettings.rateMain,
+            sulv2: plotSettings.ratePersonal,
+            sulv3: plotSettings.rateErotic,
+            sulv4: plotSettings.rateCuckold,
+            zhaohui: plotSettings.recallCount,
+            $5: outlineTableContent,
+            $6: lastPlotContent,
+            $7: contextInjectionText,
+            $8: userMessage,
+            $9: '',
+            $U: userInfoContent_Plot,
+            $C: charInfoContent_Plot,
+        };
+        const performReplacements = (text, taskOverrides = {}) => {
+            if (!text)
+                return '';
+            let processed = text;
+            // 任务级世界书内容优先；若未提供则使用共享预计算值（当前为空）
+            const effectiveWorldbookContent = taskOverrides.$1 !== undefined
+                ? String(taskOverrides.$1)
+                : worldbookContent;
+            processed = processed.replace(/(?<!\\)\$1/g, wrapWorldbookContext(effectiveWorldbookContent, '$1'));
+            const effectiveDatabaseExcludedWorldbookContent = taskOverrides.$9 !== undefined
+                ? String(taskOverrides.$9)
+                : String(replacements.$9 || '');
+            processed = processed.replace(/(?<!\\)\$9/g, wrapWorldbookContext(effectiveDatabaseExcludedWorldbookContent, '$9'));
+            for (const key in replacements) {
+                if (key === '$9')
+                    continue;
+                const value = taskOverrides[key] !== undefined ? taskOverrides[key] : replacements[key];
+                const regex = new RegExp(escapeRegExp_ACU(key), 'g');
+                const filteredValue = filterPlotInjectedContent(value, key);
+                processed = processed.replace(regex, () => filteredValue);
+            }
+            return processed;
+        };
+        // 世界书后处理已在任务级逻辑中完成；共享阶段不再做后处理
+        const renderPlotDirectiveTemplate = async (template) => {
+            let rendered = String(template || '');
+            if (!rendered.trim())
+                return '';
+            rendered = await resolveTableWorldbookTokens(rendered);
+            rendered = await tryRenderPlotTemplateWithEjs_ACU(rendered);
+            rendered = performReplacements(rendered);
+            rendered = parseRandomTags_ACU(rendered);
+            rendered = replaceRandomVariables_ACU(rendered);
+            // [P4] {[db...]}/{[sql...]} 值替换（SQLite 模式下）
+            rendered = replaceDbSqlVariables(rendered);
+            return rendered ? rendered.trim() : '';
+        };
+        const defaultDirective = '[SYSTEM_DIRECTIVE: You are a storyteller. The following <plot> block is your absolute script for this turn. You MUST follow the <directive> within it to generate the story.]';
+        const rawFinal = getPlotPromptContentByIdFromSettings_ACU(plotSettings, 'finalSystemDirective')
+            || plotSettings.finalSystemDirective
+            || '';
+        const renderedFinal = await renderPlotDirectiveTemplate(rawFinal);
+        const finalSystemDirectiveContent = renderedFinal || defaultDirective;
+        const rawCodeInjectionDirective = typeof plotSettings.finalCodeInjectionDirective === 'string'
+            ? plotSettings.finalCodeInjectionDirective
+            : '';
+        const finalCodeInjectionDirectiveContent = await renderPlotDirectiveTemplate(rawCodeInjectionDirective);
+        let seedContentForConditional = '';
+        try {
+            seedContentForConditional = getLatestAIMessageContent_ACU();
+            logDebug_ACU('[剧情推进] 条件模板检测内容长度:', seedContentForConditional.length);
+        }
+        catch (e) {
+            logWarn_ACU('[剧情推进] 准备条件模板检测内容时出错:', e);
+        }
+        return {
+            plotSettings,
+            userMessage,
+            lastPlotContent,
+            performReplacements,
+            resolveTableWorldbookTokens,
+            finalSystemDirectiveContent,
+            finalCodeInjectionDirectiveContent,
+            seedContentForConditional,
+            recentContextMessages: Array.isArray(agentContextMessages) ? agentContextMessages : [],
+            allTablesJson: currentJsonTableData_ACU,
+            recentFixedExcludeCount: effectiveRecentExcludeCount,
+        };
+    }
+    async function renderPlotTaskMessages_ACU(task, sharedContext, runtimeOptions = {}) {
+        const promptGroup = JSON.parse(JSON.stringify(task?.promptGroup || []));
+        const messagesToUse = Array.isArray(promptGroup) ? promptGroup : [];
+        const historyTagMap = runtimeOptions.historyTagMap instanceof Map
+            ? runtimeOptions.historyTagMap
+            : buildPlotTagMapFromText_ACU(sharedContext.lastPlotContent, null);
+        const relayTagMap = runtimeOptions.relayTagMap instanceof Map ? runtimeOptions.relayTagMap : new Map();
+        // 构建 $1 的任务级覆盖值（任务级世界书内容）
+        const replacementOverrides = {};
+        if (sharedContext.taskWorldbookContent !== undefined) {
+            replacementOverrides.$1 = sharedContext.taskWorldbookContent;
+        }
+        if (sharedContext.taskWorldbookDatabaseExcludedContent !== undefined) {
+            replacementOverrides.$9 = sharedContext.taskWorldbookDatabaseExcludedContent;
+        }
+        for (const seg of messagesToUse) {
+            if (!seg || typeof seg.content !== 'string')
+                continue;
+            let c = seg.content;
+            if (typeof sharedContext.resolveTaskTableWorldbookTokens === 'function') {
+                c = await sharedContext.resolveTaskTableWorldbookTokens(c);
+            }
+            c = await tryRenderPlotTemplateWithEjs_ACU(c);
+            c = sharedContext.performReplacements(c, replacementOverrides);
+            c = replacePlotTagPlaceholders_ACU(c, relayTagMap, historyTagMap);
+            c = renderPlotTaskContentWithIsolatedVariables_ACU(c, sharedContext);
+            seg.__renderedContent = c;
+        }
+        return messagesToUse
+            .filter(seg => seg && typeof seg.__renderedContent === 'string' && seg.__renderedContent.trim().length > 0)
+            .map(seg => ({ role: getNormalizedPlotMessageRole_ACU(seg.role), content: seg.__renderedContent }));
+    }
+    function getPlotPromptGroupForWorldbookTrigger_ACU(promptGroup) {
+        const tableNameCounts = new Map();
+        for (const table of Object.values(currentJsonTableData_ACU || {})) {
+            const tableName = String(table?.name || '').trim();
+            if (tableName)
+                tableNameCounts.set(tableName, (tableNameCounts.get(tableName) || 0) + 1);
+        }
+        const uniqueTableNames = new Set([...tableNameCounts]
+            .filter(([, count]) => count === 1)
+            .map(([tableName]) => tableName));
+        if (uniqueTableNames.size === 0)
+            return Array.isArray(promptGroup) ? promptGroup : [];
+        return (Array.isArray(promptGroup) ? promptGroup : []).map(segment => {
+            if (!segment || typeof segment.content !== 'string')
+                return segment;
+            return {
+                ...segment,
+                content: segment.content.replace(/\{\{([^{}]+)\}\}/g, (token, tableName) => (uniqueTableNames.has(String(tableName || '').trim()) ? '' : token)),
+            };
+        });
+    }
+    async function executeSinglePlotTask_ACU(task, sharedContext, runtimeOptions = {}) {
+        const normalizedTask = normalizePlotTask_ACU(task, { index: task?.order ?? 0, fallbackTask: task || null });
+        const taskLabel = normalizedTask.name || normalizedTask.id || '未命名任务';
+        const taskStage = normalizePositiveInteger_ACU$1(normalizedTask.stage, 1);
+        const maxRetries = normalizePositiveInteger_ACU$1(normalizedTask.maxRetries, sharedContext?.plotSettings?.loopSettings?.maxRetries ?? DEFAULT_PLOT_SETTINGS_ACU.loopSettings?.maxRetries ?? 3);
+        const minLength = normalizeNonNegativeInteger_ACU$1(normalizedTask.minLength, 0);
+        const shouldDirectRecall = sharedContext?.plotSettings?.directRecallWhenBelowThreshold === true
+            && (String(normalizedTask.extractTags || '').toLowerCase().includes('recall')
+                || String(normalizedTask.extractInjectTags || '').toLowerCase().includes('recall'));
+        if (shouldDirectRecall) {
+            const summaryInfo = extractAllAmCodesFromSummaryTable_ACU(sharedContext.allTablesJson);
+            const recallCount = normalizePositiveInteger_ACU$1(sharedContext?.plotSettings?.recallCount, 20);
+            const recentExcludeCount = Math.max(0, Math.floor(Number(sharedContext.recentFixedExcludeCount) || 0));
+            const directRecallThreshold = recallCount + recentExcludeCount;
+            if (summaryInfo.totalCount <= directRecallThreshold) {
+                const excludedCount = Math.min(recentExcludeCount, summaryInfo.codes.length);
+                const directCodes = excludedCount > 0
+                    ? summaryInfo.codes.slice(0, Math.max(0, summaryInfo.codes.length - excludedCount))
+                    : summaryInfo.codes;
+                const thresholdLabel = recentExcludeCount > 0
+                    ? `zhaohui(${recallCount}) + 固定排除(${recentExcludeCount}) = ${directRecallThreshold}`
+                    : `zhaohui(${recallCount})`;
+                logDebug_ACU(`[剧情推进] [阶段:${taskStage}] [任务:${taskLabel}] 当前纪要条数(${summaryInfo.totalCount}) <= ${thresholdLabel}，命中本地直出规则，跳过 AI 请求`
+                    + (excludedCount > 0 ? `（已固定排除最新 ${excludedCount} 条，输出剩余 ${directCodes.length} 条编码）。` : '。'));
+                const rawResponse = excludedCount > 0
+                    ? buildDirectRecallTaskResponse_ACU(directCodes, normalizedTask, {
+                        totalCount: summaryInfo.totalCount,
+                        excludedCount,
+                    })
+                    : buildDirectRecallTaskResponse_ACU(directCodes, normalizedTask);
+                const { tagNames, extractedTags, injectedFragments, injectOnlyTags, injectOnlyFragments, injectOnlyTagNames } = extractPlotTagsFromResponse_ACU(rawResponse, normalizedTask.extractTags, normalizedTask.extractInjectTags);
+                return {
+                    taskId: normalizedTask.id,
+                    taskName: taskLabel,
+                    success: true,
+                    rawResponse,
+                    extractedTags,
+                    injectedFragments,
+                    injectOnlyTags,
+                    injectOnlyFragments,
+                    injectOnlyTagNames,
+                    error: null,
+                    stage: taskStage,
+                    order: normalizedTask.order ?? 0,
+                };
+            }
+        }
+        // 任务级世界书计算：基于当前任务实际使用的 {{tag}} 注入内容 + 本轮上下文触发，
+        // 而不是固定使用整段上一轮剧情内容。
+        // 标签来源与 renderPlotTaskMessages_ACU 一致：
+        // - 若本轮已完成任务产出目标标签：优先用本轮 relayTagMap
+        // - 否则回退到 historyTagMap / lastPlotContent（上一轮历史）
+        let taskWorldbookContent = '';
+        let taskWorldbookDatabaseExcludedContent = '';
+        let resolveTaskTableWorldbookTokens;
+        try {
+            const taskPlotContent = String(sharedContext.lastPlotContent || '');
+            const effectiveRelayTagMap = runtimeOptions.relayTagMap instanceof Map
+                ? runtimeOptions.relayTagMap
+                : undefined;
+            // 从任务 prompt 中提取 {{tag}}，按实际标签来源取对应内容，构造触发文本
+            const triggerPromptGroup = getPlotPromptGroupForWorldbookTrigger_ACU(normalizedTask.promptGroup);
+            const worldbookTriggerText = buildTaskWorldbookTriggerText_ACU(triggerPromptGroup, taskPlotContent, effectiveRelayTagMap, runtimeOptions.historyTagMap);
+            if (worldbookTriggerText) {
+                logDebug_ACU(`[剧情推进] [任务:${taskLabel}] 基于 {{tag}} 注入内容构造世界书触发文本，长度: ${worldbookTriggerText.length}`);
+            }
+            else {
+                logDebug_ACU(`[剧情推进] [任务:${taskLabel}] 无 {{tag}} 注入内容，世界书仅基于本轮上下文触发`);
+            }
+            const forceNormalWorldbook = sharedContext.forceNormalWorldbook === true;
+            const usesAgentWorldbook = !forceNormalWorldbook && shouldUseAgentWorldbookForPlotTask_ACU(normalizedTask, sharedContext.agentDecision);
+            const taskAgentGreenlights = usesAgentWorldbook
+                ? (sharedContext.agentDecision?.plotGreenlights?.[String(normalizedTask.id || '').trim()] || [])
+                : [];
+            const taskPromptGroup = Array.isArray(normalizedTask.promptGroup) ? normalizedTask.promptGroup : [];
+            const needsDatabaseExcludedWorldbook = taskPromptGroup.some((segment) => /(?<!\\)\$9/.test(String(segment?.content || '')));
+            const taskWorldbookOptions = {
+                agentMode: usesAgentWorldbook && !forceNormalWorldbook ? 'agent-controlled' : 'normal',
+                agentGreenlights: taskAgentGreenlights,
+                readContext: sharedContext.worldbookReadContext,
+            };
+            const worldbookContents = await Promise.all([
+                getWorldbookContentForPlot_ACU(sharedContext.plotSettings, sharedContext.userMessage, worldbookTriggerText, taskWorldbookOptions),
+                needsDatabaseExcludedWorldbook
+                    ? getWorldbookContentForPlot_ACU(sharedContext.plotSettings, sharedContext.userMessage, worldbookTriggerText, {
+                        ...taskWorldbookOptions,
+                        excludeEntry: isDatabaseGeneratedLorebookEntry_ACU,
+                    })
+                    : Promise.resolve(''),
+            ]);
+            [taskWorldbookContent, taskWorldbookDatabaseExcludedContent] = worldbookContents;
+            if (taskWorldbookContent) {
+                // 对任务级世界书内容执行与共享管线相同的后处理
+                taskWorldbookContent = await tryRenderPlotTemplateWithEjs_ACU(taskWorldbookContent);
+                taskWorldbookContent = parseRandomTags_ACU(taskWorldbookContent);
+                taskWorldbookContent = replaceRandomVariables_ACU(taskWorldbookContent);
+                taskWorldbookContent = replaceDbSqlVariables(taskWorldbookContent);
+                logDebug_ACU(`[剧情推进] [任务:${taskLabel}] 任务级世界书内容长度: ${taskWorldbookContent.length}`);
+            }
+            if (taskWorldbookDatabaseExcludedContent) {
+                taskWorldbookDatabaseExcludedContent = await tryRenderPlotTemplateWithEjs_ACU(taskWorldbookDatabaseExcludedContent);
+                taskWorldbookDatabaseExcludedContent = parseRandomTags_ACU(taskWorldbookDatabaseExcludedContent);
+                taskWorldbookDatabaseExcludedContent = replaceRandomVariables_ACU(taskWorldbookDatabaseExcludedContent);
+                taskWorldbookDatabaseExcludedContent = replaceDbSqlVariables(taskWorldbookDatabaseExcludedContent);
+            }
+            resolveTaskTableWorldbookTokens = (text) => sharedContext.resolveTableWorldbookTokens(text, worldbookTriggerText, taskWorldbookOptions);
+        }
+        catch (wbError) {
+            if (wbError?.message === 'TaskAbortedByUser' || wbError?.name === 'AbortError' || String(wbError?.message || '').toLowerCase().includes('aborted')) {
+                throw wbError;
+            }
+            logWarn_ACU(`[剧情推进] [任务:${taskLabel}] 严格世界书读取失败，已阻断 AI 调用。`, {
+                phase: 'strict_worldbook_read',
+                runId: sharedContext.worldbookReadContext?.runId || '',
+                error: summarizeStrictLorebookReadError_ACU(wbError) || summarizePlotRuntimeError_ACU(wbError),
+            });
+            return {
+                taskId: normalizedTask.id,
+                taskName: taskLabel,
+                success: false,
+                rawResponse: '',
+                extractedTags: {},
+                injectedFragments: [],
+                error: '必需世界书读取失败，已阻断任务 AI 调用。',
+                stage: taskStage,
+                order: normalizedTask.order ?? 0,
+            };
+        }
+        // 构建任务级共享上下文：覆盖 $1/$9 替换值，并在 EJS 前解析表名占位符。
+        const taskSharedContext = {
+            ...sharedContext,
+            taskWorldbookContent,
+            taskWorldbookDatabaseExcludedContent,
+            resolveTaskTableWorldbookTokens,
+        };
+        try {
+            checkPlotAbortRequested_ACU();
+            const messages = await renderPlotTaskMessages_ACU(normalizedTask, taskSharedContext, runtimeOptions);
+            checkPlotAbortRequested_ACU();
+            if (!messages.length) {
+                return {
+                    taskId: normalizedTask.id,
+                    taskName: taskLabel,
+                    success: false,
+                    rawResponse: '',
+                    extractedTags: {},
+                    injectedFragments: [],
+                    error: '任务未生成任何有效提示词消息。',
+                    stage: taskStage,
+                    order: normalizedTask.order ?? 0,
+                };
+            }
+            let rawResponse = '';
+            let lastErrorMessage = '';
+            for (let attemptIndex = 0; attemptIndex < maxRetries; attemptIndex++) {
+                checkPlotAbortRequested_ACU();
+                const effectivePlotApiPreset = resolvePlotTaskApiPreset_ACU(normalizedTask);
+                if (willPlotUseMainApiGenerateRaw_ACU(effectivePlotApiPreset)) {
+                    planningGuard_ACU.ignoreNextGenerationEndedCount++;
+                }
+                let tempMessage = null;
+                let apiError = null;
+                try {
+                    logDebug_ACU(`[剧情推进] [阶段:${taskStage}] [任务:${taskLabel}] 使用任务级API预设: ${effectivePlotApiPreset || '当前配置'}`);
+                    tempMessage = await callApiWithPlotPreset_ACU(messages, effectivePlotApiPreset, abortController_ACU?.signal || null);
+                }
+                catch (apiCallError) {
+                    if (apiCallError?.name === 'AbortError' || String(apiCallError?.message || '').toLowerCase().includes('aborted')) {
+                        throw apiCallError;
+                    }
+                    apiError = apiCallError;
+                    lastErrorMessage = apiCallError?.message || 'API调用失败';
+                    logWarn_ACU(`[剧情推进] [阶段:${taskStage}] [任务:${taskLabel}] 第 ${attemptIndex + 1} 次API调用失败:`, lastErrorMessage);
+                }
+                checkPlotAbortRequested_ACU();
+                if (!apiError && tempMessage) {
+                    if (minLength <= 0 || tempMessage.length >= minLength) {
+                        rawResponse = tempMessage;
+                        logDebug_ACU(`[剧情推进] [阶段:${taskStage}] [任务:${taskLabel}] 在第 ${attemptIndex + 1} 次尝试中成功完成。`);
+                        break;
+                    }
+                    lastErrorMessage = `回复长度不足（${tempMessage.length}/${minLength}）`;
+                    logWarn_ACU(`[剧情推进] [阶段:${taskStage}] [任务:${taskLabel}] 第 ${attemptIndex + 1} 次回复过短: ${tempMessage.length}/${minLength}`);
+                }
+                if (attemptIndex < maxRetries - 1) {
+                    // 可被 abort 信号中断的等待，避免用户点中止后还要等 5 秒
+                    await abortableDelay(5000, abortController_ACU?.signal);
+                }
+            }
+            if (!rawResponse) {
+                return {
+                    taskId: normalizedTask.id,
+                    taskName: taskLabel,
+                    success: false,
+                    rawResponse: '',
+                    extractedTags: {},
+                    injectedFragments: [],
+                    error: lastErrorMessage || '任务在最大重试次数后仍未返回有效结果。',
+                    stage: taskStage,
+                    order: normalizedTask.order ?? 0,
+                };
+            }
+            const { tagNames, extractedTags, injectedFragments, injectOnlyTags, injectOnlyFragments, injectOnlyTagNames } = extractPlotTagsFromResponse_ACU(rawResponse, normalizedTask.extractTags, normalizedTask.extractInjectTags);
+            if (tagNames.length > 0 && Object.keys(extractedTags).length > 0) {
+                logDebug_ACU(`[剧情推进] [阶段:${taskStage}] [任务:${taskLabel}] 成功摘取标签: ${Object.keys(extractedTags).join(', ')}`);
+            }
+            return {
+                taskId: normalizedTask.id,
+                taskName: taskLabel,
+                success: true,
+                rawResponse,
+                extractedTags,
+                injectedFragments,
+                injectOnlyTags,
+                injectOnlyFragments,
+                injectOnlyTagNames,
+                error: null,
+                stage: taskStage,
+                order: normalizedTask.order ?? 0,
+            };
+        }
+        catch (error) {
+            if (error?.message === 'TaskAbortedByUser' || error?.name === 'AbortError' || String(error?.message || '').toLowerCase().includes('aborted')) {
+                throw error;
+            }
+            if (isStrictLorebookReadError_ACU(error) || String(error?.message || '').startsWith('StrictLorebookRead:')) {
+                logWarn_ACU(`[剧情推进] [任务:${taskLabel}] 严格世界书读取失败，已阻断 AI 调用。`, {
+                    phase: 'strict_worldbook_read',
+                    runId: sharedContext.worldbookReadContext?.runId || '',
+                    error: summarizeStrictLorebookReadError_ACU(error) || summarizePlotRuntimeError_ACU(error),
+                });
+                return {
+                    taskId: normalizedTask.id, taskName: taskLabel, success: false, rawResponse: '',
+                    extractedTags: {}, injectedFragments: [], error: '必需世界书读取失败，已阻断任务 AI 调用。',
+                    stage: taskStage, order: normalizedTask.order ?? 0,
+                };
+            }
+            logError_ACU(`[剧情推进] [阶段:${taskStage}] [任务:${taskLabel}] 执行失败:`, error);
+            return {
+                taskId: normalizedTask.id,
+                taskName: taskLabel,
+                success: false,
+                rawResponse: '',
+                extractedTags: {},
+                injectedFragments: [],
+                error: error?.message || '任务执行失败。',
+                stage: taskStage,
+                order: normalizedTask.order ?? 0,
+            };
+        }
+    }
+    async function runPlotTasksRuntime_ACU(plotSettings, userMessage, runtimeOptions = {}) {
+        const { inputForHash = userMessage, hasExistingUserMessage = false } = runtimeOptions;
+        // ── P4-T4.1: 入口 flush 上一轮残留 pending ──
+        // 下一轮开始意味着用户已发送新消息，上一轮目标用户消息必然已在 chat 中，
+        // 因此这里只做一次同步查找 + 写入 + 提交，不起定时器。
+        // flush 失败不阻断本轮推进（T4.2）。
+        if (tempPlotToSave_ACU) {
+            try {
+                const flushOutcome = await flushPlotPendingSave_ACU();
+                if (flushOutcome?.status === 'committed') {
+                    logDebug_ACU(`[剧情推进] [Plot] flush 补写上一轮残留 pending 成功（目标索引 ${flushOutcome.targetIndex}）`);
+                }
+                else if (flushOutcome?.status === 'failed') {
+                    logWarn_ACU('[剧情推进] [Plot] flush 补写上一轮残留 pending 失败，将在本轮结束后再次重试:', flushOutcome.reason);
+                }
+                else if (flushOutcome?.status === 'superseded') {
+                    logWarn_ACU(`[剧情推进] [Plot] flush 放弃残留 pending（原因: ${flushOutcome.reason}）`);
+                }
+            }
+            catch (error) {
+                logWarn_ACU('[剧情推进] [Plot] flush 补写上一轮残留 pending 时发生异常，跳过:', error);
+            }
+        }
+        const worldbookReadContext = createPlotWorldbookReadContext_ACU({
+            resolveCharacterLorebookNames: () => resolveCharacterLorebookNamesStable_ACU(),
+            // 表名占位符候选作用域：与剧情世界书实际来源一致（manual 选择或角色绑定），
+            // 避免为解析 {{表名}} 隐式枚举全部世界书。
+            resolveTableCandidates: async () => {
+                const plotCfg = plotSettings?.plotWorldbookConfig;
+                const worldbookSource = plotCfg?.source || plotSettings?.worldbookSource || 'character';
+                if (worldbookSource === 'manual') {
+                    return Array.isArray(plotCfg?.manualSelection) ? plotCfg.manualSelection : (plotSettings?.selectedWorldbooks || []);
+                }
+                return resolveCharacterLorebookNamesStable_ACU();
+            },
+            signal: abortController_ACU?.signal,
+        });
+        try {
+            _set_pendingFinalGenerationGreenlights_ACU([]);
+            const clearGreenlightsOutcome = await clearFinalGenerationGreenlights_ACU(worldbookReadContext);
+            if (clearGreenlightsOutcome.status === 'failed') {
+                // 直接把安全摘要对象作为 cause，避免二次压缩为 {category, phase} 丢失 subphase/strict 字段。
+                // category='aborted' 由 plot-entry 恢复为取消语义；其余错误失败关闭。
+                const cause = clearGreenlightsOutcome.error || { category: 'unknown', phase: 'clear_final_generation_greenlights' };
+                throw new PlotStageError_ACU('clear_final_generation_greenlights', 'worldbook preflight failed', cause);
+            }
+            if (clearGreenlightsOutcome.status === 'isolated_stale' && clearGreenlightsOutcome.staleBookNames.length > 0) {
+                logWarn_ACU('[剧情推进] 部分世界书已失效（可能被删除/改名），已隔离，其余世界书继续工作。', {
+                    phase: 'clear_final_generation_greenlights',
+                    staleBookNames: clearGreenlightsOutcome.staleBookNames,
+                });
+            }
+            ensurePlotTasksCompat_ACU(plotSettings, { syncLegacy: true });
+            let enabledTasks = getEnabledPlotTasks_ACU(plotSettings);
+            if (!enabledTasks.length) {
+                logWarn_ACU('[剧情推进] 当前没有可执行的启用任务。');
+                return {
+                    finalMessage: null,
+                    successfulResults: [],
+                    failedResults: [],
+                    aggregatedTags: new Map(),
+                    enabledTaskCount: 0,
+                };
+            }
+            const sharedContext = await buildPlotSharedContext_ACU(plotSettings, userMessage, {
+                inputForHash,
+                hasExistingUserMessage,
+                readContext: worldbookReadContext,
+            });
+            sharedContext.worldbookReadContext = worldbookReadContext;
+            checkPlotAbortRequested_ACU();
+            const agentAvailability = await resolveAgentWorldbookFilterAvailability_ACU(worldbookReadContext);
+            const agentWorldbookControl = agentAvailability.available ? agentAvailability.control : null;
+            const effectivePlotSettings = agentWorldbookControl
+                ? { ...plotSettings, agentWorldbookControl }
+                : plotSettings;
+            sharedContext.plotSettings = effectivePlotSettings;
+            sharedContext.agentWorldbookAvailability = agentAvailability;
+            if (agentWorldbookControl)
+                sharedContext.agentWorldbookControl = agentWorldbookControl;
+            const agentExecutionMode = agentWorldbookControl?.agentPlotExecutionMode === 'concurrent'
+                ? 'concurrent'
+                : 'sequential';
+            let agentDecisionPromise = null;
+            async function applyAgentFinalGreenlights_ACU(agentDecision) {
+                const finalGenerationGreenlights = agentDecision.active === true && Array.isArray(agentDecision.finalGenerationGreenlights)
+                    ? agentDecision.finalGenerationGreenlights
+                    : [];
+                _set_pendingFinalGenerationGreenlights_ACU(finalGenerationGreenlights);
+                if (agentDecision.active === true) {
+                    await writeFinalGenerationGreenlights_ACU(finalGenerationGreenlights);
+                }
+            }
+            if (agentWorldbookControl && agentExecutionMode === 'concurrent') {
+                sharedContext.forceNormalWorldbook = true;
+                agentDecisionPromise = runAgentDecisionForPlot_ACU({
+                    plotSettings: effectivePlotSettings,
+                    agentWorldbookControl,
+                    userMessage,
+                    sharedContext,
+                    enabledTasks,
+                    requireTaskPlan: false,
+                });
+            }
+            else if (agentWorldbookControl) {
+                const agentDecision = await runAgentDecisionForPlot_ACU({
+                    plotSettings: effectivePlotSettings,
+                    agentWorldbookControl,
+                    userMessage,
+                    sharedContext,
+                    enabledTasks,
+                });
+                sharedContext.agentDecision = agentDecision;
+                await applyAgentFinalGreenlights_ACU(agentDecision);
+                if (agentDecision.active === true) {
+                    enabledTasks = Array.isArray(agentDecision.effectiveTasks) ? agentDecision.effectiveTasks : [];
+                }
+            }
+            if (!enabledTasks.length) {
+                logDebug_ACU('[剧情推进] Agent 决策本轮不执行任何推进任务。');
+                return {
+                    finalMessage: null,
+                    successfulResults: [],
+                    failedResults: [],
+                    aggregatedTags: new Map(),
+                    enabledTaskCount: 0,
+                };
+            }
+            const stageGroups = groupPlotTasksByStage_ACU(enabledTasks);
+            const historyTagMap = buildPlotTagMapFromText_ACU(sharedContext.lastPlotContent || '', null);
+            // 构建历史检索选项，供任务级历史回溯使用
+            const historyAnchorText = String(inputForHash ?? userMessage ?? '');
+            const historyLookupOptions = hasExistingUserMessage && historyAnchorText.trim()
+                ? {
+                    beforeUserInputHash: hashUserInput_ACU(historyAnchorText),
+                    beforeUserInputText: historyAnchorText,
+                }
+                : {};
+            const successfulResults = [];
+            const failedResults = [];
+            let aggregatedTags = new Map();
+            let completedSuccessfulResults = [];
+            let aggregatedInjectOnlyTagNames = new Set();
+            for (let stageIndex = 0; stageIndex < stageGroups.length; stageIndex++) {
+                const stageGroup = stageGroups[stageIndex];
+                let stageEffectivePreset = String(settings_ACU.plotApiPreset || '').trim();
+                for (const stageTask of stageGroup.tasks) {
+                    const taskId = String(stageTask?.id || '').trim();
+                    const mappedPreset = taskId ? String(getPlotTaskApiPresetOverrides_ACU$1()[taskId] || '').trim() : '';
+                    const legacyTaskPreset = String(stageTask?.taskApiPreset || '').trim();
+                    const explicitTaskPreset = mappedPreset || legacyTaskPreset;
+                    if (explicitTaskPreset) {
+                        stageEffectivePreset = explicitTaskPreset;
+                        break;
+                    }
+                }
+                logDebug_ACU(`[剧情推进] 阶段 ${stageGroup.stage} 开始执行，任务级API预设将按各任务独立决议。`);
+                const stageRelayTagMap = new Map(aggregatedTags);
+                const stageResults = await Promise.all(stageGroup.tasks.map((task) => {
+                    const stageTask = stageEffectivePreset
+                        ? { ...task, taskApiPreset: stageEffectivePreset }
+                        : task;
+                    return executeSinglePlotTask_ACU(stageTask, sharedContext, {
+                        relayTagMap: stageRelayTagMap,
+                        historyTagMap,
+                        historyLookupOptions,
+                    });
+                }));
+                checkPlotAbortRequested_ACU();
+                const stageSuccessfulResults = stageResults.filter((result) => result?.success);
+                const stageFailedResults = stageResults.filter((result) => result && !result.success);
+                successfulResults.push(...stageSuccessfulResults);
+                failedResults.push(...stageFailedResults);
+                completedSuccessfulResults = [...successfulResults];
+                if (stageFailedResults.length > 0) {
+                    stageFailedResults.forEach((result) => {
+                        logWarn_ACU(`[剧情推进] [阶段:${result.stage ?? stageGroup.stage}] [任务:${result.taskName || result.taskId || '未命名任务'}] 未产出有效结果: ${result.error || '未知错误'}`);
+                    });
+                    const failedTaskNames = stageFailedResults.map((result) => result.taskName || result.taskId || '未命名任务').join('、');
+                    if (agentDecisionPromise) {
+                        await agentDecisionPromise;
+                    }
+                    return {
+                        finalMessage: null,
+                        successfulResults,
+                        failedResults,
+                        aggregatedTags,
+                        enabledTaskCount: enabledTasks.length,
+                        abortedByStageFailure: true,
+                        failedStage: stageGroup.stage,
+                        errorMessage: `剧情任务阶段 ${stageGroup.stage} 执行失败（${failedTaskNames}），后续阶段已停止。`,
+                    };
+                }
+                const { aggregated: stageAggregated, injectOnlyTagNames: stageInjectOnly } = aggregatePlotTaskTags_ACU(completedSuccessfulResults);
+                aggregatedTags = stageAggregated;
+                stageInjectOnly.forEach((name) => aggregatedInjectOnlyTagNames.add(name));
+                logDebug_ACU(`[剧情推进] 阶段 ${stageGroup.stage} 已完成，成功任务数: ${stageSuccessfulResults.length}`);
+            }
+            if (!successfulResults.length) {
+                if (agentDecisionPromise) {
+                    await agentDecisionPromise;
+                }
+                return {
+                    finalMessage: null,
+                    successfulResults,
+                    failedResults,
+                    aggregatedTags: new Map(),
+                    enabledTaskCount: enabledTasks.length,
+                };
+            }
+            if (agentDecisionPromise) {
+                const agentDecision = await agentDecisionPromise;
+                checkPlotAbortRequested_ACU();
+                await applyAgentFinalGreenlights_ACU(agentDecision);
+            }
+            const finalMessage = sharedContext.finalCodeInjectionDirectiveContent
+                ? buildFinalPlotInjectionMessage_ACU(sharedContext.finalSystemDirectiveContent, successfulResults, aggregatedTags, aggregatedInjectOnlyTagNames, sharedContext.finalCodeInjectionDirectiveContent)
+                : buildFinalPlotInjectionMessage_ACU(sharedContext.finalSystemDirectiveContent, successfulResults, aggregatedTags, aggregatedInjectOnlyTagNames);
+            const saveContent = buildPlotSaveContentFromTaskResults_ACU(successfulResults);
+            const userInputHash = hashUserInput_ACU(inputForHash);
+            const finalMessageHash = hashUserInput_ACU(finalMessage);
+            const roundId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+            const chatId = currentChatFileIdentifier_ACU || '';
+            _set_tempPlotToSave_ACU({
+                content: saveContent,
+                userInputHash,
+                userInputText: inputForHash,
+                finalMessageHash,
+                roundId,
+                taskResults: successfulResults,
+                // P1-T1.1: 绑定当前聊天标识，供 flush/延迟路径跨聊天校验
+                chatId,
+            });
+            // 对象引用仅用于识别旧延迟回调是否被新 pending 取代；roundId 才是消息持久化身份。
+            logDebug_ACU('[剧情推进] [Plot] 已暂存plot数据，roundId:', roundId, '，用户输入哈希:', userInputHash, '，原始文本长度:', inputForHash?.length || 0);
+            const saveOutcome = await savePlotToLatestMessage_ACU(true);
+            if (saveOutcome?.status === 'committed') {
+                logDebug_ACU(`[剧情推进] [Plot] 已写入并提交到目标消息索引 ${saveOutcome.targetIndex}`);
+            }
+            else if (saveOutcome?.status === 'deferred') {
+                logDebug_ACU('[剧情推进] [Plot] 目标消息尚未出现，已转入延迟提交，不阻塞本轮推进');
+            }
+            else if (saveOutcome?.status === 'failed') {
+                logWarn_ACU(`[剧情推进] [Plot] 本轮 Plot 提交失败（${saveOutcome.reason}），pending 已保留待重试`);
+            }
+            else if (saveOutcome?.status === 'superseded') {
+                logWarn_ACU(`[剧情推进] [Plot] 本轮 Plot 被取代（${saveOutcome.reason}），未写入`);
+            }
+            return {
+                finalMessage,
+                successfulResults,
+                failedResults,
+                aggregatedTags,
+                enabledTaskCount: enabledTasks.length,
+            };
+        }
+        finally {
+            worldbookReadContext.dispose();
+        }
+    }
+    // ═══ 世界书内容获取 ═══
+    async function resolveCharacterLorebookNamesStable_ACU() {
+        const initialScope = capturePlotRuntimeScope_ACU();
+        const readOnce = async (attempt) => {
+            checkPlotAbortRequested_ACU();
+            const beforeScope = capturePlotRuntimeScope_ACU();
+            if (initialScope.reliable && !isSamePlotRuntimeScope_ACU(initialScope, beforeScope)) {
+                logWarn_ACU('[剧情推进][世界书] 角色绑定解析取消：读取前作用域已变化。', {
+                    phase: 'resolve_character',
+                    attempt,
+                    initialScope: summarizePlotRuntimeScope_ACU(initialScope),
+                    currentScope: summarizePlotRuntimeScope_ACU(beforeScope),
+                });
+                throw new CharacterLorebookScopeChangedError_ACU();
+            }
+            const charLorebooks = await getCurrentCharacterWorldbookBinding_ACU();
+            const afterScope = capturePlotRuntimeScope_ACU();
+            if (initialScope.reliable && !isSamePlotRuntimeScope_ACU(initialScope, afterScope)) {
+                logWarn_ACU('[剧情推进][世界书] 角色绑定解析取消：读取后作用域已变化。', {
+                    phase: 'resolve_character',
+                    attempt,
+                    initialScope: summarizePlotRuntimeScope_ACU(initialScope),
+                    currentScope: summarizePlotRuntimeScope_ACU(afterScope),
+                });
+                throw new CharacterLorebookScopeChangedError_ACU();
+            }
+            return charLorebooks.orderedNames;
+        };
+        try {
+            const names = await readOnce(1);
+            return names;
+        }
+        catch (error) {
+            if (!isTransientLorebookNotFoundError_ACU(error))
+                throw error;
+            if (!initialScope.reliable) {
+                logWarn_ACU('[剧情推进][世界书] 角色绑定首次读取失败：作用域不可靠，已禁用重试。', {
+                    phase: 'resolve_character',
+                    attempt: 1,
+                    scope: summarizePlotRuntimeScope_ACU(initialScope),
+                    error: summarizePlotRuntimeError_ACU(error),
+                });
+                throw error;
+            }
+            await abortableDelay(CHARACTER_LOREBOOK_RETRY_DELAY_MS_ACU, abortController_ACU?.signal);
+            checkPlotAbortRequested_ACU();
+            const retryScope = capturePlotRuntimeScope_ACU();
+            if (!isSamePlotRuntimeScope_ACU(initialScope, retryScope)) {
+                logWarn_ACU('[剧情推进][世界书] 角色绑定重试取消：等待期间作用域已变化。', {
+                    phase: 'resolve_character',
+                    attempt: 1,
+                    initialScope: summarizePlotRuntimeScope_ACU(initialScope),
+                    currentScope: summarizePlotRuntimeScope_ACU(retryScope),
+                });
+                throw new CharacterLorebookScopeChangedError_ACU();
+            }
+            try {
+                const names = await readOnce(2);
+                logDebug_ACU('[剧情推进][世界书] 角色绑定世界书在第 2 次读取后恢复。');
+                return names;
+            }
+            catch (retryError) {
+                logWarn_ACU('[剧情推进][世界书] 角色绑定世界书读取失败，已达到重试上限。', {
+                    phase: 'resolve_character',
+                    attempt: 2,
+                    scope: summarizePlotRuntimeScope_ACU(capturePlotRuntimeScope_ACU()),
+                    error: summarizePlotRuntimeError_ACU(retryError),
+                });
+                throw retryError;
+            }
+        }
+    }
+    /** 获取剧情推进功能的世界书内容（默认开启，无需检查 worldbookEnabled） */
+    async function getWorldbookContentForPlot_ACU(apiSettings, userMessage, extraBaseText = '', options = []) {
+        if (!apiSettings) {
+            logWarn_ACU('[剧情推进] apiSettings 为空，无法获取世界书');
+            return '';
+        }
+        logDebug_ACU('[剧情推进] Starting to get combined worldbook content with shared placeholder pipeline...');
+        try {
+            let bookNames = [];
+            const plotCfg = (apiSettings && apiSettings.plotWorldbookConfig) ? apiSettings.plotWorldbookConfig : null;
+            const worldbookSource = plotCfg?.source || apiSettings.worldbookSource || 'character';
+            const worldbookOptions = normalizePlotWorldbookContentOptions_ACU(options);
+            logDebug_ACU('[剧情推进] 世界书来源模式:', worldbookSource);
+            if (worldbookSource === 'manual') {
+                bookNames = plotCfg?.manualSelection || apiSettings.selectedWorldbooks || [];
+                logDebug_ACU('[剧情推进] 手动选择的世界书:', bookNames);
+            }
+            else {
+                logDebug_ACU('[剧情推进] 使用角色绑定的世界书模式');
+                try {
+                    if (worldbookOptions.readContext) {
+                        bookNames = await worldbookOptions.readContext.characterLorebookNamesPromise;
+                    }
+                    else {
+                        bookNames = await resolveCharacterLorebookNamesStable_ACU();
+                    }
+                }
+                catch (error) {
+                    if (error?.message === 'TaskAbortedByUser' || error?.name === 'AbortError' || String(error?.message || '').toLowerCase().includes('aborted')) {
+                        throw error;
+                    }
+                    logError_ACU('[剧情推进] 获取角色世界书失败:', {
+                        phase: 'resolve_character',
+                        scope: summarizePlotRuntimeScope_ACU(capturePlotRuntimeScope_ACU()),
+                        error: summarizePlotRuntimeError_ACU(error),
+                    });
+                    throw createStrictLorebookReadError_ACU({
+                        status: error instanceof CharacterLorebookScopeChangedError_ACU ? 'scope_changed' : 'read_failed',
+                        source: 'plot_runtime',
+                        validationPolicy: 'trusted_direct',
+                        runId: worldbookOptions.readContext?.runId || '',
+                        entriesByBook: {},
+                        invalidBookNames: [],
+                        failedBookNames: [],
+                        failedBooks: [],
+                        staleBookNames: [],
+                    });
+                }
+            }
+            bookNames = [...new Set((Array.isArray(bookNames) ? bookNames : []).filter(Boolean))];
+            logDebug_ACU('[剧情推进] 世界书扫描目标已解析。', {
+                source: worldbookSource,
+                bookCount: bookNames.length,
+            });
+            if (bookNames.length === 0) {
+                logWarn_ACU('[剧情推进] 没有找到任何世界书，$1 将为空');
+                return '';
+            }
+            const hasAgentScanLimit = apiSettings?.agentWorldbookControl?.contextSettingsConfigured === true;
+            const rawAgentScanLimit = apiSettings?.agentWorldbookControl?.contextSettings?.plotWorldbookScanMessageLimit;
+            const agentContextSettings = hasAgentScanLimit && Number.isFinite(Number(rawAgentScanLimit))
+                ? normalizeAgentContextSettings_ACU(apiSettings?.agentWorldbookControl?.contextSettings)
+                : null;
+            const hasPlotScanDepth = apiSettings.worldbookScanDepth !== undefined &&
+                apiSettings.worldbookScanDepth !== null &&
+                apiSettings.worldbookScanDepth !== '' &&
+                Number.isFinite(Number(apiSettings.worldbookScanDepth));
+            const historyLimit = agentContextSettings
+                ? agentContextSettings.plotWorldbookScanMessageLimit
+                : hasPlotScanDepth
+                    ? Math.max(0, Math.trunc(Number(apiSettings.worldbookScanDepth)))
+                    : (Number.isFinite(apiSettings.contextTurnCount) ? Math.max(1, Math.trunc(apiSettings.contextTurnCount)) : 3);
+            const chatArray = getChatArray_ACU();
+            const recentMessages = historyLimit > 0 ? chatArray.slice(-historyLimit) : [];
+            const historyAndUserText = `${recentMessages.map((message) => message.mes || '').join('\n')}\n${userMessage || ''}`;
+            const enabledMap = plotCfg?.enabledEntries;
+            const hasAnySelection = enabledMap && typeof enabledMap === 'object' && Object.keys(enabledMap).length > 0;
+            let entriesByBook = worldbookOptions.entriesByBook;
+            if (worldbookOptions.readContext && !entriesByBook) {
+                const strictRead = await getLorebookEntriesStrict_ACU(bookNames, {
+                    source: worldbookSource === 'manual' ? 'manual_validation' : 'plot_runtime',
+                    validationPolicy: worldbookSource === 'manual' ? 'validate_list' : 'trusted_direct',
+                    runId: worldbookOptions.readContext.runId,
+                    context: worldbookOptions.readContext,
+                });
+                if (strictRead.status !== 'success')
+                    throw createStrictLorebookReadError_ACU(strictRead);
+                entriesByBook = strictRead.entriesByBook;
+            }
+            const agentGreenlightKeySet = new Set(worldbookOptions.agentGreenlights
+                .map(ref => `${String(ref?.bookName || '').trim()}\u0000${String(ref?.uid || '').trim()}`)
+                .filter(key => !key.startsWith('\u0000') && !key.endsWith('\u0000')));
+            const isAgentControlledWorldbook = worldbookOptions.agentMode === 'agent-controlled';
+            const entryStateView = isAgentControlledWorldbook ? 'live' : 'pre_takeover';
+            let entryStateSnapshot;
+            let entryStateSnapshotSignature = '';
+            if (entryStateView === 'pre_takeover') {
+                try {
+                    const resolvedSnapshot = await resolvePreTakeoverWorldbookSnapshot_ACU(worldbookOptions.readContext);
+                    entryStateSnapshot = resolvedSnapshot.snapshot;
+                    entryStateSnapshotSignature = resolvedSnapshot.expectedSignature;
+                }
+                catch (error) {
+                    logWarn_ACU('[剧情推进] 无法读取 Agent 世界书接管快照，普通剧情世界书将使用 live 状态。', {
+                        phase: 'read_pre_takeover_snapshot',
+                        scope: summarizePlotRuntimeScope_ACU(capturePlotRuntimeScope_ACU()),
+                        error: summarizePlotRuntimeError_ACU(error),
+                    });
+                }
+            }
+            return await buildCombinedWorldbookContentByStrategy_ACU({
+                logPrefix: '[剧情推进]',
+                bookNames,
+                formatEntry: (entry) => String(entry?.content || '').trim(),
+                baseScanText: [historyAndUserText, extraBaseText || ''].filter(Boolean).join('\n'),
+                includeConstantEntriesInBaseScan: true,
+                entryStateView,
+                entryStateSnapshot,
+                entryStateSnapshotSignature,
+                excludeEntry: worldbookOptions.excludeEntry,
+                entryScope: worldbookOptions.entryScope,
+                entriesByBook,
+                includeGeneratedEntries: worldbookOptions.includeGeneratedEntries,
+                includeEntry: (entry) => {
+                    const normalizedComment = entry.normalizedComment || '';
+                    const isAgentGreenlight = agentGreenlightKeySet.has(`${String(entry.bookName || '').trim()}\u0000${String(entry.uid || '').trim()}`);
+                    if (isAgentGreenlight)
+                        return true;
+                    const isOutlineEntry = normalizedComment.startsWith('TavernDB-ACU-OutlineTable');
+                    const isSummaryIndexEntry = normalizedComment.startsWith('TavernDB-ACU-CustomExport-纪要索引');
+                    if (isOutlineEntry || isSummaryIndexEntry) {
+                        return false;
+                    }
+                    const isDbGenerated = normalizedComment.startsWith('TavernDB-ACU-') ||
+                        normalizedComment.startsWith('总结条目') ||
+                        normalizedComment.startsWith('小总结条目') ||
+                        normalizedComment.startsWith('重要人物条目');
+                    if (!isDbGenerated && isEntryBlocked_ACU$1(entry)) {
+                        logDebug_ACU(`[剧情推进] 条目被屏蔽: "${entry.rawComment || entry.comment || entry.name || ''}"`);
+                        return false;
+                    }
+                    return true;
+                },
+                isSelected: (entry) => {
+                    const normalizedComment = entry.normalizedComment || '';
+                    const isDbGenerated = normalizedComment.startsWith('TavernDB-ACU-') ||
+                        normalizedComment.startsWith('总结条目') ||
+                        normalizedComment.startsWith('小总结条目') ||
+                        normalizedComment.startsWith('重要人物条目');
+                    const isAgentGreenlight = agentGreenlightKeySet.has(`${String(entry.bookName || '').trim()}\u0000${String(entry.uid || '').trim()}`);
+                    if (isAgentGreenlight)
+                        return true;
+                    if (isAgentControlledWorldbook && isAgentControlledWorldbookEntryForPlot_ACU(entry))
+                        return false;
+                    if (!isAgentControlledWorldbook && entry?._acuPreTakeoverSnapshotHit === true && entry.enabled !== false)
+                        return true;
+                    if (!hasAnySelection)
+                        return true;
+                    if (isDbGenerated)
+                        return true;
+                    const list = enabledMap?.[entry.bookName];
+                    if (typeof list === 'undefined')
+                        return true;
+                    if (!Array.isArray(list))
+                        return true;
+                    return list.includes(entry.uid);
+                },
+                forceIncludeEntry: (entry) => {
+                    return agentGreenlightKeySet.has(`${String(entry.bookName || '').trim()}\u0000${String(entry.uid || '').trim()}`);
+                },
+                onEntriesFiltered: (entries) => {
+                    logDebug_ACU('[剧情推进] 过滤后的条目总数:', entries.length);
+                },
+                onSelectedEntries: (entries) => {
+                    logDebug_ACU('[剧情推进] SillyTavern中启用的条目数量:', entries.length);
+                },
+            });
+        }
+        catch (error) {
+            if (error?.message === 'TaskAbortedByUser' || error?.name === 'AbortError' || String(error?.message || '').toLowerCase().includes('aborted')) {
+                throw error;
+            }
+            if (String(error?.message || '').startsWith('StrictLorebookRead:'))
+                throw error;
+            logError_ACU('[剧情推进] 处理世界书内容时发生错误:', {
+                phase: 'process_worldbook_content',
+                scope: summarizePlotRuntimeScope_ACU(capturePlotRuntimeScope_ACU()),
+                error: summarizePlotRuntimeError_ACU(error),
+            });
+            return '';
+        }
+    }
+    async function resolveAgentFinalPromptWorldbookNames_ACU(apiSettings) {
+        let bookNames = [];
+        const plotCfg = (apiSettings && apiSettings.plotWorldbookConfig) ? apiSettings.plotWorldbookConfig : null;
+        const worldbookSource = plotCfg?.source || apiSettings.worldbookSource || 'character';
+        if (worldbookSource === 'manual') {
+            bookNames = plotCfg?.manualSelection || apiSettings.selectedWorldbooks || [];
+        }
+        else {
+            bookNames = await resolveCharacterLorebookNamesStable_ACU();
+        }
+        return [...new Set((Array.isArray(bookNames) ? bookNames : []).filter(Boolean).map(name => String(name).trim()).filter(Boolean))];
+    }
+    /**
+     * 获取 Agent 正文生成接管范围内的所有结构化世界书 skill 条目。
+     *
+     * 这个入口服务最终正文 hook 的原生世界书残留过滤：
+     * - 返回 Agent 控制范围内所有可 skillify 的世界书条目；
+     * - 不依赖本轮 finalGenerationGreenlights allowlist；
+     * - 不依赖关键词触发，避免漏掉“未放行但被 SillyTavern 原生触发”的条目；
+     * - 保留 content/comment/position/depth/role/order，供过滤阶段构造删除候选。
+     */
+    async function getAgentControlledWorldbookEntriesForFinalPrompt_ACU(apiSettings) {
+        if (!apiSettings) {
+            logWarn_ACU('[剧情推进] apiSettings 为空，无法获取 Agent 控制范围正文世界书条目');
+            return [];
+        }
+        try {
+            let bookNames = [];
+            try {
+                bookNames = await resolveAgentFinalPromptWorldbookNames_ACU(apiSettings);
+            }
+            catch (error) {
+                logError_ACU('[剧情推进] 获取角色世界书失败，无法收集 Agent 控制范围正文世界书条目:', {
+                    phase: 'resolve_agent_final_prompt_character',
+                    scope: summarizePlotRuntimeScope_ACU(capturePlotRuntimeScope_ACU()),
+                    error: summarizePlotRuntimeError_ACU(error),
+                });
+                return [];
+            }
+            if (bookNames.length === 0)
+                return [];
+            return await collectCombinedWorldbookEntriesByStrategy_ACU({
+                logPrefix: '[剧情推进][Agent正文绿灯过滤目录]',
+                bookNames,
+                baseScanText: '',
+                includeConstantEntriesInBaseScan: false,
+                includeEntry: (entry) => isAgentControlledFinalPromptWorldbookEntry_ACU(entry),
+                isSelected: () => true,
+                forceIncludeEntry: () => true,
+                onEntriesFiltered: (entries) => {
+                    logDebug_ACU('[剧情推进][Agent正文绿灯过滤目录] Agent 控制范围 skill 条目候选数量:', entries.length);
+                },
+            });
+        }
+        catch (error) {
+            logError_ACU('[剧情推进] 处理 Agent 控制范围正文世界书条目时发生错误:', {
+                phase: 'process_agent_controlled_entries',
+                scope: summarizePlotRuntimeScope_ACU(capturePlotRuntimeScope_ACU()),
+                error: summarizePlotRuntimeError_ACU(error),
+            });
+            return [];
+        }
+    }
+    /**
+     * 获取 Agent 正文生成放行的结构化世界书条目。
+     *
+     * 这个入口只服务 finalGenerationGreenlights：
+     * - 不修改酒馆世界书条目状态；
+     * - 不依赖关键词触发；
+     * - 不混入未被 Agent 放行的普通世界书条目；
+     * - 保留 position/depth/role/order，用于正文生成时按原世界书位置注入。
+     */
+    async function getAgentGreenlightWorldbookEntriesForPlot_ACU(apiSettings, agentGreenlights = []) {
+        if (!apiSettings) {
+            logWarn_ACU('[剧情推进] apiSettings 为空，无法获取 Agent 正文世界书绿灯');
+            return [];
+        }
+        const agentGreenlightKeySet = new Set((Array.isArray(agentGreenlights) ? agentGreenlights : [])
+            .map(ref => `${String(ref?.bookName || '').trim()}\u0000${String(ref?.uid || '').trim()}`)
+            .filter(key => !key.startsWith('\u0000') && !key.endsWith('\u0000')));
+        if (agentGreenlightKeySet.size === 0)
+            return [];
+        try {
+            let bookNames = [];
+            try {
+                bookNames = await resolveAgentFinalPromptWorldbookNames_ACU(apiSettings);
+            }
+            catch (error) {
+                logError_ACU('[剧情推进] 获取角色世界书失败，无法注入 Agent 正文世界书绿灯:', {
+                    phase: 'resolve_agent_greenlight_character',
+                    scope: summarizePlotRuntimeScope_ACU(capturePlotRuntimeScope_ACU()),
+                    error: summarizePlotRuntimeError_ACU(error),
+                });
+                return [];
+            }
+            if (bookNames.length === 0)
+                return [];
+            return await collectCombinedWorldbookEntriesByStrategy_ACU({
+                logPrefix: '[剧情推进][Agent正文绿灯]',
+                bookNames,
+                baseScanText: '',
+                includeConstantEntriesInBaseScan: false,
+                includeEntry: (entry) => {
+                    return agentGreenlightKeySet.has(`${String(entry.bookName || '').trim()}\u0000${String(entry.uid || '').trim()}`);
+                },
+                isSelected: (entry) => {
+                    return agentGreenlightKeySet.has(`${String(entry.bookName || '').trim()}\u0000${String(entry.uid || '').trim()}`);
+                },
+                forceIncludeEntry: (entry) => {
+                    return agentGreenlightKeySet.has(`${String(entry.bookName || '').trim()}\u0000${String(entry.uid || '').trim()}`);
+                },
+                onEntriesFiltered: (entries) => {
+                    logDebug_ACU('[剧情推进][Agent正文绿灯] Agent 放行条目候选数量:', entries.length);
+                },
+                onSelectedEntries: (entries) => {
+                    logDebug_ACU('[剧情推进][Agent正文绿灯] Agent 放行条目启用数量:', entries.length);
+                },
+            });
+        }
+        catch (error) {
+            logError_ACU('[剧情推进] 处理 Agent 正文世界书绿灯时发生错误:', {
+                phase: 'process_agent_greenlight_entries',
+                scope: summarizePlotRuntimeScope_ACU(capturePlotRuntimeScope_ACU()),
+                error: summarizePlotRuntimeError_ACU(error),
+            });
+            return [];
+        }
+    }
+    /**
+     * 获取 Agent 正文生成放行的世界书内容。
+     *
+     * 保留字符串入口用于既有调用方；正文生成位置敏感场景应优先使用
+     * getAgentGreenlightWorldbookEntriesForPlot_ACU 以保留 depth/order/role。
+     */
+    async function getAgentGreenlightWorldbookContentForPlot_ACU(apiSettings, agentGreenlights = []) {
+        const finalEntries = await getAgentGreenlightWorldbookEntriesForPlot_ACU(apiSettings, agentGreenlights);
+        const combinedContent = formatCombinedWorldbookEntries_ACU(finalEntries, (entry) => String(entry?.content || '').trim());
+        if (combinedContent) {
+            logDebug_ACU('[剧情推进][Agent正文绿灯] Agent 正文世界书绿灯内容已生成，长度:', combinedContent.length);
+        }
+        return combinedContent;
+    }
+
+    /**
+     * service/runtime/plot-runtime/plot-entry.ts
+     * 剧情推进 — 规划入口（runOptimizationLogic）
+     * 从 helpers-plot-runtime.ts 拆出（L1401-L1512）
+     */
+    const PLOT_RUNTIME_BUILD_VERSION_ACU = "1.1.0" || 'unknown';
+    /**
+     * 精确取消判定：只认 AbortError / TaskAbortedByUser / 世界书读取取消分类，
+     * 不再用 message.includes('aborted') 误伤普通错误；并对 null/undefined 拒绝值安全。
+     */
+    function isTaskAbortedError_ACU(error) {
+        // PlotStageError 的 cause 已由 clearFinalGenerationGreenlights 透传安全摘要；
+        // category='aborted' 必须恢复为取消语义，不伪装成普通预检失败。
+        if (isPlotStageError_ACU(error)) {
+            const cause = error.cause;
+            if (cause && typeof cause === 'object') {
+                const category = cause.category;
+                if (category === 'aborted')
+                    return true;
+            }
+            return false;
+        }
+        if (error && typeof error === 'object') {
+            const name = error.name;
+            if (name === 'AbortError')
+                return true;
+            const message = error.message;
+            if (typeof message === 'string' && message === 'TaskAbortedByUser')
+                return true;
+        }
+        return isLorebookReadAbortedError_ACU(error);
+    }
+    /**
+     * 核心优化逻辑（纯 service 层：读数据→业务决策→写数据→构造返回值）。
+     */
+    async function runOptimizationLogic_ACU(userMessage, options = {}) {
+        const { originalUserInput, hasExistingUserMessage = false } = options;
+        const inputForHash = originalUserInput || userMessage;
+        const initialScope = capturePlotRuntimeScope_ACU();
+        if (runOptimizationLogic_ACU.__inFlight) {
+            const inflightText = String(runOptimizationLogic_ACU.__inFlightText || '');
+            const t = String(userMessage || '');
+            if (t && inflightText && t === inflightText) {
+                logDebug_ACU('[剧情推进] Duplicate planning call skipped (same text, in-flight).');
+            }
+            else {
+                logDebug_ACU('[剧情推进] Planning skipped (another planning in-flight).');
+            }
+            return { success: false, skipped: true, reason: 'inflight' };
+        }
+        runOptimizationLogic_ACU.__inFlight = true;
+        runOptimizationLogic_ACU.__inFlightText = String(userMessage || '');
+        let originalUserInputForAbort_ACU = userMessage || '';
+        try {
+            planningGuard_ACU.inProgress = true;
+            const currentSettings = settings_ACU.plotSettings || {};
+            const plotSettings = {
+                ...DEFAULT_PLOT_SETTINGS_ACU,
+                ...currentSettings,
+            };
+            if (!plotSettings.enabled || isFlightModeActive_ACU()) {
+                return { success: false, skipped: true, reason: 'disabled' };
+            }
+            _set_abortController_ACU(new AbortController());
+            const runtimeResult = await runPlotTasksRuntime_ACU(plotSettings, userMessage, {
+                inputForHash,
+                hasExistingUserMessage,
+            });
+            if (!runtimeResult?.finalMessage) {
+                if (runtimeResult?.abortedByStageFailure) {
+                    return {
+                        success: false,
+                        errorType: 'stage_failure',
+                        errorMessage: runtimeResult.errorMessage || `剧情任务阶段 ${runtimeResult.failedStage ?? '?'} 执行失败，后续阶段已停止。`,
+                        failedStage: runtimeResult.failedStage,
+                        enabledTaskCount: runtimeResult.enabledTaskCount,
+                        successCount: runtimeResult.successfulResults?.length ?? 0,
+                        failCount: runtimeResult.failedResults?.length ?? 0,
+                    };
+                }
+                else if (runtimeResult?.enabledTaskCount > 0) {
+                    return {
+                        success: false,
+                        errorType: 'all_failed',
+                        errorMessage: `共 ${runtimeResult.enabledTaskCount} 个剧情任务均未返回有效结果，操作已取消。`,
+                        enabledTaskCount: runtimeResult.enabledTaskCount,
+                    };
+                }
+                else {
+                    return {
+                        success: false,
+                        errorType: 'no_tasks',
+                        errorMessage: '当前没有可执行的剧情任务。',
+                        enabledTaskCount: 0,
+                    };
+                }
+            }
+            const aggregatedTagNames = runtimeResult.aggregatedTags instanceof Map
+                ? Array.from(runtimeResult.aggregatedTags.keys())
+                : [];
+            if (aggregatedTagNames.length > 0) {
+                logDebug_ACU(`[剧情推进] 成功聚合标签: ${aggregatedTagNames.join(', ')}`);
+            }
+            return {
+                success: true,
+                finalMessage: runtimeResult.finalMessage,
+                successCount: runtimeResult.successfulResults.length,
+                failCount: runtimeResult.failedResults.length,
+                enabledTaskCount: runtimeResult.enabledTaskCount,
+                aggregatedTagNames,
+                hasPartialFailure: runtimeResult.failedResults.length > 0,
+            };
+        }
+        catch (error) {
+            if (isTaskAbortedError_ACU(error)) {
+                return { success: false, aborted: true, manual: true, restoreText: originalUserInputForAbort_ACU };
+            }
+            if (isPlotStageError_ACU(error) && error.phase === 'clear_final_generation_greenlights') {
+                logError_ACU('[剧情推进] 世界书预检失败，本轮已停止。', {
+                    phase: error.phase,
+                    build: PLOT_RUNTIME_BUILD_VERSION_ACU,
+                    error: summarizePlotRuntimeError_ACU(error),
+                });
+                return {
+                    success: false,
+                    errorType: 'worldbook_preflight_failure',
+                    errorMessage: '剧情推进的世界书预检失败，请检查绑定/选择的世界书。',
+                };
+            }
+            logError_ACU('[剧情推进] 在核心优化逻辑中发生错误:', {
+                phase: 'top_level',
+                build: PLOT_RUNTIME_BUILD_VERSION_ACU,
+                initialScope: summarizePlotRuntimeScope_ACU(initialScope),
+                errorScope: summarizePlotRuntimeScope_ACU(capturePlotRuntimeScope_ACU()),
+                error: summarizePlotRuntimeError_ACU(error),
+            });
+            return {
+                success: false,
+                errorType: 'exception',
+                errorMessage: '剧情规划大师在处理时发生错误。',
+            };
+        }
+        finally {
+            planningGuard_ACU.inProgress = false;
+            _set_abortController_ACU(null);
+            runOptimizationLogic_ACU.__inFlight = false;
+            runOptimizationLogic_ACU.__inFlightText = '';
+        }
+    }
+
+    /**
+     * service/runtime/plot-runtime/index.ts
+     * 剧情推进运行时入口 — re-export 所有公共 API
+     * 保持与原 helpers-plot-runtime.ts 完全相同的公共接口
+     */
+    // 数据格式化
+
+    /**
+     * src/service/worldbook/macro-resolver.ts — 世界书宏解析器
+     *
+     * 负责对世界书条目内容中包含的酒馆宏（如 {{webSearchResults}}, {{user}}, {{char}}, {{getvar::...}} 等）
+     * 进行动态展开，对齐酒馆原生 Lorebook 插入上下文时的宏替换机制。
+     */
+    /**
+     * 替换世界书条目文本中的酒馆宏（同步模式）
+     *
+     * @param text 待替换的条目文本
+     * @returns 宏展开后的真实文本。若环境不可用或发生错误，安全降级返回原文本。
+     */
+    function substituteWorldbookMacros_ACU(text) {
+        if (!text || typeof text !== 'string')
+            return text || '';
+        if (!text.includes('{{'))
+            return text;
+        try {
+            const globalScope = typeof window !== 'undefined' ? window : (typeof globalThis !== 'undefined' ? globalThis : null);
+            const st = globalScope?.SillyTavern || SillyTavern_API_ACU;
+            const ctx = typeof st?.getContext === 'function' ? st.getContext() : null;
+            // 1. 优先调用 SillyTavern.getContext().substituteParamsExtended
+            // 这是酒馆最完整的宏解析引擎，支持扩展注册宏（如 webSearchResults）与变量宏
+            if (typeof ctx?.substituteParamsExtended === 'function') {
+                const res = ctx.substituteParamsExtended(text);
+                if (typeof res === 'string')
+                    return res;
+            }
+            // 2. 尝试 TavernHelper 提供的 substitudeMacros
+            const th = globalScope?.TavernHelper || TavernHelper_API_ACU;
+            if (typeof th?.substitudeMacros === 'function') {
+                const res = th.substitudeMacros(text);
+                if (typeof res === 'string')
+                    return res;
+            }
+            // 3. 降级尝试 SillyTavern.getContext().substituteParams
+            if (typeof ctx?.substituteParams === 'function') {
+                const res = ctx.substituteParams(text);
+                if (typeof res === 'string')
+                    return res;
+            }
+            // 4. 降级尝试全局宏解析函数
+            if (typeof globalScope?.substituteParamsExtended === 'function') {
+                const res = globalScope.substituteParamsExtended(text);
+                if (typeof res === 'string')
+                    return res;
+            }
+            if (typeof globalScope?.substitudeMacros === 'function') {
+                const res = globalScope.substitudeMacros(text);
+                if (typeof res === 'string')
+                    return res;
+            }
+            if (typeof globalScope?.substituteParams === 'function') {
+                const res = globalScope.substituteParams(text);
+                if (typeof res === 'string')
+                    return res;
+            }
+        }
+        catch (error) {
+            logWarn_ACU('[Worldbook] 解析条目宏失败，保留原文本:', error);
+        }
+        return text;
+    }
+    /**
+     * 替换世界书条目文本中的酒馆宏（异步模式，完整支持可能返回 Promise 的宏扩展）
+     *
+     * @param text 待替换的条目文本
+     * @returns 宏展开后的真实文本。
+     */
+    async function substituteWorldbookMacrosAsync_ACU(text) {
+        if (!text || typeof text !== 'string')
+            return text || '';
+        if (!text.includes('{{'))
+            return text;
+        try {
+            const globalScope = typeof window !== 'undefined' ? window : (typeof globalThis !== 'undefined' ? globalThis : null);
+            const st = globalScope?.SillyTavern || SillyTavern_API_ACU;
+            const ctx = typeof st?.getContext === 'function' ? st.getContext() : null;
+            // 1. 优先调用 SillyTavern.getContext().substituteParamsExtended
+            if (typeof ctx?.substituteParamsExtended === 'function') {
+                const res = ctx.substituteParamsExtended(text);
+                const resolved = res instanceof Promise ? await res : res;
+                if (typeof resolved === 'string')
+                    return resolved;
+            }
+            // 2. 尝试 TavernHelper 提供的 substitudeMacros
+            const th = globalScope?.TavernHelper || TavernHelper_API_ACU;
+            if (typeof th?.substitudeMacros === 'function') {
+                const res = th.substitudeMacros(text);
+                const resolved = res instanceof Promise ? await res : res;
+                if (typeof resolved === 'string')
+                    return resolved;
+            }
+            // 3. 降级尝试 SillyTavern.getContext().substituteParams
+            if (typeof ctx?.substituteParams === 'function') {
+                const res = ctx.substituteParams(text);
+                const resolved = res instanceof Promise ? await res : res;
+                if (typeof resolved === 'string')
+                    return resolved;
+            }
+            // 4. 降级尝试全局宏解析函数
+            if (typeof globalScope?.substituteParamsExtended === 'function') {
+                const res = globalScope.substituteParamsExtended(text);
+                const resolved = res instanceof Promise ? await res : res;
+                if (typeof resolved === 'string')
+                    return resolved;
+            }
+            if (typeof globalScope?.substitudeMacros === 'function') {
+                const res = globalScope.substitudeMacros(text);
+                const resolved = res instanceof Promise ? await res : res;
+                if (typeof resolved === 'string')
+                    return resolved;
+            }
+            if (typeof globalScope?.substituteParams === 'function') {
+                const res = globalScope.substituteParams(text);
+                const resolved = res instanceof Promise ? await res : res;
+                if (typeof resolved === 'string')
+                    return resolved;
+            }
+        }
+        catch (error) {
+            logWarn_ACU('[Worldbook] 异步解析条目宏失败，保留原文本:', error);
+        }
+        return text;
+    }
+
+    /**
+     * service/runtime/helpers-table-lock.ts — 表格锁定与索引
+     * 从 helpers-remaining.ts 拆出
+     */
+    function getTableLockScopeKey_ACU() {
+        const chatKey = (currentChatFileIdentifier_ACU || 'default').trim() || 'default';
+        const isolationKey = getCurrentIsolationKey_ACU() || '';
+        return `${chatKey}::${isolationKey}`;
+    }
+    function ensureTableLockStore_ACU() {
+        if (!settings_ACU.tableUpdateLocks || typeof settings_ACU.tableUpdateLocks !== 'object') {
+            settings_ACU.tableUpdateLocks = {};
+        }
+        if (!settings_ACU.specialIndexLocks || typeof settings_ACU.specialIndexLocks !== 'object') {
+            settings_ACU.specialIndexLocks = {};
+        }
+    }
+    function getTableLocksForSheet_ACU(sheetKey) {
+        const scopeKey = getTableLockScopeKey_ACU();
+        const bucket = settings_ACU?.tableUpdateLocks?.[scopeKey]?.[sheetKey] || {};
+        return {
+            rows: new Set(Array.isArray(bucket.rows) ? bucket.rows : []),
+            cols: new Set(Array.isArray(bucket.cols) ? bucket.cols : []),
+            cells: new Set(Array.isArray(bucket.cells) ? bucket.cells : []),
+        };
+    }
+    function saveTableLocksForSheet_ACU(sheetKey, lockState) {
+        if (!sheetKey)
+            return;
+        ensureTableLockStore_ACU();
+        const scopeKey = getTableLockScopeKey_ACU();
+        if (!settings_ACU.tableUpdateLocks[scopeKey])
+            settings_ACU.tableUpdateLocks[scopeKey] = {};
+        settings_ACU.tableUpdateLocks[scopeKey][sheetKey] = {
+            rows: Array.from(lockState.rows || []),
+            cols: Array.from(lockState.cols || []),
+            cells: Array.from(lockState.cells || []),
+        };
+        saveSettings_ACU();
+    }
+    function deleteTableLocksForSheet_ACU(sheetKey, { save = true } = {}) {
+        const normalizedSheetKey = String(sheetKey || '').trim();
+        if (!normalizedSheetKey)
+            return false;
+        const scopeKey = getTableLockScopeKey_ACU();
+        let changed = false;
+        const tableLocks = settings_ACU?.tableUpdateLocks?.[scopeKey];
+        if (tableLocks && typeof tableLocks === 'object' && !Array.isArray(tableLocks)
+            && Object.prototype.hasOwnProperty.call(tableLocks, normalizedSheetKey)) {
+            delete tableLocks[normalizedSheetKey];
+            changed = true;
+        }
+        const specialIndexLocks = settings_ACU?.specialIndexLocks?.[scopeKey];
+        if (specialIndexLocks && typeof specialIndexLocks === 'object' && !Array.isArray(specialIndexLocks)
+            && Object.prototype.hasOwnProperty.call(specialIndexLocks, normalizedSheetKey)) {
+            delete specialIndexLocks[normalizedSheetKey];
+            changed = true;
+        }
+        if (save && changed)
+            saveSettings_ACU();
+        return changed;
+    }
+    function toggleRowLock_ACU(sheetKey, rowIndex) {
+        const lockState = getTableLocksForSheet_ACU(sheetKey);
+        if (lockState.rows.has(rowIndex))
+            lockState.rows.delete(rowIndex);
+        else
+            lockState.rows.add(rowIndex);
+        saveTableLocksForSheet_ACU(sheetKey, lockState);
+    }
+    function toggleColLock_ACU(sheetKey, colIndex) {
+        const lockState = getTableLocksForSheet_ACU(sheetKey);
+        if (lockState.cols.has(colIndex))
+            lockState.cols.delete(colIndex);
+        else
+            lockState.cols.add(colIndex);
+        saveTableLocksForSheet_ACU(sheetKey, lockState);
+    }
+    function toggleCellLock_ACU(sheetKey, rowIndex, colIndex) {
+        const lockState = getTableLocksForSheet_ACU(sheetKey);
+        const key = `${rowIndex}:${colIndex}`;
+        if (lockState.cells.has(key))
+            lockState.cells.delete(key);
+        else
+            lockState.cells.add(key);
+        saveTableLocksForSheet_ACU(sheetKey, lockState);
+    }
+    function isSpecialIndexLockEnabled_ACU(sheetKey) {
+        const scopeKey = getTableLockScopeKey_ACU();
+        const bucket = settings_ACU?.specialIndexLocks?.[scopeKey] || {};
+        if (typeof bucket[sheetKey] === 'boolean')
+            return bucket[sheetKey];
+        return true; // 默认锁定
+    }
+    function setSpecialIndexLockEnabled_ACU(sheetKey, enabled) {
+        if (!sheetKey)
+            return;
+        ensureTableLockStore_ACU();
+        const scopeKey = getTableLockScopeKey_ACU();
+        if (!settings_ACU.specialIndexLocks[scopeKey])
+            settings_ACU.specialIndexLocks[scopeKey] = {};
+        settings_ACU.specialIndexLocks[scopeKey][sheetKey] = !!enabled;
+        saveSettings_ACU();
+    }
+    function clearCurrentTableLocks_ACU({ save = true } = {}) {
+        const scopeKey = getTableLockScopeKey_ACU();
+        const result = {
+            scopeKey,
+            removedTableLocks: false,
+            removedSpecialIndexLocks: false,
+            changed: false,
+        };
+        if (settings_ACU.tableUpdateLocks && typeof settings_ACU.tableUpdateLocks === 'object' && !Array.isArray(settings_ACU.tableUpdateLocks)) {
+            if (Object.prototype.hasOwnProperty.call(settings_ACU.tableUpdateLocks, scopeKey)) {
+                delete settings_ACU.tableUpdateLocks[scopeKey];
+                result.removedTableLocks = true;
+                result.changed = true;
+            }
+        }
+        else if (settings_ACU.tableUpdateLocks !== undefined) {
+            settings_ACU.tableUpdateLocks = {};
+            result.changed = true;
+        }
+        if (settings_ACU.specialIndexLocks && typeof settings_ACU.specialIndexLocks === 'object' && !Array.isArray(settings_ACU.specialIndexLocks)) {
+            if (Object.prototype.hasOwnProperty.call(settings_ACU.specialIndexLocks, scopeKey)) {
+                delete settings_ACU.specialIndexLocks[scopeKey];
+                result.removedSpecialIndexLocks = true;
+                result.changed = true;
+            }
+        }
+        else if (settings_ACU.specialIndexLocks !== undefined) {
+            settings_ACU.specialIndexLocks = {};
+            result.changed = true;
+        }
+        if (save && result.changed) {
+            saveSettings_ACU();
+        }
+        return result;
+    }
+    function getSummaryIndexColumnIndex_ACU(table) {
+        try {
+            if (!table || !Array.isArray(table.content) || !Array.isArray(table.content[0]))
+                return -1;
+            const headers = table.content[0].slice(1);
+            if (!headers.length)
+                return -1;
+            let idx = headers.findIndex(h => {
+                if (typeof h !== 'string')
+                    return false;
+                return /编码|索引/.test(h);
+            });
+            if (idx === -1)
+                idx = headers.length - 1;
+            return idx;
+        }
+        catch (e) {
+            return -1;
+        }
+    }
+    function formatSummaryIndexCode_ACU(num) {
+        const n = Math.max(1, parseInt(num, 10) || 1);
+        return `AM${String(n).padStart(4, '0')}`;
+    }
+    function applySummaryIndexSequenceToTable_ACU(table, colIndex) {
+        if (!table || !Array.isArray(table.content) || colIndex < 0)
+            return;
+        for (let i = 1; i < table.content.length; i++) {
+            const row = table.content[i];
+            if (!Array.isArray(row))
+                continue;
+            row[colIndex + 1] = formatSummaryIndexCode_ACU(i);
+        }
+    }
+    function applySpecialIndexSequenceToSummaryTables_ACU(dataObj) {
+        if (!dataObj || typeof dataObj !== 'object')
+            return;
+        Object.keys(dataObj).forEach(sheetKey => {
+            if (!sheetKey.startsWith('sheet_'))
+                return;
+            const table = dataObj[sheetKey];
+            if (!table || !isSummaryOrOutlineTable_ACU(table.name))
+                return;
+            if (!isSpecialIndexLockEnabled_ACU(sheetKey))
+                return;
+            const colIndex = getSummaryIndexColumnIndex_ACU(table);
+            if (colIndex < 0)
+                return;
+            applySummaryIndexSequenceToTable_ACU(table, colIndex);
+        });
+    }
+
+    /**
+     * service/runtime/helpers-remaining.ts — 辅助函数集入口文件
+     * 原 4,263 行代码已按职责拆分为以下子模块：
+     *   - helpers-context-tags.ts    — 上下文标签提取/过滤
+     *   - helpers-table-lock.ts      — 表格锁定与索引
+     *   - helpers-data-merge.ts      — 数据合并/格式化/首楼初始化/阈值
+     *   - helpers-template-vars.ts   — 模板变量系统（random/calc/max/min/seed/cell/cond/if）
+     *   - helpers-plot-runtime.ts    — 剧情推进运行时（task执行/历史/规划/世界书内容）
+     *
+     * 本文件保留 handleChatCompletionReady_ACU（依赖多个子模块，不适合放入任何单一子模块），
+     * 并 re-export 所有子模块的公开 API。
+     */
+    function normalizeAgentWorldbookDepth_ACU(value) {
+        const depth = typeof value === 'number' ? value : parseInt(String(value ?? ''), 10);
+        return Number.isFinite(depth) && depth > 0 ? Math.floor(depth) : 1;
+    }
+    function normalizeAgentWorldbookRole_ACU(value, position) {
+        const role = String(value || '').trim().toLowerCase();
+        if (role === 'user' || role === 'assistant' || role === 'system')
+            return role;
+        const pos = String(position || '').trim().toLowerCase();
+        if (pos === 'at_depth_as_user')
+            return 'user';
+        if (pos === 'at_depth_as_assistant')
+            return 'assistant';
+        return 'system';
+    }
+    function normalizeAgentWorldbookPosition_ACU(value) {
+        const position = String(value || '').trim().toLowerCase();
+        if (position === 'before_char' || position === 'before_character' || position === 'before_character_definition' || position === '0')
+            return 'worldInfoBefore';
+        if (position === 'after_char' || position === 'after_character' || position === 'after_character_definition' || position === '1')
+            return 'worldInfoAfter';
+        return 'inChat';
+    }
+    function formatAgentWorldbookEntryForPrompt_ACU(entry) {
+        const content = substituteWorldbookMacros_ACU(String(entry?.content || '')).trim();
+        if (!content)
+            return '';
+        const comment = String(entry?.comment || '').trim();
+        const marker = comment ? `[ACU Agent Greenlight: ${comment}]` : '[ACU Agent Greenlight]';
+        return `${marker}\n${content}`;
+    }
+    function findAgentWorldbookPromptMessageIndex_ACU(messages, identifier) {
+        return (Array.isArray(messages) ? messages : []).findIndex((message) => {
+            if (!message || typeof message !== 'object')
+                return false;
+            return message.identifier === identifier || message.id === identifier || message.name === identifier;
+        });
+    }
+    function appendAgentWorldbookContentToMessage_ACU(message, content) {
+        if (!message || typeof message !== 'object' || !content)
+            return false;
+        if (typeof message.content === 'string') {
+            message.content = [message.content, content].filter(chunk => typeof chunk === 'string' && chunk.trim()).join('\n\n');
+            return true;
+        }
+        if (Array.isArray(message.content)) {
+            const textPart = message.content.find((part) => part && part.type === 'text' && typeof part.text === 'string');
+            if (textPart) {
+                textPart.text = [textPart.text, content].filter(chunk => typeof chunk === 'string' && chunk.trim()).join('\n\n');
+            }
+            else {
+                message.content.unshift({ type: 'text', text: content });
+            }
+            return true;
+        }
+        message.content = content;
+        return true;
+    }
+    function escapeAgentWorldbookRegExp_ACU(value) {
+        return String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    }
+    function normalizeAgentWorldbookFilteredText_ACU(value) {
+        return String(value || '')
+            .replace(/[ \t]+\n/g, '\n')
+            .replace(/\n{3,}/g, '\n\n')
+            .trim();
+    }
+    function buildNativeWorldbookGreenlightRemovalCandidates_ACU(entry) {
+        const content = String(entry?.content || '').trim();
+        if (!content)
+            return [];
+        const comment = String(entry?.comment || entry?.rawComment || entry?.name || '').trim();
+        const candidates = [];
+        const addCandidate = (text, requiresComment) => {
+            const normalized = String(text || '').trim();
+            if (!normalized)
+                return;
+            if (candidates.some(candidate => candidate.text === normalized))
+                return;
+            candidates.push({ text: normalized, requiresComment });
+        };
+        if (comment) {
+            addCandidate(`# ${comment}\n${content}`, true);
+            addCandidate(`[ACU Agent Greenlight: ${comment}]\n${content}`, true);
+        }
+        addCandidate(content, false);
+        return candidates.sort((a, b) => b.text.length - a.text.length);
+    }
+    function isNativeWorldbookPromptMessage_ACU(message) {
+        if (!message || typeof message !== 'object')
+            return false;
+        if (message.identifier === 'worldInfoBefore' || message.identifier === 'worldInfoAfter')
+            return true;
+        if (message.id === 'worldInfoBefore' || message.id === 'worldInfoAfter')
+            return true;
+        if (message.name === 'worldInfoBefore' || message.name === 'worldInfoAfter')
+            return true;
+        return false;
+    }
+    function shouldFilterNativeWorldbookMessage_ACU(message) {
+        if (!message || typeof message !== 'object')
+            return false;
+        if (message.injected === true)
+            return false;
+        if (isNativeWorldbookPromptMessage_ACU(message))
+            return true;
+        return String(message.role || '').trim().toLowerCase() === 'system';
+    }
+    function removeNativeWorldbookGreenlightText_ACU(text, entries, allowRawContentOnly) {
+        let result = String(text || '');
+        let removedCount = 0;
+        for (const entry of Array.isArray(entries) ? entries : []) {
+            const comment = String(entry?.comment || entry?.rawComment || entry?.name || '').trim();
+            const candidates = buildNativeWorldbookGreenlightRemovalCandidates_ACU(entry);
+            for (const candidate of candidates) {
+                if (!allowRawContentOnly && !candidate.requiresComment)
+                    continue;
+                if (candidate.requiresComment && comment && !result.includes(comment))
+                    continue;
+                const pattern = new RegExp(`(?:\\n{0,2})${escapeAgentWorldbookRegExp_ACU(candidate.text)}(?:\\n{0,2})`, 'g');
+                const before = result;
+                result = result.replace(pattern, '\n\n');
+                if (result !== before)
+                    removedCount++;
+            }
+        }
+        return {
+            text: removedCount > 0 ? normalizeAgentWorldbookFilteredText_ACU(result) : text,
+            removedCount,
+        };
+    }
+    function filterNativeWorldbookGreenlightsFromMessages_ACU(messages, entries) {
+        if (!Array.isArray(messages) || !Array.isArray(entries) || entries.length === 0)
+            return 0;
+        let totalRemoved = 0;
+        for (const message of messages) {
+            if (!shouldFilterNativeWorldbookMessage_ACU(message))
+                continue;
+            const allowRawContentOnly = isNativeWorldbookPromptMessage_ACU(message);
+            if (typeof message.content === 'string') {
+                const result = removeNativeWorldbookGreenlightText_ACU(message.content, entries, allowRawContentOnly);
+                message.content = result.text;
+                totalRemoved += result.removedCount;
+            }
+            else if (Array.isArray(message.content)) {
+                for (const part of message.content) {
+                    if (!part || part.type !== 'text' || typeof part.text !== 'string')
+                        continue;
+                    const result = removeNativeWorldbookGreenlightText_ACU(part.text, entries, allowRawContentOnly);
+                    part.text = result.text;
+                    totalRemoved += result.removedCount;
+                }
+            }
+        }
+        return totalRemoved;
+    }
+    function buildAgentWorldbookRefKeySet_ACU(refs) {
+        const keySet = new Set();
+        for (const ref of Array.isArray(refs) ? refs : []) {
+            const bookName = String(ref?.bookName || '').trim();
+            const uid = ref?.uid;
+            if (!bookName || uid === null || uid === undefined || String(uid).trim() === '')
+                continue;
+            keySet.add(`${bookName}\u0000${String(uid).trim()}`);
+        }
+        return keySet;
+    }
+    function isAgentWorldbookEntryAllowed_ACU(entry, allowedKeySet) {
+        if (allowedKeySet.size === 0)
+            return false;
+        const bookName = String(entry?.bookName || '').trim();
+        const uid = entry?.uid;
+        if (!bookName || uid === null || uid === undefined || String(uid).trim() === '')
+            return false;
+        return allowedKeySet.has(`${bookName}\u0000${String(uid).trim()}`);
+    }
+    function buildAgentWorldbookInjectionItems_ACU(entries) {
+        return (Array.isArray(entries) ? entries : [])
+            .map(entry => {
+            const content = formatAgentWorldbookEntryForPrompt_ACU(entry);
+            if (!content)
+                return null;
+            const order = Number(entry?.order);
+            return {
+                entry,
+                content,
+                order: Number.isFinite(order) ? order : 0,
+                position: normalizeAgentWorldbookPosition_ACU(entry?.position),
+            };
+        })
+            .filter(Boolean);
+    }
+    function injectAgentWorldbookEntriesIntoMessages_ACU(messages, entries) {
+        const items = buildAgentWorldbookInjectionItems_ACU(entries);
+        const positionedGroups = {
+            worldInfoBefore: items.filter(item => item.position === 'worldInfoBefore').sort((a, b) => a.order - b.order),
+            worldInfoAfter: items.filter(item => item.position === 'worldInfoAfter').sort((a, b) => a.order - b.order),
+            inChat: items.filter(item => item.position === 'inChat'),
+        };
+        let injectedMessageCount = 0;
+        for (const identifier of ['worldInfoBefore', 'worldInfoAfter']) {
+            const content = positionedGroups[identifier].map(item => item.content).join('\n\n').trim();
+            if (!content)
+                continue;
+            const targetIndex = findAgentWorldbookPromptMessageIndex_ACU(messages, identifier);
+            if (targetIndex >= 0 && appendAgentWorldbookContentToMessage_ACU(messages[targetIndex], content)) {
+                injectedMessageCount++;
+            }
+            else {
+                logDebug_ACU(`[提示词模板] 未找到 ${identifier} 消息，Agent 正文世界书绿灯降级为 system injected message。`);
+                messages.push({ role: 'system', content, injected: true });
+                injectedMessageCount++;
+            }
+        }
+        const groups = new Map();
+        for (const item of positionedGroups.inChat) {
+            const depth = normalizeAgentWorldbookDepth_ACU(item.entry?.depth);
+            const role = normalizeAgentWorldbookRole_ACU(item.entry?.role, item.entry?.position);
+            if (!groups.has(depth))
+                groups.set(depth, new Map());
+            const roleGroups = groups.get(depth);
+            if (!roleGroups.has(role))
+                roleGroups.set(role, []);
+            roleGroups.get(role).push({
+                order: item.order,
+                content: item.content,
+            });
+        }
+        let totalInsertedMessages = 0;
+        const roleOrder = ['system', 'user', 'assistant'];
+        // 对齐 SillyTavern openai.js 的 populationInjectionPrompts：该 hook 阶段的
+        // messages 仍是 reverse 前的顺序，depth=i 的注入点是 i + 已插入消息数，
+        // 之后由 SillyTavern 统一 reverse 成最终请求顺序。不能用 messages.length - depth，
+        // 否则会落到靠近最后 role 的位置，表现为被合并到错误身份附近。
+        const sortedDepths = Array.from(groups.keys()).sort((a, b) => a - b);
+        for (const depth of sortedDepths) {
+            const roleGroups = groups.get(depth);
+            const injectionMessages = roleOrder
+                .map(role => {
+                const content = (roleGroups.get(role) || [])
+                    .sort((a, b) => b.order - a.order)
+                    .map(item => item.content)
+                    .join('\n\n')
+                    .trim();
+                return content ? { role, content, injected: true } : null;
+            })
+                .filter(Boolean);
+            if (injectionMessages.length === 0)
+                continue;
+            const insertIndex = Math.min(messages.length, Math.max(0, depth + totalInsertedMessages));
+            messages.splice(insertIndex, 0, ...injectionMessages);
+            injectedMessageCount += injectionMessages.length;
+            totalInsertedMessages += injectionMessages.length;
+        }
+        return injectedMessageCount;
+    }
+    function getTableDataForPrompt_ACU() {
+        return currentJsonTableData_ACU || {};
+    }
+    async function handleChatCompletionReady_ACU(data) {
+        logDebug_ACU('[提示词模板] handleChatCompletionReady_ACU 被调用');
+        logDebug_ACU('[提示词模板] settings_ACU?.promptTemplateSettings:', settings_ACU?.promptTemplateSettings);
+        if (!settings_ACU?.promptTemplateSettings?.enabled) {
+            logDebug_ACU('[提示词模板] 功能未启用，跳过处理');
+            return;
+        }
+        if (!data || !data.messages || !Array.isArray(data.messages)) {
+            return;
+        }
+        const finalGenerationGreenlights = Array.isArray(pendingFinalGenerationGreenlights_ACU) ? [...pendingFinalGenerationGreenlights_ACU] : [];
+        const shouldHandleAgentWorldbookFinalPrompt = isWorldbookTakeoverActive_ACU() || finalGenerationGreenlights.length > 0;
+        const startTime = Date.now();
+        logDebug_ACU('[提示词模板] 开始处理酒馆提示词...');
+        if (shouldHandleAgentWorldbookFinalPrompt) {
+            try {
+                const allAgentSkillWorldbookEntries = await getAgentControlledWorldbookEntriesForFinalPrompt_ACU(settings_ACU?.plotSettings || {});
+                const allowedFinalGreenlightKeySet = buildAgentWorldbookRefKeySet_ACU(finalGenerationGreenlights);
+                const entriesToFilter = (Array.isArray(allAgentSkillWorldbookEntries) ? allAgentSkillWorldbookEntries : [])
+                    .filter(entry => !isAgentWorldbookEntryAllowed_ACU(entry, allowedFinalGreenlightKeySet));
+                const filteredNativeCount = filterNativeWorldbookGreenlightsFromMessages_ACU(data.messages, entriesToFilter);
+                if (filteredNativeCount > 0) {
+                    logDebug_ACU('[提示词模板] 已过滤酒馆原生正文世界书绿灯片段，数量:', filteredNativeCount);
+                }
+            }
+            catch (e) {
+                logDebug_ACU('[提示词模板] 运行时 Agent 正文世界书绿灯过滤失败，已跳过本轮过滤:', e);
+            }
+        }
+        const lastPlotContent = getPlotFromHistory_ACU();
+        logDebug_ACU('[提示词模板] $6 最新一层推进数据:', lastPlotContent ? `长度=${lastPlotContent.length}` : '(空)');
+        const context = {
+            seedContent: getLatestAIMessageContent_ACU(),
+            allTablesJson: getTableDataForPrompt_ACU(),
+            plotContent: lastPlotContent
+        };
+        const processPromptTemplateContent_ACU = (content) => {
+            if (typeof content !== 'string' || !content) {
+                return typeof content === 'string' ? content : '';
+            }
+            let processedContent = content;
+            processedContent = parseRandomTags_ACU(processedContent);
+            processedContent = replaceRandomVariables_ACU(processedContent);
+            const contextForCalc = { allTablesJson: context.allTablesJson };
+            processedContent = parseCalcTags_ACU(processedContent, contextForCalc);
+            processedContent = parseMaxTags_ACU(processedContent, contextForCalc);
+            processedContent = parseMinTags_ACU(processedContent, contextForCalc);
+            processedContent = replaceCalcVariables_ACU(processedContent);
+            processedContent = replaceMaxVariables_ACU(processedContent);
+            processedContent = replaceMinVariables_ACU(processedContent);
+            // [P4] {[db...]}/{[sql...]} 值替换（SQLite 模式下，在 <if> 之前执行）
+            processedContent = replaceDbSqlVariables(processedContent);
+            processedContent = parseIfBlockRecursive_ACU(processedContent, context, 0);
+            return processedContent;
+        };
+        let processedCount = 0;
+        for (const message of data.messages) {
+            if (typeof message.content === 'string') {
+                const originalContent = message.content;
+                message.content = processPromptTemplateContent_ACU(message.content);
+                if (message.content !== originalContent)
+                    processedCount++;
+            }
+            else if (Array.isArray(message.content)) {
+                for (const part of message.content) {
+                    if (part.type === 'text' && part.text) {
+                        const originalText = part.text;
+                        part.text = processPromptTemplateContent_ACU(part.text);
+                        if (part.text !== originalText)
+                            processedCount++;
+                    }
+                }
+            }
+        }
+        const endTime = Date.now();
+        logDebug_ACU(`[提示词模板] 处理完成，共处理 ${processedCount} 个消息块，耗时 ${endTime - startTime}ms`);
+    }
+
+    // pipeline.ts
+    // 从 05_core_tail.js 迁入
+    async function updateReadableLorebookEntry_ACU(createIfNeeded = false, isImport = false, targetLorebookOverride = null, dataOverride = null) {
+        // [健全性] 新对话开场白阶段：禁止自动创建/更新世界书条目
+        // - 仅影响非导入流程（isImport=false）
+        // - 仅在“无任何用户消息”的开场白阶段生效
+        // - 用户一旦开始对话，会自动解除抑制
+        if (!isImport) {
+            maybeLiftWorldbookSuppression_ACU();
+            if (shouldSuppressWorldbookInjection_ACU()) {
+                // 注意：这里必须“只抑制注入/创建”，但不能抑制“清理旧条目/回退导致的删除”。
+                // 因此在抑制期间，我们仍然执行一次清理，以确保新开对话会清除旧世界书条目。
+                try {
+                    await deleteAllGeneratedEntries_ACU$1();
+                    logDebug_ACU('[Worldbook] Greeting-stage suppression: cleanup-only (no create/update).');
+                }
+                catch (e) {
+                    logWarn_ACU('[Worldbook] Greeting-stage cleanup-only failed:', e);
+                }
+                return;
+            }
+        }
+        // [新增] 分别从最新的标准表和总结表数据源中拉取数据并合并
+        let mergedData = null;
+        if (dataOverride) {
+            // 填表保存后调用方已经持有本轮权威快照，不需要再从聊天历史回放。
+            mergedData = JSON.parse(JSON.stringify(dataOverride));
+            _set_currentJsonTableData_ACU(mergedData);
+        }
+        else if (isImport) {
+            // 外部导入时，直接使用 currentJsonTableData_ACU
+            mergedData = currentJsonTableData_ACU;
+        }
+        else {
+            // 冷启动/切换聊天/显式刷新时，才使用全表合并逻辑从整段聊天记录恢复最新版本。
+            await loadAllChatMessages_ACU();
+            const mergedFromHistory = await mergeAllIndependentTables_ACU();
+            if (mergedFromHistory) {
+                mergedData = mergedFromHistory;
+                // 同步内存中的全局数据，确保后续调用保持一致
+                _set_currentJsonTableData_ACU(mergedFromHistory);
+            }
+            else {
+                // 如果合并失败，退回到当前内存数据避免中断
+                mergedData = currentJsonTableData_ACU;
+            }
+        }
+        if (!mergedData) {
+            logWarn_ACU('Update readable lorebook aborted: no data available.');
+            return;
+        }
+        const { readableText, importantPersonsTable, summaryTable, outlineTable } = formatJsonToReadable_ACU(mergedData);
+        const hasNonEmptyVisibleCell_ACU = (table) => {
+            const content = table?.content;
+            if (!Array.isArray(content) || content.length <= 1)
+                return false;
+            let visibleColumns;
+            try {
+                visibleColumns = getSheetColumnProjection_ACU(table).visibleColumns
+                    .filter(column => column.sourceIndex > 0);
+            }
+            catch {
+                return false;
+            }
+            for (let r = 1; r < content.length; r++) {
+                const row = content[r];
+                if (!Array.isArray(row))
+                    continue;
+                for (const column of visibleColumns) {
+                    const cell = row[column.sourceIndex];
+                    if (cell === null || cell === undefined)
+                        continue;
+                    if (typeof cell === 'string') {
+                        if (cell.trim() !== '')
+                            return true;
+                    }
+                    else if (typeof cell === 'number') {
+                        if (!Number.isNaN(cell))
+                            return true;
+                    }
+                    else {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+        const hasAnyNonEmptyCell_ACU = (data) => {
+            if (!data)
+                return false;
+            const sheetKeys = Object.keys(data).filter(k => k.startsWith('sheet_'));
+            for (const sheetKey of sheetKeys) {
+                if (hasNonEmptyVisibleCell_ACU(data[sheetKey]))
+                    return true;
+            }
+            return false;
+        };
+        const hasNonEmptyCellData_ACU = hasAnyNonEmptyCell_ACU(mergedData);
+        const hasReadableContent_ACU = !!(readableText && readableText.trim() !== '' && !readableText.includes('数据库为空。'));
+        let isDatabaseEmpty = false;
+        if (isImport) {
+            // [修复] 该判空放宽逻辑仅对“外部导入”生效：
+            // - 外部导入可能只选择“单独导出到世界书”的表格，此时 readableText 会故意为空；
+            // - 重要人物表 / 总结表 / 总体大纲也会被 formatJsonToReadable_ACU 排除在 readableText 之外。
+            // 只要 mergedData 里仍有非空单元格，就必须继续走世界书条目创建链路。
+            isDatabaseEmpty = !hasNonEmptyCellData_ACU;
+            if (!hasReadableContent_ACU && hasNonEmptyCellData_ACU) {
+                logDebug_ACU('[Worldbook][Import] readableText 为空，但 mergedData 仍有有效单元格；按“数据库非空”继续创建世界书条目。');
+            }
+        }
+        else {
+            if (!readableText || readableText.trim() === '' || readableText.includes('数据库为空。')) {
+                isDatabaseEmpty = true;
+            }
+            else if (!hasNonEmptyCellData_ACU) {
+                isDatabaseEmpty = true;
+            }
+        }
+        // Call all the individual entry updaters
+        await updateImportantPersonsRelatedEntries_ACU(importantPersonsTable, isImport, targetLorebookOverride);
+        await updateSummaryTableEntries_ACU(summaryTable, isImport, targetLorebookOverride);
+        await updateOutlineTableEntry_ACU(outlineTable, isImport, targetLorebookOverride);
+        // [修复] 自定义导出/按行拆分条目是否需要注入，应以 mergedData 中是否存在真实单元格数据为准，
+        // 不能再依赖 readableText 判空。
+        // 否则当所有表格都开启“按行拆分”后，readableText 会为空，进而误判为“数据库为空”，
+        // 导致本应创建的拆分世界书条目被整体跳过。
+        if (hasNonEmptyCellData_ACU) {
+            await updateCustomTableExports_ACU(mergedData, isImport, targetLorebookOverride);
+        }
+        else {
+            await updateCustomTableExports_ACU(null, isImport, targetLorebookOverride); // 仅清理旧自定义导出条目，不创建新条目
+        }
+        // [修复] 外部导入时优先使用 targetLorebookOverride 参数，避免临时修改 worldbookConfig 被兜底补齐逻辑覆盖
+        const primaryLorebookName = targetLorebookOverride || await getInjectionTargetLorebook_ACU();
+        if (primaryLorebookName) {
+            try {
+                const IMPORT_PREFIX = getImportBatchPrefix_ACU$1();
+                // [修改] 加入隔离标识前缀
+                const isoPrefix = getIsolationPrefix_ACU();
+                const baseReadableComment = isImport ? `${IMPORT_PREFIX}TavernDB-ACU-ReadableDataTable` : 'TavernDB-ACU-ReadableDataTable';
+                const READABLE_LOREBOOK_COMMENT = isoPrefix + baseReadableComment;
+                // [修复] 外部导入的包裹条目必须带外部导入前缀，避免被 deleteAllGeneratedEntries_ACU 当作“本体注入条目”清理
+                const WRAPPER_START_COMMENT = isoPrefix + (isImport ? `${IMPORT_PREFIX}TavernDB-ACU-WrapperStart` : 'TavernDB-ACU-WrapperStart');
+                const WRAPPER_END_COMMENT = isoPrefix + (isImport ? `${IMPORT_PREFIX}TavernDB-ACU-WrapperEnd` : 'TavernDB-ACU-WrapperEnd');
+                const entries = await getLorebookEntries_ACU(primaryLorebookName);
+                const usedOrders = buildUsedOrderSet_ACU(entries);
+                const db2Entry = entries.find(e => e.comment === READABLE_LOREBOOK_COMMENT);
+                const templateObjForGlobalCfg = parseTableTemplateJson_ACU({ stripSeedRows: false });
+                const globalCfgRaw = mergedData?.mate?.globalInjectionConfig
+                    ?? currentJsonTableData_ACU?.mate?.globalInjectionConfig
+                    ?? templateObjForGlobalCfg?.mate?.globalInjectionConfig;
+                const globalCfgFromData = ensureGlobalInjectionConfigDefaults_ACU(globalCfgRaw);
+                const globalDefaults = buildDefaultGlobalInjectionConfig_ACU();
+                const globalFixedEntryPlacement = normalizePlacementConfig_ACU(globalCfgFromData?.readableEntryPlacement, globalDefaults.readableEntryPlacement);
+                const globalFixedIndexPlacement = normalizePlacementConfig_ACU(globalCfgFromData?.wrapperPlacement, globalDefaults.wrapperPlacement);
+                const summaryCfg = ensureExportConfigDefaults_ACU(summaryTable?.exportConfig, summaryTable?.name || '总结表');
+                const summaryFixedEntryPlacement = normalizePlacementConfig_ACU(summaryCfg.fixedEntryPlacement, getFixedPlacementDefaultsForTable_ACU(summaryTable?.name || '总结表').entry);
+                const summaryFixedIndexPlacement = normalizePlacementConfig_ACU(summaryCfg.fixedIndexPlacement, getFixedPlacementDefaultsForTable_ACU(summaryTable?.name || '总结表').index);
+                // [修复] 自定义导出条目与全局条目必须共用同一套“数据库是否为空”判定。
+                // 否则会出现：全局条目已正确判空不注入，但自定义导出条目因为更早执行而提前被创建。
+                if (isDatabaseEmpty) {
+                    // 数据库为空：不应在世界书中固定注入任何包裹条目，顺便清理旧条目避免残留
+                    const toDelete = [];
+                    if (db2Entry)
+                        toDelete.push(db2Entry.uid);
+                    const wrapperStartOld = entries.find(e => e.comment === WRAPPER_START_COMMENT);
+                    const wrapperEndOld = entries.find(e => e.comment === WRAPPER_END_COMMENT);
+                    const memoryStartOld = entries.find(e => e.comment === (isoPrefix + (isImport ? `${IMPORT_PREFIX}TavernDB-ACU-MemoryStart` : 'TavernDB-ACU-MemoryStart')));
+                    const memoryEndOld = entries.find(e => e.comment === (isoPrefix + (isImport ? `${IMPORT_PREFIX}TavernDB-ACU-MemoryEnd` : 'TavernDB-ACU-MemoryEnd')));
+                    if (wrapperStartOld)
+                        toDelete.push(wrapperStartOld.uid);
+                    if (wrapperEndOld)
+                        toDelete.push(wrapperEndOld.uid);
+                    if (memoryStartOld)
+                        toDelete.push(memoryStartOld.uid);
+                    if (memoryEndOld)
+                        toDelete.push(memoryEndOld.uid);
+                    if (toDelete.length > 0) {
+                        await deleteLorebookEntries_ACU(primaryLorebookName, toDelete);
+                        logDebug_ACU(`Deleted ${toDelete.length} lorebook entries because database is empty/reset (readable + wrappers).`);
+                    }
+                    return; // 数据库为空时，不再继续创建或更新
+                }
+                // [修复2026-03-29] 全局条目顺序修正：当可读内容与包裹条目处于同一注入区域与深度时，使用 allocConsecutiveOrderBlock_ACU 分配连续的 3 个 order 区块
+                // 确保顺序始终为：包裹上(baseOrder) → 全局内容(baseOrder+1) → 包裹下(baseOrder+2)
+                // 当二者处于不同位置或深度时，包裹上下共享 2 槽连续区块，可读内容按自身配置分配独立 order。
+                const isSameGlobalSlot = globalFixedEntryPlacement.position === globalFixedIndexPlacement.position &&
+                    (!isAtDepthLorebookPosition_ACU(globalFixedEntryPlacement.position) ||
+                        globalFixedEntryPlacement.depth === globalFixedIndexPlacement.depth);
+                let wrapperStartOrder;
+                let globalContentOrder;
+                let wrapperEndOrder;
+                if (isSameGlobalSlot) {
+                    const globalWrapperBlockBase = allocConsecutiveOrderBlock_ACU(usedOrders, 3, globalFixedIndexPlacement.order, 1, 99999);
+                    wrapperStartOrder = globalWrapperBlockBase;
+                    globalContentOrder = globalWrapperBlockBase + 1;
+                    wrapperEndOrder = globalWrapperBlockBase + 2;
+                }
+                else {
+                    const globalWrapperBlockBase = allocConsecutiveOrderBlock_ACU(usedOrders, 2, globalFixedIndexPlacement.order, 1, 99999);
+                    wrapperStartOrder = globalWrapperBlockBase;
+                    wrapperEndOrder = globalWrapperBlockBase + 1;
+                    globalContentOrder = allocConsecutiveOrderBlock_ACU(usedOrders, 1, globalFixedEntryPlacement.order, 1, 99999);
+                }
+                if (db2Entry) {
+                    const newContent = readableText;
+                    const needsUpdate = (db2Entry.content !== newContent) ||
+                        (db2Entry.type !== 'constant') ||
+                        (db2Entry.enabled !== true) ||
+                        (db2Entry.prevent_recursion !== true) ||
+                        (getEntryOrderNumber_ACU(db2Entry) !== globalContentOrder) ||
+                        !isEntryPlacementMatched_ACU(db2Entry, globalFixedEntryPlacement);
+                    if (needsUpdate) {
+                        const updatedDb2Entry = applyPlacementToEntry_ACU({
+                            uid: db2Entry.uid,
+                            content: newContent,
+                            enabled: true,
+                            type: 'constant',
+                            order: globalContentOrder,
+                            prevent_recursion: true,
+                        }, globalFixedEntryPlacement);
+                        await setLorebookEntries_ACU(primaryLorebookName, [updatedDb2Entry]);
+                        logDebug_ACU('Successfully updated the global readable lorebook entry.');
+                    }
+                    else {
+                        logDebug_ACU('Global readable lorebook entry is already up-to-date.');
+                    }
+                }
+                else if (createIfNeeded) {
+                    const newDb2Entry = applyPlacementToEntry_ACU({
+                        comment: READABLE_LOREBOOK_COMMENT,
+                        content: readableText,
+                        keys: ['TavernDB-ACU-ReadableDataTable-Key'],
+                        enabled: true,
+                        type: 'constant',
+                        order: globalContentOrder,
+                        prevent_recursion: true,
+                    }, globalFixedEntryPlacement);
+                    await createLorebookEntries_ACU(primaryLorebookName, [newDb2Entry]);
+                    logDebug_ACU('Global readable lorebook entry not found. Created a new one.');
+                }
+                // [新增] 创建 WrapperStart 条目
+                const wrapperStartEntry = entries.find(e => e.comment === WRAPPER_START_COMMENT);
+                const wrapperStartContent = '<最新数据与记录>\n以下是在这个时间点，当前场景下剧情相关的最新数据与记录，你在进行剧情分析时必须以此最新的数据为准，以下数据与记录的优先级高于其他任何背景设定：\n\n';
+                if (!wrapperStartEntry) {
+                    await createLorebookEntries_ACU(primaryLorebookName, [applyPlacementToEntry_ACU({
+                            comment: WRAPPER_START_COMMENT,
+                            content: wrapperStartContent,
+                            keys: ['TavernDB-ACU-WrapperStart-Key'],
+                            enabled: true,
+                            type: 'constant',
+                            order: wrapperStartOrder,
+                            prevent_recursion: true,
+                        }, globalFixedIndexPlacement)]);
+                    logDebug_ACU('Created wrapper start entry.');
+                }
+                else {
+                    const wrapperStartNeedsUpdate = wrapperStartEntry.content !== wrapperStartContent ||
+                        wrapperStartEntry.enabled !== true ||
+                        wrapperStartEntry.type !== 'constant' ||
+                        wrapperStartEntry.prevent_recursion !== true ||
+                        getEntryOrderNumber_ACU(wrapperStartEntry) !== wrapperStartOrder ||
+                        !isEntryPlacementMatched_ACU(wrapperStartEntry, globalFixedIndexPlacement);
+                    if (wrapperStartNeedsUpdate) {
+                        await setLorebookEntries_ACU(primaryLorebookName, [
+                            applyPlacementToEntry_ACU({
+                                uid: wrapperStartEntry.uid,
+                                content: wrapperStartContent,
+                                enabled: true,
+                                type: 'constant',
+                                order: wrapperStartOrder,
+                                prevent_recursion: true,
+                            }, globalFixedIndexPlacement)
+                        ]);
+                    }
+                }
+                // [新增] 创建或更新 MemoryStart 条目（整合总结表表头）
+                const MEMORY_START_COMMENT = isoPrefix + (isImport ? `${IMPORT_PREFIX}TavernDB-ACU-MemoryStart` : 'TavernDB-ACU-MemoryStart');
+                const MEMORY_END_COMMENT = isoPrefix + (isImport ? `${IMPORT_PREFIX}TavernDB-ACU-MemoryEnd` : 'TavernDB-ACU-MemoryEnd');
+                const memoryStartEntry = entries.find(e => e.comment === MEMORY_START_COMMENT);
+                const memoryEndEntry = entries.find(e => e.comment === MEMORY_END_COMMENT);
+                // 对外世界书只由可见列驱动；隐藏历史数据不能制造空壳记忆条目。
+                const hasSummaryData = hasNonEmptyVisibleCell_ACU(summaryTable);
+                if (!hasSummaryData) {
+                    // [修复] 没有总结表数据时，删除已存在的 MemoryStart/MemoryEnd 条目
+                    const memoryEntriesToDelete = [];
+                    if (memoryStartEntry)
+                        memoryEntriesToDelete.push(memoryStartEntry.uid);
+                    if (memoryEndEntry)
+                        memoryEntriesToDelete.push(memoryEndEntry.uid);
+                    if (memoryEntriesToDelete.length > 0) {
+                        await deleteLorebookEntries_ACU(primaryLorebookName, memoryEntriesToDelete);
+                        logDebug_ACU(`Deleted ${memoryEntriesToDelete.length} MemoryStart/MemoryEnd entries because summary table is empty.`);
+                    }
+                }
+                else {
+                    // 有总结表数据时，正常创建或更新 MemoryStart/MemoryEnd 条目
+                    // 准备总结表表头内容
+                    let summaryHeaderContent = '';
+                    const summaryHeaders = getWorldbookBodyColumns_ACU(summaryTable)
+                        .map(column => column.header);
+                    if (summaryHeaders.length > 0) {
+                        summaryHeaderContent = `# ${summaryTable.name}\n\n| ${summaryHeaders.join(' | ')} |\n|${summaryHeaders.map(() => '---').join('|')}|`;
+                    }
+                    // 构建 MemoryStart 条目内容
+                    let memoryStartContent = '<过往记忆>\n\n以下是你回忆起的跟当前剧情有关的过往的记忆，你要特地注意该记忆所标注的时间，以及分析与当前剧情的相关性，完美地将其融入本轮的剧情编写中：\n\n';
+                    if (summaryHeaderContent) {
+                        memoryStartContent += summaryHeaderContent + '\n\n';
+                    }
+                    // =========================
+                    // [总结表] 3-depth 成组对齐：
+                    // - MemoryStart / 总结行条目 / MemoryEnd 只占用连续 3 个 order(深度)
+                    // - 这 3 个深度不能与任何已有条目重合，且必须紧挨在一起
+                    // =========================
+                    const baseSummaryPrefix2 = isImport ? `${IMPORT_PREFIX}总结条目` : '总结条目';
+                    const baseSmallSummaryPrefix2 = isImport ? `${IMPORT_PREFIX}小总结条目` : '小总结条目';
+                    const SUMMARY_ENTRY_PREFIX2 = isoPrefix + baseSummaryPrefix2;
+                    const SMALL_SUMMARY_PREFIX2 = isoPrefix + baseSmallSummaryPrefix2;
+                    const summaryOrderBlockBase = allocConsecutiveOrderBlock_ACU(usedOrders, 3, Math.max(1, summaryFixedEntryPlacement.order - 1), 1, 99999);
+                    const memoryStartOrder = summaryOrderBlockBase;
+                    const summaryDataOrder = summaryOrderBlockBase + 1;
+                    const memoryEndOrder = summaryOrderBlockBase + 2;
+                    // 将"总结条目/小总结条目"统一挪到 summaryDataOrder（多条共用同一深度）
+                    const summaryEntriesToReorder = entries.filter(e => {
+                        const c = e?.comment || '';
+                        return c.startsWith(SUMMARY_ENTRY_PREFIX2) || c.startsWith(SMALL_SUMMARY_PREFIX2);
+                    });
+                    if (summaryEntriesToReorder.length > 0) {
+                        await setLorebookEntries_ACU(primaryLorebookName, summaryEntriesToReorder.map(e => applyPlacementToEntry_ACU({ uid: e.uid, order: summaryDataOrder }, summaryFixedEntryPlacement)));
+                    }
+                    if (!memoryStartEntry) {
+                        // 创建新条目
+                        await createLorebookEntries_ACU(primaryLorebookName, [applyPlacementToEntry_ACU({
+                                comment: MEMORY_START_COMMENT,
+                                content: memoryStartContent,
+                                keys: ['AM'],
+                                enabled: true,
+                                type: 'keyword',
+                                order: memoryStartOrder,
+                                prevent_recursion: true,
+                            }, summaryFixedIndexPlacement)]);
+                    }
+                    else {
+                        // 更新现有条目（内容/深度）
+                        const needsUpdate = (memoryStartEntry.content !== memoryStartContent) ||
+                            (getEntryOrderNumber_ACU(memoryStartEntry) !== memoryStartOrder) ||
+                            !isEntryPlacementMatched_ACU(memoryStartEntry, summaryFixedIndexPlacement);
+                        if (needsUpdate) {
+                            await setLorebookEntries_ACU(primaryLorebookName, [{
+                                    ...applyPlacementToEntry_ACU({
+                                        uid: memoryStartEntry.uid,
+                                        content: memoryStartContent,
+                                        order: memoryStartOrder,
+                                        enabled: true,
+                                        type: 'keyword',
+                                        prevent_recursion: true,
+                                        keys: memoryStartEntry.keys || memoryStartEntry.key || ['AM'],
+                                    }, summaryFixedIndexPlacement)
+                                }]);
+                        }
+                    }
+                    // [新增] 创建 MemoryEnd 条目
+                    if (!memoryEndEntry) {
+                        await createLorebookEntries_ACU(primaryLorebookName, [applyPlacementToEntry_ACU({
+                                comment: MEMORY_END_COMMENT,
+                                content: '</过往记忆>',
+                                keys: ['AM'],
+                                enabled: true,
+                                type: 'keyword',
+                                order: memoryEndOrder,
+                                prevent_recursion: true,
+                            }, summaryFixedIndexPlacement)]);
+                    }
+                    else {
+                        const needsUpdate = (getEntryOrderNumber_ACU(memoryEndEntry) !== memoryEndOrder) ||
+                            !isEntryPlacementMatched_ACU(memoryEndEntry, summaryFixedIndexPlacement);
+                        if (needsUpdate) {
+                            await setLorebookEntries_ACU(primaryLorebookName, [{
+                                    ...applyPlacementToEntry_ACU({
+                                        uid: memoryEndEntry.uid,
+                                        order: memoryEndOrder,
+                                        enabled: true,
+                                        type: 'keyword',
+                                        prevent_recursion: true,
+                                        keys: memoryEndEntry.keys || memoryEndEntry.key || ['AM'],
+                                    }, summaryFixedIndexPlacement)
+                                }]);
+                        }
+                    }
+                } // end of hasSummaryData
+                // [新增] 创建 WrapperEnd 条目
+                // [修复2026-03-29] 使用 globalWrapperBlockBase + 2 作为 wrapperEndOrder（已在上方通过 allocConsecutiveOrderBlock_ACU 分配）
+                const wrapperEndEntry = entries.find(e => e.comment === WRAPPER_END_COMMENT);
+                const wrapperEndContent = '</最新数据与记录>';
+                if (!wrapperEndEntry) {
+                    await createLorebookEntries_ACU(primaryLorebookName, [applyPlacementToEntry_ACU({
+                            comment: WRAPPER_END_COMMENT,
+                            content: wrapperEndContent,
+                            keys: ['TavernDB-ACU-WrapperEnd-Key'],
+                            enabled: true,
+                            type: 'constant',
+                            order: wrapperEndOrder,
+                            prevent_recursion: true,
+                        }, globalFixedIndexPlacement)]);
+                    logDebug_ACU('Created wrapper end entry.');
+                }
+                else {
+                    const wrapperEndNeedsUpdate = wrapperEndEntry.content !== wrapperEndContent ||
+                        wrapperEndEntry.enabled !== true ||
+                        wrapperEndEntry.type !== 'constant' ||
+                        wrapperEndEntry.prevent_recursion !== true ||
+                        getEntryOrderNumber_ACU(wrapperEndEntry) !== wrapperEndOrder ||
+                        !isEntryPlacementMatched_ACU(wrapperEndEntry, globalFixedIndexPlacement);
+                    if (wrapperEndNeedsUpdate) {
+                        await setLorebookEntries_ACU(primaryLorebookName, [
+                            applyPlacementToEntry_ACU({
+                                uid: wrapperEndEntry.uid,
+                                content: wrapperEndContent,
+                                enabled: true,
+                                type: 'constant',
+                                order: wrapperEndOrder,
+                                prevent_recursion: true,
+                            }, globalFixedIndexPlacement)
+                        ]);
+                    }
+                }
+            }
+            catch (error) {
+                logError_ACU('Failed to get or update readable lorebook entry:', error);
+            }
+        }
+    }
+    async function deleteAllGeneratedEntries_ACU$1(targetLorebook = null) {
+        const primaryLorebookName = targetLorebook || (await getInjectionTargetLorebook_ACU());
+        if (!primaryLorebookName)
+            return;
+        try {
+            const allEntries = await getLorebookEntries_ACU(primaryLorebookName);
+            // [修改] 根据隔离状态构建删除逻辑
+            const isolationPrefix = getIsolationPrefix_ACU();
+            const basePrefixes = [
+                'TavernDB-ACU-ReadableDataTable',
+                'TavernDB-ACU-OutlineTable',
+                '重要人物条目',
+                'TavernDB-ACU-ImportantPersonsIndex',
+                '总结条目',
+                '小总结条目',
+                'TavernDB-ACU-CustomExport',
+                'TavernDB-ACU-WrapperStart',
+                'TavernDB-ACU-WrapperEnd',
+                'TavernDB-ACU-MemoryStart',
+                'TavernDB-ACU-MemoryEnd',
+                'TavernDB-ACU-PersonsHeader'
+            ];
+            // [修改] 使用 knownCustomEntryNames 增强删除逻辑
+            const knownNames = settings_ACU.knownCustomEntryNames || [];
+            // [新增] 获取当前配置的预期前缀作为补充 (防止 knownNames 丢失)
+            const currentConfigPrefixes = new Set();
+            if (currentJsonTableData_ACU) {
+                const tableKeys = getSortedSheetKeys_ACU(currentJsonTableData_ACU);
+                tableKeys.forEach(sheetKey => {
+                    const table = currentJsonTableData_ACU[sheetKey];
+                    if (table && table.exportConfig && table.exportConfig.enabled) {
+                        const entryName = table.exportConfig.entryName || table.name;
+                        if (entryName) {
+                            currentConfigPrefixes.add(entryName);
+                        }
+                    }
+                });
+            }
+            const importPrefix = getImportStablePrefix_ACU$1();
+            const uidsToDelete = allEntries
+                .filter(entry => {
+                if (!entry.comment)
+                    return false;
+                // [严重问题修复] 外部导入生成的条目一律不参与“自动清理”
+                // 说明：切回脚本/读不到聊天表格数据时，可能会触发 deleteAllGeneratedEntries_ACU 清理旧条目；
+                // 但外部导入条目应被视为第三方条目，只允许用户手动清理/删除。
+                if (settings_ACU.dataIsolationEnabled) {
+                    if (isolationPrefix && entry.comment.startsWith(isolationPrefix + importPrefix))
+                        return false;
+                }
+                else {
+                    if (entry.comment.startsWith(importPrefix))
+                        return false;
+                }
+                if (settings_ACU.dataIsolationEnabled) {
+                    // 隔离模式：只删除匹配当前标识前缀的
+                    if (!isolationPrefix)
+                        return false;
+                    // 1. 基础前缀
+                    if (basePrefixes.some(prefix => entry.comment.startsWith(isolationPrefix + prefix)))
+                        return true;
+                    // 2. 已知自定义条目 (Known List) - 必须匹配隔离前缀
+                    if (knownNames.includes(entry.comment) && entry.comment.startsWith(isolationPrefix))
+                        return true;
+                    // 3. 当前配置前缀 (Fallback)
+                    for (const customPrefix of currentConfigPrefixes) {
+                        if (entry.comment.startsWith(isolationPrefix + customPrefix))
+                            return true;
+                    }
+                    return false;
+                }
+                else {
+                    // 非隔离模式
+                    if (entry.comment.startsWith('ACU-['))
+                        return false; // 避开隔离数据
+                    // 1. 基础前缀
+                    if (basePrefixes.some(prefix => entry.comment.startsWith(prefix)))
+                        return true;
+                    // 2. 已知自定义条目 (Known List) - 必须不带隔离前缀(或者说我们假设knownNames存了完整名，这里只需检查它是否不以ACU-[开头)
+                    // 其实 knownNames 可能包含带隔离前缀的（如果是切模式过来的）。我们只删非隔离的。
+                    if (knownNames.includes(entry.comment) && !entry.comment.startsWith('ACU-['))
+                        return true;
+                    // 3. 当前配置前缀 (Fallback)
+                    for (const customPrefix of currentConfigPrefixes) {
+                        if (entry.comment.startsWith(customPrefix))
+                            return true;
+                    }
+                    return false;
+                }
+            })
+                .map(entry => entry.uid);
+            if (uidsToDelete.length > 0) {
+                await deleteLorebookEntries_ACU(primaryLorebookName, uidsToDelete);
+                logDebug_ACU(`Successfully deleted ${uidsToDelete.length} generated database entries for new chat.`);
+                // [新增] 清理 knownCustomEntryNames 中属于当前隔离环境的记录
+                // 因为我们已经把它们删了。
+                // 注意：如果是“新聊天”，我们其实是重置。
+                if (settings_ACU.knownCustomEntryNames) {
+                    if (settings_ACU.dataIsolationEnabled) {
+                        settings_ACU.knownCustomEntryNames = settings_ACU.knownCustomEntryNames.filter((n) => !n.startsWith(isolationPrefix));
+                    }
+                    else {
+                        settings_ACU.knownCustomEntryNames = settings_ACU.knownCustomEntryNames.filter((n) => n.startsWith('ACU-[')); // 只保留隔离的
+                    }
+                    saveSettings_ACU();
+                }
+            }
+        }
+        catch (error) {
+            logError_ACU('Failed to delete generated lorebook entries:', error);
+        }
+    }
+    function migrateLegacyAutoMergedOrderBeforeTailRepair_ACU(data) {
+        let changed = false;
+        Object.entries(data).forEach(([sheetKey, sheet]) => {
+            if (!sheetKey.startsWith('sheet_') || !sheet || typeof sheet !== 'object')
+                return;
+            const content = sheet.content;
+            const header = Array.isArray(content) ? content[0] : null;
+            if (!Array.isArray(header) || !['纪要表', '总结表'].includes(String(sheet.name || '')))
+                return;
+            content.slice(1).forEach((row) => {
+                var _a;
+                if (!Array.isArray(row) || row.length !== header.length + 1 || row[row.length - 1] !== 'auto_merged')
+                    return;
+                const rowId = String(row[0] ?? '').trim();
+                const autoMergedOrder = ((_a = settings_ACU).autoMergedOrder || (_a.autoMergedOrder = {}));
+                const order = Array.isArray(autoMergedOrder[sheetKey]) ? autoMergedOrder[sheetKey] : (autoMergedOrder[sheetKey] = []);
+                if (!rowId || order.some(id => String(id) === rowId))
+                    return;
+                order.push(rowId);
+                changed = true;
+            });
+        });
+        return changed;
+    }
+    /**
+     * 阶段 E：可选 canonical 输入。
+     *
+     * 调用链刚完成的 authoritative post-save replay（来自 applyVisualizerPendingDataOps_ACU）
+     * 可直接作为 merged refresh 的基底，避免 mergeAllIndependentTables_ACU 内部再从聊天
+     * 完整 replay 一次（v2 模式内部调用 loadTableStateFromFramesV2_ACU）。
+     *
+     * 提供 canonicalData 时：
+     * - 仍执行 loadAllChatMessages_ACU（世界书/其他派生刷新需要最新聊天数组）；
+     * - 跳过 mergeAllIndependentTables_ACU 的整链重放，直接用调用方提供的 canonical 数据；
+     * - 规范化、自愈、排序、世界书、UI 副作用照常执行（不把去重 replay 写成跳过 refresh）。
+     *
+     * 不提供时保持原行为（冷路径全量回放），兼容全部既有调用方。
+     */
+    async function refreshMergedDataAndNotify_ACU(options = {}) {
+        // 重新加载聊天记录（canonical 快照路径也保留：世界书派生刷新依赖最新聊天数组）
+        await loadAllChatMessages_ACU();
+        let removedNullRowCount = 0;
+        let canonicalIssues = [];
+        let integrityFixed = false;
+        let degraded = false;
+        let nullRowCleanupPersisted = 'skipped_no_changes';
+        let nullRowCleanupError;
+        let nullRowCleanupMessageIndex;
+        // 合并数据 (使用新的独立表合并逻辑)
+        let mergedData = null;
+        try {
+            if (options.canonicalData && typeof options.canonicalData === 'object') {
+                mergedData = JSON.parse(JSON.stringify(options.canonicalData));
+            }
+            else {
+                mergedData = await mergeAllIndependentTables_ACU();
+            }
+            // 单表隔离信息在合并函数内已做逐表 try/catch，正常路径下不会整体抛错。
+            // 这里仅用于捕获非预期异常并补充诊断上下文，不吞掉异常。
+            const quarantined = consumeLastMergeQuarantinedSheetKeys_ACU();
+            if (quarantined.length > 0) {
+                degraded = true;
+                logWarn_ACU(`[数据加载] 表格合并已隔离 ${quarantined.length} 张异常表：${quarantined.join('、')}，其余表正常加载。`);
+            }
+            const mergeWarnings = consumeLastMergeWarnings_ACU();
+            mergeWarnings.forEach(w => logWarn_ACU(w));
+        }
+        catch (error) {
+            degraded = true;
+            logError_ACU('[数据加载] 表格合并失败，已保留可用数据并降级。', error);
+            // 不吞掉异常：吞掉会让 _set_currentJsonTableData_ACU 停留在旧状态，产生更隐蔽的不一致。
+            throw error;
+        }
+        // 当回溯找不到任何表格数据时（mergedData 为 null），
+        // 优先用"已保存指导表的物化结构（不展开 seedRows）"作为基底；
+        // 若不存在指导表，才使用"模板结构（不展开预置数据）"。
+        if (!mergedData) {
+            const currentIsolationKey = getCurrentIsolationKey_ACU();
+            const guide = getChatSheetGuideDataForIsolationKey_ACU(currentIsolationKey);
+            if (guide && typeof guide === 'object' && Object.keys(guide).some(k => k.startsWith('sheet_'))) {
+                logDebug_ACU('[回溯空数据] 无历史表格数据：使用已保存指导表物化结构（不展开 seedRows）作为基底。');
+                mergedData = materializeDataFromSheetGuide_ACU(guide, { includeSeedRows: false });
+                _set_currentJsonTableData_ACU(mergedData);
+            }
+            else {
+                logDebug_ACU('[回溯空数据] 无历史表格数据且无指导表：使用模板结构（不展开预置数据）。');
+                const templateData = parseTableTemplateJson_ACU({ stripSeedRows: true }); // 仅结构，不携带模板预置数据行
+                if (templateData) {
+                    mergedData = templateData;
+                    _set_currentJsonTableData_ACU(templateData);
+                }
+                else {
+                    // 极端兜底：模板也解析失败，设为空对象
+                    mergedData = { mate: { type: 'chatSheets', version: 1 } };
+                    _set_currentJsonTableData_ACU(mergedData);
+                    logWarn_ACU('[回溯空数据] 模板解析失败，currentJsonTableData_ACU 设为最小空结构。');
+                }
+            }
+            // UI 选择器刷新由 presentation 层调用方负责
+        }
+        else {
+            // 旧版本把自动合并状态错误地追加为无表头的业务单元格；只修复精确的
+            // 历史尾标记形态，其他行宽错误仍由后续 canonical/V2 校验拒绝。
+            if (migrateLegacyAutoMergedOrderBeforeTailRepair_ACU(mergedData)) {
+                // 先迁移状态再剥离尾标记，避免下一轮自动合并重复处理历史纪要。
+                saveSettings_ACU();
+                integrityFixed = true;
+            }
+            const repairedAutoMergedSheetKeys = repairLegacyAutoMergedRowTails_ACU(mergedData);
+            if (repairedAutoMergedSheetKeys.length > 0) {
+                integrityFixed = true;
+                logDebug_ACU(`[数据修复] 已移除历史 auto_merged 越界尾列：${repairedAutoMergedSheetKeys.join('、')}`);
+            }
+            const normalization = normalizeCanonicalTableRows_ACU(mergedData);
+            removedNullRowCount = normalization.removedRows.length;
+            canonicalIssues = normalization.errors.map(issue => ({ ...issue }));
+            const cleanupSheetDataByKey = Object.fromEntries([...new Set(normalization.removedRows.map(issue => issue.sheetKey))]
+                .filter(sheetKey => sheetKey.startsWith('sheet_') && mergedData[sheetKey])
+                .map(sheetKey => [sheetKey, JSON.parse(JSON.stringify(mergedData[sheetKey]))]));
+            if (normalization.removedRows.length > 0) {
+                logWarn_ACU(`[数据修复] 已移除 ${normalization.removedRows.length} 条缺少 row_id 的损坏数据行。`);
+                integrityFixed = true;
+            }
+            if (normalization.errors.length > 0) {
+                degraded = true;
+                logWarn_ACU(`[数据修复] 发现 ${normalization.errors.length} 条无法自动合并的表格行问题。`);
+            }
+            if (normalization.removedRows.length > 0) {
+                if (normalization.errors.length > 0) {
+                    nullRowCleanupPersisted = 'skipped_invalid_data';
+                }
+                else {
+                    const cleanupResult = await persistNullRowCleanupShards_ACU({
+                        sheetDataByKey: cleanupSheetDataByKey,
+                        isolationKey: getCurrentIsolationKey_ACU(),
+                    });
+                    nullRowCleanupPersisted = cleanupResult.status;
+                    nullRowCleanupError = cleanupResult.error;
+                    nullRowCleanupMessageIndex = cleanupResult.messageIndex;
+                    if (cleanupResult.status !== 'persisted') {
+                        degraded = true;
+                    }
+                    if (cleanupResult.status === 'failed') {
+                        logWarn_ACU('[数据修复] 空 row_id 已从内存数据移除，但 V2 shard 自愈持久化失败。', cleanupResult.error);
+                    }
+                }
+            }
+            if (integrityFixed) {
+                logDebug_ACU('数据完整性已完成受控修复。');
+            }
+            // [修复] 强制稳定顺序（用户手动顺序优先，否则模板顺序）
+            const stableKeys = getSortedSheetKeys_ACU(mergedData);
+            mergedData = reorderDataBySheetKeys_ACU(mergedData, stableKeys);
+            _set_currentJsonTableData_ACU(mergedData);
+            logDebug_ACU('Updated currentJsonTableData_ACU with independently merged data.');
+            // UI 选择器刷新由 presentation 层调用方负责
+        }
+        // 更新世界书
+        try {
+            await updateReadableLorebookEntry_ACU(true, false, null, mergedData);
+            logDebug_ACU('Updated worldbook entries with merged data.');
+        }
+        catch (error) {
+            degraded = true;
+            logWarn_ACU('[数据恢复] 表格数据已加载到内存，但世界书刷新失败；保留可读和可导出数据。', error);
+        }
+        // 返回结果，UI 通知由 presentation 层调用方负责
+        return {
+            mergedData,
+            integrityFixed,
+            removedNullRowCount,
+            canonicalIssues,
+            degraded,
+            nullRowCleanupPersisted,
+            ...(nullRowCleanupError ? { nullRowCleanupError } : {}),
+            ...(nullRowCleanupMessageIndex !== undefined ? { nullRowCleanupMessageIndex } : {}),
+        };
+    }
+    async function loadAllChatMessages_ACU() {
+        if (!coreApisAreReady_ACU || !isWorldbookApiAvailable_ACU())
+            return;
+        try {
+            const chatLen = getChatLength_ACU();
+            const lastMessageId = chatLen > 0 ? chatLen - 1 : -1;
+            if (lastMessageId < 0) {
+                _set_allChatMessages_ACU([]);
+                logDebug_ACU('No chat messages (ACU).');
+                return;
+            }
+            const messagesFromApi = await getChatMessages_ACU(`0-${lastMessageId}`, {
+                include_swipes: false,
+            });
+            if (messagesFromApi && messagesFromApi.length > 0) {
+                _set_allChatMessages_ACU(messagesFromApi.map((msg, idx) => ({ ...msg, id: idx }))); // Add simple index for now
+                logDebug_ACU(`ACU Loaded ${allChatMessages_ACU.length} messages for: ${currentChatFileIdentifier_ACU}.`);
+            }
+            else {
+                _set_allChatMessages_ACU([]);
+            }
+        }
+        catch (error) {
+            logError_ACU('ACU获取聊天记录失败: ' + error.message);
+            _set_allChatMessages_ACU([]);
+        }
+    }
+    function normalizeWorldbookListNames_ACU(bookList) {
+        if (!Array.isArray(bookList))
+            return [];
+        return bookList
+            .map(item => String(typeof item === 'object' && item !== null ? item.name || '' : item || '').trim())
+            .filter(Boolean);
+    }
+    async function getWorldbookNames_ACU() {
+        const bookNames = await listLorebooks_ACU();
+        return normalizeWorldbookListNames_ACU(bookNames);
+    }
+    class StrictLorebookReadError_ACU extends Error {
+        constructor(result) {
+            super(`StrictLorebookRead:${result.status}`);
+            this.name = 'StrictLorebookReadError_ACU';
+            this.status = result.status;
+            this.source = result.source;
+            this.validationPolicy = result.validationPolicy;
+            this.runId = result.runId;
+            this.failedBooks = result.failedBooks.map(failure => ({ ...failure }));
+            this.invalidBookNames = [...result.invalidBookNames];
+            this.staleBookNames = [...result.staleBookNames];
+        }
+    }
+    function createStrictLorebookReadError_ACU(result) {
+        return new StrictLorebookReadError_ACU(result);
+    }
+    function isStrictLorebookReadError_ACU(error) {
+        if (error instanceof StrictLorebookReadError_ACU)
+            return true;
+        if (!(error instanceof Error) || error.name !== 'StrictLorebookReadError_ACU')
+            return false;
+        const candidate = error;
+        return typeof candidate.status === 'string'
+            && typeof candidate.source === 'string'
+            && typeof candidate.validationPolicy === 'string'
+            && typeof candidate.runId === 'string'
+            && Array.isArray(candidate.failedBooks)
+            && Array.isArray(candidate.invalidBookNames)
+            && Array.isArray(candidate.staleBookNames);
+    }
+    function summarizeStrictLorebookReadError_ACU(error) {
+        return summarizeStrictLorebookReadError_ACU$1(error);
+    }
+    function normalizeRequestedLorebookNames_ACU(bookNames) {
+        return [...new Set((Array.isArray(bookNames) ? bookNames : [])
+                .map(name => String(name || '').trim())
+                .filter(Boolean))];
+    }
+    function cloneLorebookReadValue_ACU(value) {
+        if (Array.isArray(value))
+            return value.map(cloneLorebookReadValue_ACU);
+        if (!value || typeof value !== 'object')
+            return value;
+        const copy = {};
+        for (const [key, item] of Object.entries(value))
+            copy[key] = cloneLorebookReadValue_ACU(item);
+        return copy;
+    }
+    function cloneLorebookEntriesForRead_ACU(entries, bookName) {
+        return (Array.isArray(entries) ? entries : []).map(entry => ({
+            ...cloneLorebookReadValue_ACU(entry),
+            book: bookName,
+        }));
+    }
+    function getStrictLorebookContextStatus_ACU(context) {
+        if (!context)
+            return null;
+        if (context.isAborted?.())
+            return 'aborted';
+        if (context.isActive && !context.isActive())
+            return 'scope_changed';
         return null;
+    }
+    function classifyStrictLorebookReadError_ACU(error) {
+        const category = classifyLorebookReadError_ACU(error);
+        // abort/scope_changed 已由 context 状态机处理；此处只关心书级分类。
+        if (category === 'lorebook_not_found')
+            return 'lorebook_not_found';
+        if (category === 'api_unavailable')
+            return 'api_unavailable';
+        return 'unknown';
+    }
+    async function readStrictLorebookBook_ACU(bookName, context) {
+        const beforeStatus = getStrictLorebookContextStatus_ACU(context);
+        if (beforeStatus)
+            return { bookName, status: beforeStatus, entries: [] };
+        try {
+            const entries = await getLorebookEntriesRequired_ACU(bookName);
+            const afterStatus = getStrictLorebookContextStatus_ACU(context);
+            if (afterStatus)
+                return { bookName, status: afterStatus, entries: [] };
+            return { bookName, status: 'success', entries: cloneLorebookEntriesForRead_ACU(entries, bookName) };
+        }
+        catch (error) {
+            const failureStatus = getStrictLorebookContextStatus_ACU(context);
+            if (failureStatus)
+                return { bookName, status: failureStatus, entries: [] };
+            return { bookName, status: 'read_failed', entries: [], errorCategory: classifyStrictLorebookReadError_ACU(error) };
+        }
+    }
+    async function getStrictLorebookBookRead_ACU(bookName, context) {
+        if (!context)
+            return readStrictLorebookBook_ACU(bookName);
+        const existing = context.bookEntriesPromises.get(bookName);
+        if (existing)
+            return existing;
+        const promise = readStrictLorebookBook_ACU(bookName, context);
+        context.bookEntriesPromises.set(bookName, promise);
+        return promise;
+    }
+    async function getStrictLorebookAvailableBookNames_ACU(context) {
+        const availableBookNames = await (context?.availableBookNamesPromise ?? listLorebooks_ACU());
+        return normalizeWorldbookListNames_ACU(availableBookNames);
+    }
+    async function getLorebookEntriesStrict_ACU(bookNames = [], options) {
+        let requestedBookNames = normalizeRequestedLorebookNames_ACU(bookNames);
+        const baseResult = {
+            source: options.source,
+            validationPolicy: options.validationPolicy,
+            runId: options.runId,
+            entriesByBook: {},
+            invalidBookNames: [],
+            failedBookNames: [],
+            failedBooks: [],
+            staleBookNames: [],
+        };
+        const initialStatus = getStrictLorebookContextStatus_ACU(options.context);
+        if (initialStatus)
+            return { ...baseResult, status: initialStatus };
+        if (options.validationPolicy === 'enumerate_all') {
+            try {
+                requestedBookNames = await getStrictLorebookAvailableBookNames_ACU(options.context);
+            }
+            catch {
+                const failureStatus = getStrictLorebookContextStatus_ACU(options.context);
+                return { ...baseResult, status: failureStatus || 'read_failed' };
+            }
+        }
+        else if (options.validationPolicy === 'validate_list') {
+            try {
+                const availableBookNames = await getStrictLorebookAvailableBookNames_ACU(options.context);
+                const resolvedNames = requestedBookNames.map(name => ({
+                    requested: name,
+                    resolved: resolveLorebookNameFromList_ACU(name, availableBookNames),
+                }));
+                baseResult.invalidBookNames = resolvedNames.filter(item => !item.resolved).map(item => item.requested);
+                requestedBookNames = [...new Set(resolvedNames.map(item => item.resolved).filter((name) => !!name))];
+                if (baseResult.invalidBookNames.length > 0) {
+                    if (options.notFoundPolicy === 'isolate_stale') {
+                        // 候选作用域：catalog 阶段不在列表的书直接隔离（记入 stale），继续读取其余候选。
+                        baseResult.staleBookNames.push(...baseResult.invalidBookNames);
+                        baseResult.invalidBookNames = [];
+                    }
+                    else {
+                        return { ...baseResult, status: 'invalid_selection' };
+                    }
+                }
+            }
+            catch {
+                const failureStatus = getStrictLorebookContextStatus_ACU(options.context);
+                return { ...baseResult, status: failureStatus || 'read_failed' };
+            }
+        }
+        const reads = await Promise.all(requestedBookNames.map(name => getStrictLorebookBookRead_ACU(name, options.context)));
+        const finalStatus = getStrictLorebookContextStatus_ACU(options.context);
+        if (finalStatus === 'aborted' || reads.some(read => read.status === 'aborted')) {
+            return { ...baseResult, status: 'aborted' };
+        }
+        if (finalStatus === 'scope_changed' || reads.some(read => read.status === 'scope_changed')) {
+            return { ...baseResult, status: 'scope_changed' };
+        }
+        // 候选作用域读取：not-found 处理由显式 policy 决定，不再硬编码为 enumerate_all 特例。
+        const canIsolateStaleTableIndexBook = options.notFoundPolicy === 'isolate_stale';
+        for (const read of reads) {
+            if (read.status === 'success') {
+                baseResult.entriesByBook[read.bookName] = cloneLorebookEntriesForRead_ACU(read.entries, read.bookName);
+                continue;
+            }
+            if (canIsolateStaleTableIndexBook && read.errorCategory === 'lorebook_not_found') {
+                baseResult.staleBookNames.push(read.bookName);
+                continue;
+            }
+            baseResult.failedBookNames.push(read.bookName);
+            baseResult.failedBooks.push({ bookName: read.bookName, errorCategory: read.errorCategory || 'unknown' });
+        }
+        return baseResult.failedBookNames.length > 0
+            ? { ...baseResult, status: 'read_failed' }
+            : { ...baseResult, status: 'success' };
+    }
+    async function getLorebookEntriesByNames_ACU(bookNames = []) {
+        const uniqueNames = [...new Set((Array.isArray(bookNames) ? bookNames : []).map((name) => String(name || '').trim()).filter(Boolean))];
+        let readTargets = uniqueNames.map(requestedName => ({ requestedName, hostName: requestedName }));
+        const entriesMap = {};
+        const canUseTavernHelper = isWorldbookApiAvailable_ACU();
+        let fallbackBooks = null;
+        // [防御] 预先验证世界书是否真实存在，过滤掉不存在的名称
+        // 防止 SillyTavern API 返回残留/缓存的不存在世界书名称导致报错
+        try {
+            const availableBooks = await listLorebooks_ACU();
+            const availableBookNames = normalizeWorldbookListNames_ACU(availableBooks);
+            if (availableBookNames.length > 0) {
+                readTargets = readTargets.flatMap(target => {
+                    const resolvedName = resolveLorebookNameFromList_ACU(target.requestedName, availableBookNames);
+                    if (resolvedName)
+                        return [{ ...target, hostName: resolvedName }];
+                    logDebug_ACU('[Worldbook] 世界书不在当前可用列表中，跳过读取。', {
+                        phase: 'read_entries',
+                        reason: 'not_in_available_list',
+                        bookName: target.requestedName,
+                    });
+                    entriesMap[target.requestedName] = []; // 为不存在的书返回空数组，保持接口一致
+                    return [];
+                });
+            }
+        }
+        catch (_e) {
+            // listLorebooks_ACU 失败时降级为不过滤，让下方原有的 try-catch 兜底
+        }
+        if (!canUseTavernHelper) {
+            fallbackBooks = await getWorldBooks_ACU$1();
+        }
+        for (const target of readTargets) {
+            const { requestedName } = target;
+            try {
+                let entries = [];
+                let hostName = target.hostName;
+                if (canUseTavernHelper) {
+                    entries = await getLorebookEntries_ACU(hostName);
+                }
+                else if (Array.isArray(fallbackBooks)) {
+                    const fallbackName = resolveLorebookNameFromList_ACU(hostName, fallbackBooks);
+                    if (fallbackName)
+                        hostName = fallbackName;
+                    const matchedBook = fallbackBooks.find((book) => book?.name === hostName);
+                    entries = normalizeLorebookEntriesForRead_ACU(matchedBook?.entries, hostName);
+                }
+                // 返回键保留调用方请求名称以兼容现有接口；条目 book 使用真实宿主名称。
+                entriesMap[requestedName] = Array.isArray(entries) ? entries.map((entry) => ({ ...entry, book: hostName })) : [];
+            }
+            catch {
+                logWarn_ACU('[Worldbook] 获取世界书条目失败，忽略该书并继续。', {
+                    phase: 'read_entries',
+                    attempt: 1,
+                    bookName: requestedName,
+                    error: { category: 'read_failed' },
+                });
+                entriesMap[requestedName] = [];
+            }
+        }
+        return entriesMap;
+    }
+    async function getWorldBooks_ACU() {
+        const bookNames = await getWorldbookNames_ACU();
+        const entriesMap = await getLorebookEntriesByNames_ACU(bookNames);
+        return bookNames.map((name) => ({
+            name,
+            entries: Array.isArray(entriesMap[name]) ? entriesMap[name] : [],
+        }));
+    }
+    function isImportTaggedLorebookEntry_ACU(entry) {
+        const rawComment = String(entry?.comment || entry?.name || '').trim();
+        if (!rawComment)
+            return false;
+        const normalizedComment = rawComment.replace(/^ACU-\[[^\]]+\]-/, '');
+        return normalizedComment.startsWith(getImportStablePrefix_ACU$1());
+    }
+    function getWorldbookCommentInfo_ACU(entry) {
+        const rawComment = String(entry?.comment || entry?.name || '').trim();
+        let normalizedComment = rawComment.replace(/^ACU-\[[^\]]+\]-/, '');
+        normalizedComment = normalizedComment.replace(/^外部导入-(?:[^-]+-)?/, '');
+        return { rawComment, normalizedComment };
+    }
+    function getWorldbookEntryKeywords_ACU(entry) {
+        const toStrArray = (v) => {
+            if (Array.isArray(v))
+                return v.filter(x => typeof x === 'string' && x.trim());
+            if (typeof v === 'string' && v.trim())
+                return [v];
+            return [];
+        };
+        return [...new Set([...toStrArray(entry?.key), ...toStrArray(entry?.keys)])].map(k => k.toLowerCase());
+    }
+    function normalizeWorldbookRawKeyList_ACU(input) {
+        const results = [];
+        const add = (val) => {
+            if (typeof val === 'string') {
+                const trimmed = val.trim();
+                if (!trimmed)
+                    return;
+                if (/^\/.+\/[a-z]*$/i.test(trimmed)) {
+                    results.push(trimmed);
+                }
+                else {
+                    trimmed.split(/[,，]/).forEach(item => {
+                        const itemTrimmed = item.trim();
+                        if (itemTrimmed)
+                            results.push(itemTrimmed);
+                    });
+                }
+            }
+            else if (Array.isArray(val)) {
+                val.forEach(add);
+            }
+        };
+        add(input);
+        return [...new Set(results)];
+    }
+    function getWorldbookPrimaryKeys_ACU(entry) {
+        const fromKeys = normalizeWorldbookRawKeyList_ACU(entry?.keys);
+        const fromKey = normalizeWorldbookRawKeyList_ACU(entry?.key);
+        return [...new Set([...fromKeys, ...fromKey])];
+    }
+    function getWorldbookSecondaryKeys_ACU(entry) {
+        const fromSecondary = normalizeWorldbookRawKeyList_ACU(entry?.keysecondary);
+        const fromFilters = normalizeWorldbookRawKeyList_ACU(entry?.filters);
+        const fromSecondaryKeys = normalizeWorldbookRawKeyList_ACU(entry?.secondary_keys);
+        return [...new Set([...fromSecondary, ...fromFilters, ...fromSecondaryKeys])];
+    }
+    function getWorldbookLogic_ACU(entry) {
+        const rawLogic = entry?.selectiveLogic !== undefined ? entry.selectiveLogic : entry?.logic;
+        if (typeof rawLogic === 'number') {
+            switch (rawLogic) {
+                case 0: return 'and_any';
+                case 1: return 'not_all';
+                case 2: return 'not_any';
+                case 3: return 'and_all';
+                default: return 'and_any';
+            }
+        }
+        const strLogic = String(rawLogic || '').trim().toLowerCase().replace(/[-_ ]/g, '');
+        if (strLogic === 'andall' || strLogic === 'all' || strLogic === '与所有')
+            return 'and_all';
+        if (strLogic === 'notany' || strLogic === 'none' || strLogic === '非任何')
+            return 'not_any';
+        if (strLogic === 'notall' || strLogic === '非所有')
+            return 'not_all';
+        if (strLogic === 'andany' || strLogic === 'any' || strLogic === '与任意')
+            return 'and_any';
+        return 'and_any';
+    }
+    function matchSingleWorldbookKey_ACU(rawKey, text, options = {}) {
+        const trimmed = String(rawKey || '').trim();
+        if (!trimmed || !text)
+            return false;
+        // 支持正则表达式语法 /pattern/flags（默认忽略大小写）
+        const regexMatch = trimmed.match(/^\/(.+)\/([a-z]*)$/i);
+        if (regexMatch) {
+            try {
+                let flags = regexMatch[2] || '';
+                if (!flags.includes('i'))
+                    flags += 'i';
+                const regex = new RegExp(regexMatch[1], flags);
+                return regex.test(text);
+            }
+            catch {
+                return false;
+            }
+        }
+        // 整词匹配支持：条目开启 match_whole_words 时，对英文/数字关键词使用单词边界保护
+        if (options.matchWholeWords === true) {
+            try {
+                const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                const regex = new RegExp(`(?:^|\\b)${escaped}(?:\\b|$)`, 'i');
+                if (regex.test(text))
+                    return true;
+                // 中文等非 ASCII 字符无英文单词边界，平滑回退包含匹配
+                if (/[^\x00-\x7F]/.test(trimmed)) {
+                    return text.toLowerCase().includes(trimmed.toLowerCase());
+                }
+                return false;
+            }
+            catch {
+                return text.toLowerCase().includes(trimmed.toLowerCase());
+            }
+        }
+        // 普通文本一律保持统一小写匹配，不区分大小写
+        return text.toLowerCase().includes(trimmed.toLowerCase());
+    }
+    function evaluateWorldbookEntryTrigger_ACU(entry, scanText) {
+        if (!entry || typeof entry !== 'object' || !scanText)
+            return false;
+        const matchOptions = {
+            matchWholeWords: entry.match_whole_words === true,
+        };
+        const primaryKeys = getWorldbookPrimaryKeys_ACU(entry);
+        if (primaryKeys.length === 0)
+            return false;
+        const primaryMatched = primaryKeys.some(key => matchSingleWorldbookKey_ACU(key, scanText, matchOptions));
+        if (!primaryMatched)
+            return false;
+        const secondaryKeys = getWorldbookSecondaryKeys_ACU(entry);
+        if (secondaryKeys.length === 0) {
+            // 无次要过滤器时，主关键字命中即触发
+            return true;
+        }
+        const logic = getWorldbookLogic_ACU(entry);
+        const totalCount = secondaryKeys.length;
+        const matchedCount = secondaryKeys.filter(key => matchSingleWorldbookKey_ACU(key, scanText, matchOptions)).length;
+        switch (logic) {
+            case 'and_all': // 与所有
+                return matchedCount === totalCount;
+            case 'not_any': // 非任何
+                return matchedCount === 0;
+            case 'and_any': // 与任意
+                return matchedCount > 0;
+            case 'not_all': // 非所有
+                return matchedCount < totalCount;
+            default:
+                return matchedCount > 0;
+        }
+    }
+    function getWorldbookEntryPlaceholderSortKey_ACU(entry) {
+        const position = normalizeLorebookPosition_ACU(entry?.position, 'at_depth_as_system');
+        const order = getEntryOrderNumber_ACU(entry);
+        const normalizedOrder = order === null ? Number.MAX_SAFE_INTEGER : order;
+        const depthValue = typeof entry?.depth === 'number' ? entry.depth : parseInt(String(entry?.depth ?? ''), 10);
+        const normalizedDepth = Number.isFinite(depthValue) ? depthValue : 0;
+        if (position === 'before_character_definition') {
+            return { segment: 0, depthRank: 0, order: normalizedOrder };
+        }
+        if (position === 'after_character_definition') {
+            return { segment: 1, depthRank: 0, order: normalizedOrder };
+        }
+        if (position === 'before_example_messages') {
+            return { segment: 1.2, depthRank: 0, order: normalizedOrder };
+        }
+        if (position === 'after_example_messages') {
+            return { segment: 1.4, depthRank: 0, order: normalizedOrder };
+        }
+        if (position === 'before_author_note') {
+            return { segment: 1.6, depthRank: 0, order: normalizedOrder };
+        }
+        if (position === 'after_author_note') {
+            return { segment: 1.8, depthRank: 0, order: normalizedOrder };
+        }
+        return { segment: 2, depthRank: -normalizedDepth, order: normalizedOrder };
+    }
+    function compareWorldbookEntriesForPlaceholder_ACU(a, b) {
+        const keyA = getWorldbookEntryPlaceholderSortKey_ACU(a);
+        const keyB = getWorldbookEntryPlaceholderSortKey_ACU(b);
+        if (keyA.segment !== keyB.segment)
+            return keyA.segment - keyB.segment;
+        if (keyA.depthRank !== keyB.depthRank)
+            return keyA.depthRank - keyB.depthRank;
+        if (keyA.order !== keyB.order)
+            return keyA.order - keyB.order;
+        const originalIndexA = Number.isFinite(a?._acuPlaceholderOriginalIndex) ? a._acuPlaceholderOriginalIndex : Number.MAX_SAFE_INTEGER;
+        const originalIndexB = Number.isFinite(b?._acuPlaceholderOriginalIndex) ? b._acuPlaceholderOriginalIndex : Number.MAX_SAFE_INTEGER;
+        if (originalIndexA !== originalIndexB)
+            return originalIndexA - originalIndexB;
+        const bookNameA = String(a?.bookName || '');
+        const bookNameB = String(b?.bookName || '');
+        if (bookNameA !== bookNameB)
+            return bookNameA.localeCompare(bookNameB, 'zh-Hans-CN');
+        const uidA = String(a?.uid ?? '');
+        const uidB = String(b?.uid ?? '');
+        return uidA.localeCompare(uidB, 'zh-Hans-CN');
+    }
+    function buildPreTakeoverSnapshotEntryMap_ACU(snapshot, expectedSignature) {
+        if (snapshot?.active !== true)
+            return null;
+        if (!expectedSignature || snapshot.selectionSignature !== expectedSignature)
+            return null;
+        const result = new Map();
+        for (const [bookName, entries] of Object.entries(snapshot.books || {})) {
+            if (!Array.isArray(entries))
+                continue;
+            const byUid = new Map();
+            for (const entry of entries) {
+                const uid = String(entry?.uid ?? '').trim();
+                if (entry?.takeoverStatus === 'pending')
+                    continue;
+                if (uid)
+                    byUid.set(uid, entry);
+            }
+            if (byUid.size > 0)
+                result.set(bookName, byUid);
+        }
+        return result.size > 0 ? result : null;
+    }
+    function decorateWorldbookEntryStateView_ACU(entry, bookName, snapshotEntries) {
+        const snapshotEntry = snapshotEntries?.get(bookName)?.get(String(entry?.uid ?? ''));
+        if (!snapshotEntry)
+            return { entry: { ...entry }, snapshotHit: false };
+        const previousKeys = Array.isArray(snapshotEntry.previousKeys) ? [...snapshotEntry.previousKeys] : [];
+        return {
+            entry: {
+                ...entry,
+                enabled: snapshotEntry.previousEnabled !== false,
+                _acuPreTakeoverSnapshotHit: true,
+                key: previousKeys,
+                keys: [...previousKeys],
+                type: snapshotEntry.previousType,
+            },
+            snapshotHit: true,
+        };
+    }
+    async function collectCombinedWorldbookEntriesByStrategy_ACU(options = {}) {
+        const logPrefix = String(options?.logPrefix || '[Worldbook]');
+        const bookNames = [...new Set((Array.isArray(options?.bookNames) ? options.bookNames : []).map((name) => String(name || '').trim()).filter(Boolean))];
+        const excludeEntry = typeof options?.excludeEntry === 'function' ? options.excludeEntry : () => false;
+        const entryScope = typeof options?.entryScope === 'function' ? options.entryScope : () => true;
+        const includeEntry = typeof options?.includeEntry === 'function' ? options.includeEntry : () => true;
+        const isSelected = typeof options?.isSelected === 'function' ? options.isSelected : () => true;
+        const forceIncludeEntry = typeof options?.forceIncludeEntry === 'function' ? options.forceIncludeEntry : () => false;
+        const excludeDisabledEntries = options?.excludeDisabledEntries !== false;
+        const includeConstantEntriesInBaseScan = options?.includeConstantEntriesInBaseScan === true;
+        const sortEntries = typeof options?.sortEntries === 'function' ? options.sortEntries : compareWorldbookEntriesForPlaceholder_ACU;
+        const entryStateView = options?.entryStateView === 'pre_takeover' ? 'pre_takeover' : 'live';
+        const snapshotEntries = entryStateView === 'pre_takeover'
+            ? buildPreTakeoverSnapshotEntryMap_ACU(options?.entryStateSnapshot, String(options?.entryStateSnapshotSignature || '').trim())
+            : null;
+        let snapshotHitCount = 0;
+        let snapshotMissCount = 0;
+        let entryCount = 0;
+        if (bookNames.length === 0) {
+            logWarn_ACU(`${logPrefix} 没有找到任何世界书，内容将为空`);
+            return [];
+        }
+        const providedEntriesMap = options?.entriesByBook;
+        let entriesMap = providedEntriesMap && typeof providedEntriesMap === 'object'
+            ? providedEntriesMap
+            : null;
+        if (!entriesMap && options?.readContext) {
+            // 请求级上下文：只读取候选作用域内的书，物理读取由 context 去重与限流。
+            const targets = await resolveLorebookReadTargets_ACU(options.readContext, bookNames);
+            entriesMap = {};
+            await Promise.all(targets.map(async (target) => {
+                if (!target.hostName)
+                    return;
+                entriesMap[target.requestedName] = await options.readContext.readBookEntries(target.hostName);
+            }));
+        }
+        if (!entriesMap) {
+            entriesMap = await getLorebookEntriesByNames_ACU(bookNames);
+        }
+        let allEntries = [];
+        let placeholderOriginalIndex = 0;
+        for (const bookName of bookNames) {
+            const bookEntries = Array.isArray(entriesMap[bookName])
+                ? cloneLorebookEntriesForRead_ACU(entriesMap[bookName], bookName)
+                : [];
+            logDebug_ACU(`${logPrefix} 世界书 "${bookName}" 条目数量:`, bookEntries.length);
+            bookEntries.forEach(entry => {
+                entryCount++;
+                const stateViewResult = entryStateView === 'pre_takeover'
+                    ? decorateWorldbookEntryStateView_ACU(entry, bookName, snapshotEntries)
+                    : { entry: { ...entry }, snapshotHit: false };
+                if (entryStateView === 'pre_takeover')
+                    stateViewResult.snapshotHit ? snapshotHitCount++ : snapshotMissCount++;
+                const { rawComment, normalizedComment } = getWorldbookCommentInfo_ACU(stateViewResult.entry);
+                const decoratedEntry = {
+                    ...stateViewResult.entry,
+                    bookName,
+                    rawComment,
+                    normalizedComment,
+                    _acuPlaceholderOriginalIndex: placeholderOriginalIndex++,
+                };
+                if (excludeEntry(decoratedEntry) === true)
+                    return;
+                if (entryScope(decoratedEntry) === false)
+                    return;
+                if (includeEntry(decoratedEntry) === false)
+                    return;
+                allEntries.push(decoratedEntry);
+            });
+        }
+        logDebug_ACU(`${logPrefix} view=${entryStateView}; entries=${entryCount}; snapshotValid=${snapshotEntries !== null}; snapshotHits=${snapshotHitCount}; snapshotMisses=${snapshotMissCount}`);
+        const hasInvalidActivePreTakeoverSnapshot = entryStateView === 'pre_takeover'
+            && options?.entryStateSnapshot?.active === true
+            && snapshotEntries === null;
+        if (hasInvalidActivePreTakeoverSnapshot) {
+            logWarn_ACU(`${logPrefix} pre_takeover snapshot unavailable or signature mismatch; using live entry state.`);
+        }
+        if (typeof options?.onEntriesFiltered === 'function') {
+            try {
+                options.onEntriesFiltered(allEntries);
+            }
+            catch (e) { }
+        }
+        if (allEntries.length === 0) {
+            logDebug_ACU(`${logPrefix} 所选世界书在过滤后无可用条目。`);
+            return [];
+        }
+        const forcedEntries = allEntries.filter(entry => forceIncludeEntry(entry) === true);
+        const forcedEntrySet = new Set(forcedEntries);
+        let userEnabledEntries = allEntries.filter(entry => ((excludeDisabledEntries ? !!entry.enabled : true) || forcedEntrySet.has(entry)));
+        userEnabledEntries = userEnabledEntries.filter(entry => isSelected(entry) !== false);
+        if (typeof options?.onSelectedEntries === 'function') {
+            try {
+                options.onSelectedEntries(userEnabledEntries);
+            }
+            catch (e) { }
+        }
+        if (userEnabledEntries.length === 0) {
+            logDebug_ACU(`${logPrefix} 当前配置下没有启用的世界书条目。`);
+            return [];
+        }
+        let baseScanText = '';
+        if (typeof options?.baseScanText === 'string' && options.baseScanText.trim()) {
+            baseScanText = options.baseScanText;
+        }
+        else if (typeof options?.fallbackScanText === 'string' && options.fallbackScanText.trim()) {
+            baseScanText = options.fallbackScanText;
+        }
+        baseScanText = baseScanText.toLowerCase();
+        const constantEntries = userEnabledEntries.filter(entry => entry.type === 'constant');
+        let keywordEntries = userEnabledEntries.filter(entry => entry.type !== 'constant' && !forcedEntrySet.has(entry));
+        if (includeConstantEntriesInBaseScan) {
+            const constantBaseText = constantEntries
+                .filter(entry => !entry.prevent_recursion)
+                .map(entry => substituteWorldbookMacros_ACU(entry.content || ''))
+                .join('\n')
+                .toLowerCase();
+            if (constantBaseText) {
+                baseScanText = [baseScanText, constantBaseText].filter(Boolean).join('\n');
+            }
+        }
+        const triggeredEntries = new Set([...constantEntries, ...userEnabledEntries.filter(entry => forcedEntrySet.has(entry))]);
+        let recursionDepth = 0;
+        const MAX_RECURSION_DEPTH = 10;
+        while (recursionDepth < MAX_RECURSION_DEPTH) {
+            recursionDepth++;
+            let hasChangedInThisPass = false;
+            const recursionSourceContent = Array.from(triggeredEntries)
+                .filter(entry => !entry.prevent_recursion)
+                .map(entry => substituteWorldbookMacros_ACU(entry.content || ''))
+                .join('\n')
+                .toLowerCase();
+            const fullSearchText = `${baseScanText}\n${recursionSourceContent}`;
+            const remainingKeywordEntries = [];
+            for (const entry of keywordEntries) {
+                const searchText = entry.exclude_recursion ? baseScanText : fullSearchText;
+                const isTriggered = evaluateWorldbookEntryTrigger_ACU(entry, searchText);
+                if (isTriggered) {
+                    triggeredEntries.add(entry);
+                    hasChangedInThisPass = true;
+                }
+                else {
+                    remainingKeywordEntries.push(entry);
+                }
+            }
+            if (!hasChangedInThisPass) {
+                logDebug_ACU(`${logPrefix} Worldbook recursion stabilized after ${recursionDepth} passes.`);
+                break;
+            }
+            keywordEntries = remainingKeywordEntries;
+        }
+        if (recursionDepth >= MAX_RECURSION_DEPTH) {
+            logWarn_ACU(`${logPrefix} Worldbook recursion reached max depth of ${MAX_RECURSION_DEPTH}. Breaking loop.`);
+        }
+        let finalEntries = Array.from(triggeredEntries);
+        if (sortEntries) {
+            finalEntries = finalEntries.sort(sortEntries);
+        }
+        return finalEntries;
+    }
+    function formatCombinedWorldbookEntries_ACU(entries, formatEntry) {
+        const effectiveFormatEntry = typeof formatEntry === 'function'
+            ? formatEntry
+            : ((entry) => `# ${entry.comment || `Entry from ${entry.bookName}`}\n${entry.content}`);
+        return (Array.isArray(entries) ? entries : [])
+            .map(entry => {
+            const formatted = effectiveFormatEntry(entry);
+            return substituteWorldbookMacros_ACU(typeof formatted === 'string' ? formatted : String(entry?.content || ''));
+        })
+            .filter(chunk => typeof chunk === 'string' && chunk.trim())
+            .join('\n\n')
+            .trim();
+    }
+    async function buildCombinedWorldbookContentByStrategy_ACU(options = {}) {
+        const logPrefix = String(options?.logPrefix || '[Worldbook]');
+        const finalEntries = await collectCombinedWorldbookEntriesByStrategy_ACU(options);
+        let combinedContent = formatCombinedWorldbookEntries_ACU(finalEntries, options?.formatEntry);
+        if (combinedContent && combinedContent.includes('{{')) {
+            combinedContent = await substituteWorldbookMacrosAsync_ACU(combinedContent);
+        }
+        if (!combinedContent) {
+            logDebug_ACU(`${logPrefix} No worldbook entries were ultimately triggered.`);
+            return '';
+        }
+        logDebug_ACU(`${logPrefix} Combined worldbook content generated, length: ${combinedContent.length}. ${finalEntries.length} entries triggered.`);
+        return combinedContent;
+    }
+    async function getCombinedWorldbookContent_ACU(initialScanTextOverride = '', options = {}) {
+        logDebug_ACU('Starting to get combined worldbook content with advanced logic...');
+        const worldbookConfig = getCurrentWorldbookConfig_ACU();
+        const excludeImportTaggedEntries = options?.excludeImportTaggedEntries === true;
+        const includeGeneratedEntries = options?.includeGeneratedEntries === true;
+        const agentGreenlightKeySet = new Set((Array.isArray(options?.agentGreenlights) ? options.agentGreenlights : [])
+            .map((ref) => `${String(ref?.bookName || '').trim()}\u0000${String(ref?.uid || '').trim()}`)
+            .filter((key) => !key.startsWith('\u0000') && !key.endsWith('\u0000')));
+        if (!isWorldbookApiAvailable_ACU()) {
+            logWarn_ACU('[ACU] Worldbook API not available, cannot get worldbook content.');
+            return '';
+        }
+        try {
+            let bookNames = [];
+            if (worldbookConfig.source === 'manual') {
+                bookNames = worldbookConfig.manualSelection || [];
+            }
+            else { // 'character' mode
+                try {
+                    const charLorebooks = await getCharLorebooks_ACU({ type: 'all' });
+                    if (charLorebooks.primary)
+                        bookNames.push(charLorebooks.primary);
+                    if (charLorebooks.additional?.length)
+                        bookNames.push(...charLorebooks.additional);
+                }
+                catch {
+                    logError_ACU('[Worldbook] 获取角色世界书失败:', {
+                        phase: 'resolve_character',
+                        error: { category: 'read_failed' },
+                    });
+                    return '';
+                }
+            }
+            const enabledEntriesMap = worldbookConfig?.enabledEntries;
+            const hasAnySelection = enabledEntriesMap && typeof enabledEntriesMap === 'object' && Object.keys(enabledEntriesMap).length > 0;
+            const entryStateView = options?.entryStateView === 'pre_takeover' ? 'pre_takeover' : 'live';
+            return await buildCombinedWorldbookContentByStrategy_ACU({
+                logPrefix: '[Worldbook]',
+                bookNames,
+                entriesByBook: options?.entriesByBook,
+                readContext: options?.readContext,
+                formatEntry: (entry) => substituteWorldbookMacros_ACU(String(entry?.content || '')).trim(),
+                baseScanText: (typeof initialScanTextOverride === 'string' && initialScanTextOverride.trim()) ? initialScanTextOverride : '',
+                fallbackScanText: allChatMessages_ACU.map(message => message.message).join('\n'),
+                entryStateView,
+                entryStateSnapshot: options?.entryStateSnapshot,
+                entryStateSnapshotSignature: String(options?.entryStateSnapshotSignature || '').trim(),
+                excludeEntry: typeof options?.excludeEntry === 'function' ? options.excludeEntry : undefined,
+                entryScope: typeof options?.entryScope === 'function' ? options.entryScope : undefined,
+                includeEntry: (entry) => {
+                    const comment = entry.comment || '';
+                    const isAgentGreenlight = agentGreenlightKeySet.has(`${String(entry.bookName || '').trim()}\u0000${String(entry.uid || '').trim()}`);
+                    if (isAgentGreenlight)
+                        return true;
+                    if (!includeGeneratedEntries && comment.startsWith('TavernDB-ACU-'))
+                        return false;
+                    if (!includeGeneratedEntries && comment.startsWith('重要人物条目'))
+                        return false;
+                    if (!includeGeneratedEntries && comment.startsWith('总结条目'))
+                        return false;
+                    if (excludeImportTaggedEntries && isImportTaggedLorebookEntry_ACU(entry))
+                        return false;
+                    if (isEntryBlocked_ACU$1(entry))
+                        return false;
+                    return true;
+                },
+                isSelected: (entry) => {
+                    const isAgentGreenlight = agentGreenlightKeySet.has(`${String(entry.bookName || '').trim()}\u0000${String(entry.uid || '').trim()}`);
+                    if (isAgentGreenlight)
+                        return true;
+                    if (!hasAnySelection)
+                        return true;
+                    const list = enabledEntriesMap?.[entry.bookName];
+                    if (typeof list === 'undefined')
+                        return true;
+                    if (!Array.isArray(list))
+                        return true;
+                    return list.includes(entry.uid);
+                },
+                forceIncludeEntry: (entry) => {
+                    return agentGreenlightKeySet.has(`${String(entry.bookName || '').trim()}\u0000${String(entry.uid || '').trim()}`);
+                },
+                onEntriesFiltered: (entries) => {
+                    if (excludeImportTaggedEntries) {
+                        logDebug_ACU(`[Worldbook][Import] Import prompt exclusion enabled. Remaining entries after excluding import-tagged lorebook items: ${entries.length}`);
+                    }
+                },
+            });
+        }
+        catch (error) {
+            logError_ACU(`[ACU] An error occurred while processing worldbook logic:`, error);
+            return ''; // Return empty string on error to prevent breaking the generation.
+        }
+    }
+
+    /**
+     * service/worldbook/injection-engine-state.ts — 状态重置、目标获取、隔离前缀、条目清理、聊天历史清理
+     * 从 injection-engine.ts 拆出
+     */
+    async function enforceCleanupOfCharacterWorldbook_ACU() {
+        // 延迟一段时间，确保其他操作完成
+        await new Promise(resolve => setTimeout(resolve, 1500));
+        const worldbookConfig = getCurrentWorldbookConfig_ACU();
+        // 如果当前设置明确指定了注入目标不是 'character'（即不是绑定世界书）
+        if (worldbookConfig && worldbookConfig.injectionTarget && worldbookConfig.injectionTarget !== 'character') {
+            logDebug_ACU('Enforcing cleanup of character bound worldbook...');
+            try {
+                // 获取当前角色绑定的主世界书
+                const charLorebook = await getCurrentCharPrimaryLorebook_ACU();
+                if (charLorebook) {
+                    // 只有当绑定的世界书与当前配置的目标不同时才清理
+                    // (虽然 injectionTarget !== 'character' 已经暗示了这点，但如果用户手动把 injectionTarget 填成了绑定世界书的名字，就要小心了)
+                    if (charLorebook !== worldbookConfig.injectionTarget) {
+                        logDebug_ACU(`Cleaning up bound worldbook "${charLorebook}" as target is "${worldbookConfig.injectionTarget}"`);
+                        await deleteAllGeneratedEntries_ACU(charLorebook);
+                    }
+                }
+            }
+            catch (e) {
+                logWarn_ACU('Failed to enforce cleanup of character worldbook:', e);
+            }
+        }
+    }
+    async function resetScriptStateForNewChat_ACU(chatFileName) {
+        // 修复：当增量更新失败时，chatFileName 可能会暂时变为 null。
+        // 之前的逻辑会清除数据库状态，导致"初始化失败"的错误。
+        // 新逻辑：如果收到的 chatFileName 无效，则记录一个警告并忽略此事件，
+        // 以保留当前的数据库状态，等待一个有效的 CHAT_CHANGED 事件。
+        if (!chatFileName || typeof chatFileName !== 'string' || chatFileName.trim() === '' || chatFileName.trim() === 'null') {
+            if (!Array.isArray(getChatArray_ACU()) || getChatArray_ACU().length === 0) {
+                logDebug_ACU(`ACU: Received invalid chat file name "${chatFileName}" with no active chat. Clearing runtime state.`);
+                resetPlotAgentWorldbookSessionSnapshot_ACU();
+                _set_currentChatFileIdentifier_ACU('');
+                _set_currentJsonTableData_ACU(null);
+                _set_independentTableStates_ACU({});
+                _set_allChatMessages_ACU([]);
+                _set_lastTotalAiMessages_ACU(0);
+                generationGate_ACU.lastUserMessageId = null;
+                generationGate_ACU.lastUserMessageText = '';
+                generationGate_ACU.lastUserMessageAt = 0;
+                generationGate_ACU.lastUserSendIntentAt = 0;
+                generationGate_ACU.lastGeneration = null;
+                generationGate_ACU.generationSeq = 0;
+                generationGate_ACU.activeGenerations = [];
+                return;
+            }
+            logWarn_ACU(`ACU: Received invalid chat file name: "${chatFileName}". This can happen after an update error. Ignoring event to preserve current state.`);
+            // 保持当前状态不变，防止数据库被意外清除
+            return;
+        }
+        logDebug_ACU(`ACU: Resetting script state for new chat: "${chatFileName}"`);
+        // 直接使用有效的 chatFileName，不再需要调用 /getchatname 或其他回退逻辑。
+        _set_currentChatFileIdentifier_ACU(cleanChatName_ACU(chatFileName));
+        // [FIX] Reload all settings to ensure template is not stale for new chats.
+        // MUST be called AFTER setting currentChatFileIdentifier_ACU so it loads the correct character settings.
+        loadSettings_ACU();
+        // 当前角色卡绑定在后续读取时重新解析；这里只清除上一会话的内存快照。
+        // 不得删除或重写旧世界书中的持久 Agent state。
+        resetPlotAgentWorldbookSessionSnapshot_ACU();
+        _set_currentJsonTableData_ACU(null);
+        _set_independentTableStates_ACU({});
+        _set_allChatMessages_ACU([]);
+        _set_lastTotalAiMessages_ACU(0); // 重置 AI 消息计数
+        // [重构] 切换聊天时重置触发门控状态（从 init.ts CHAT_CHANGED 回调搬入 service 层）
+        generationGate_ACU.lastUserMessageId = null;
+        generationGate_ACU.lastUserMessageText = '';
+        generationGate_ACU.lastUserMessageAt = 0;
+        generationGate_ACU.lastUserSendIntentAt = 0;
+        generationGate_ACU.lastGeneration = null;
+        generationGate_ACU.generationSeq = 0;
+        generationGate_ACU.activeGenerations = [];
+        logDebug_ACU(`ACU: currentChatFileIdentifier FINAL set to: "${currentChatFileIdentifier_ACU}" (Source: CHAT_CHANGED event)`);
+        // 持久化聊天数据读取由 presentation/bootstrap/init.ts 的延迟 CHAT_CHANGED 阶段统一执行。
+        // 这里绝不从当前内存缓存派生表格/模板，避免在宿主 chatMetadata 尚未切换完成时读到旧上下文。
+        // updateCardUpdateStatusDisplay 由 presentation 层的 init.ts CHAT_CHANGED 回调执行
+        // [核心修复] 切换聊天时，强制刷新可视化编辑器数据
+        // 这确保了无论编辑器是否打开（即是否绑定了事件），数据源都被更新，并且如果有监听者则触发
+        // [优化] 增加短暂延迟，确保 DOM 渲染完成（尽管是数据层面的刷新）
+        setTimeout(() => {
+            logDebug_ACU('Triggered visualizer refresh on chat change (with delay).');
+        }, 100);
+        // [修复] 加载完成后，延迟检查并强制清理角色卡绑定世界书（如果设置了注入到其他目标）
+        enforceCleanupOfCharacterWorldbook_ACU();
+    }
+    // [新增] 获取数据注入目标世界书的函数
+    async function getInjectionTargetLorebook_ACU() {
+        const worldbookConfig = getCurrentWorldbookConfig_ACU();
+        const target = worldbookConfig.injectionTarget;
+        let lorebookName = null;
+        if (target === 'character') {
+            const binding = await getCurrentCharacterWorldbookBinding_ACU();
+            lorebookName = binding.primary;
+        }
+        else {
+            lorebookName = target || null;
+        }
+        // [防御] 验证世界书是否真实存在于 SillyTavern 的世界书列表中
+        // 防止 SillyTavern API 返回残留/缓存的不存在世界书名称导致报错
+        // 验证不通过时静默返回 null，不输出警告（避免用户看到无意义的重复警告）
+        if (lorebookName) {
+            try {
+                const resolvedLorebookName = resolveLorebookNameFromList_ACU(lorebookName, await listLorebooks_ACU());
+                if (!resolvedLorebookName) {
+                    logDebug_ACU(`[Worldbook] 注入目标世界书 "${lorebookName}" 不存在于可用列表中，静默跳过。`);
+                    return null;
+                }
+                lorebookName = resolvedLorebookName;
+            }
+            catch (e) {
+                // 验证失败时静默降级，不打扰用户
+                return null;
+            }
+        }
+        return lorebookName;
+    }
+    // [新增] 辅助函数：生成带隔离标识的条目前缀/注释
+    function getIsolationPrefix_ACU() {
+        if (settings_ACU.dataIsolationEnabled && settings_ACU.dataIsolationCode) {
+            return `ACU-[${settings_ACU.dataIsolationCode}]-`;
+        }
+        return '';
+    }
+    async function deleteAllGeneratedEntries_ACU(targetLorebook = null) {
+        const primaryLorebookName = targetLorebook || (await getInjectionTargetLorebook_ACU());
+        if (!primaryLorebookName)
+            return;
+        try {
+            const allEntries = await getLorebookEntries_ACU(primaryLorebookName);
+            // [修改] 根据隔离状态构建删除逻辑
+            const isolationPrefix = getIsolationPrefix_ACU();
+            const basePrefixes = [
+                'TavernDB-ACU-ReadableDataTable',
+                'TavernDB-ACU-OutlineTable',
+                '重要人物条目',
+                'TavernDB-ACU-ImportantPersonsIndex',
+                '总结条目',
+                '小总结条目',
+                'TavernDB-ACU-CustomExport',
+                'TavernDB-ACU-WrapperStart',
+                'TavernDB-ACU-WrapperEnd',
+                'TavernDB-ACU-MemoryStart',
+                'TavernDB-ACU-MemoryEnd',
+                'TavernDB-ACU-PersonsHeader'
+            ];
+            // [修改] 使用 knownCustomEntryNames 增强删除逻辑
+            const knownNames = settings_ACU.knownCustomEntryNames || [];
+            // [新增] 获取当前配置的预期前缀作为补充 (防止 knownNames 丢失)
+            const currentConfigPrefixes = new Set();
+            if (currentJsonTableData_ACU) {
+                const tableKeys = getSortedSheetKeys_ACU(currentJsonTableData_ACU);
+                tableKeys.forEach(sheetKey => {
+                    const table = currentJsonTableData_ACU[sheetKey];
+                    if (table && table.exportConfig && table.exportConfig.enabled) {
+                        const entryName = table.exportConfig.entryName || table.name;
+                        if (entryName) {
+                            currentConfigPrefixes.add(entryName);
+                        }
+                    }
+                });
+            }
+            const importPrefix = getImportStablePrefix_ACU$1();
+            const uidsToDelete = allEntries
+                .filter(entry => {
+                if (!entry.comment)
+                    return false;
+                // [严重问题修复] 外部导入生成的条目一律不参与"自动清理"
+                // 说明：切回脚本/读不到聊天表格数据时，可能会触发 deleteAllGeneratedEntries_ACU 清理旧条目；
+                // 但外部导入条目应被视为第三方条目，只允许用户手动清理/删除。
+                if (settings_ACU.dataIsolationEnabled) {
+                    if (isolationPrefix && entry.comment.startsWith(isolationPrefix + importPrefix))
+                        return false;
+                }
+                else {
+                    if (entry.comment.startsWith(importPrefix))
+                        return false;
+                }
+                if (settings_ACU.dataIsolationEnabled) {
+                    // 隔离模式：只删除匹配当前标识前缀的
+                    if (!isolationPrefix)
+                        return false;
+                    // 1. 基础前缀
+                    if (basePrefixes.some(prefix => entry.comment.startsWith(isolationPrefix + prefix)))
+                        return true;
+                    // 2. 已知自定义条目 (Known List) - 必须匹配隔离前缀
+                    if (knownNames.includes(entry.comment) && entry.comment.startsWith(isolationPrefix))
+                        return true;
+                    // 3. 当前配置前缀 (Fallback)
+                    for (const customPrefix of currentConfigPrefixes) {
+                        if (entry.comment.startsWith(isolationPrefix + customPrefix))
+                            return true;
+                    }
+                    return false;
+                }
+                else {
+                    // 非隔离模式
+                    if (entry.comment.startsWith('ACU-['))
+                        return false; // 避开隔离数据
+                    // 1. 基础前缀
+                    if (basePrefixes.some(prefix => entry.comment.startsWith(prefix)))
+                        return true;
+                    // 2. 已知自定义条目 (Known List) - 必须不带隔离前缀(或者说我们假设knownNames存了完整名，这里只需检查它是否不以ACU-[开头)
+                    // 其实 knownNames 可能包含带隔离前缀的（如果是切模式过来的）。我们只删非隔离的。
+                    if (knownNames.includes(entry.comment) && !entry.comment.startsWith('ACU-['))
+                        return true;
+                    // 3. 当前配置前缀 (Fallback)
+                    for (const customPrefix of currentConfigPrefixes) {
+                        if (entry.comment.startsWith(customPrefix))
+                            return true;
+                    }
+                    return false;
+                }
+            })
+                .map(entry => entry.uid);
+            if (uidsToDelete.length > 0) {
+                await deleteLorebookEntries_ACU(primaryLorebookName, uidsToDelete);
+                logDebug_ACU(`Successfully deleted ${uidsToDelete.length} generated database entries for new chat.`);
+                // [新增] 清理 knownCustomEntryNames 中属于当前隔离环境的记录
+                // 因为我们已经把它们删了。
+                // 注意：如果是"新聊天"，我们其实是重置。
+                if (settings_ACU.knownCustomEntryNames) {
+                    if (settings_ACU.dataIsolationEnabled) {
+                        settings_ACU.knownCustomEntryNames = settings_ACU.knownCustomEntryNames.filter((n) => !n.startsWith(isolationPrefix));
+                    }
+                    else {
+                        settings_ACU.knownCustomEntryNames = settings_ACU.knownCustomEntryNames.filter((n) => n.startsWith('ACU-[')); // 只保留隔离的
+                    }
+                    saveSettings_ACU();
+                }
+            }
+        }
+        catch (error) {
+            logError_ACU('Failed to delete generated lorebook entries:', error);
+        }
+    }
+    // =========================
+    // [可视化删表-硬删除] 追溯整个聊天记录，删除指定 sheetKey 的所有本地表格数据（新版+旧版）
+    // 设计目标：即使后续有"按原楼层写回"的流程，也不会把旧表复活
+    // =========================
+    async function purgeSheetKeysFromChatHistoryHardCore_ACU(keys) {
+        const chat = getChatArray_ACU();
+        if (!Array.isArray(chat) || chat.length === 0)
+            return { changed: false, changedCount: 0 };
+        const safeClone = (obj) => {
+            try {
+                return JSON.parse(JSON.stringify(obj));
+            }
+            catch (e) {
+                return obj;
+            }
+        };
+        const parseMaybeJson = (v) => {
+            if (!v)
+                return null;
+            if (typeof v === 'string') {
+                try {
+                    return JSON.parse(v);
+                }
+                catch (e) {
+                    return null;
+                }
+            }
+            if (typeof v === 'object')
+                return v;
+            return null;
+        };
+        let changedAny = false;
+        let changedCount = 0;
+        // [新增] 同步清理：聊天第一层的"空白指导表"
+        try {
+            const first = getChatFirstLayerMessage_ACU(chat);
+            if (first && first[CHAT_SHEET_GUIDE_FIELD_ACU]) {
+                const container = parseMaybeJson(first[CHAT_SHEET_GUIDE_FIELD_ACU]);
+                if (container && typeof container === 'object' && container.tags && typeof container.tags === 'object') {
+                    const nextContainer = safeClone(container) || {};
+                    Object.keys(nextContainer.tags).forEach(tagKey => {
+                        const slot = nextContainer.tags[tagKey];
+                        if (!slot || typeof slot !== 'object')
+                            return;
+                        const slotData = parseMaybeJson(slot.data);
+                        if (!slotData || typeof slotData !== 'object')
+                            return;
+                        const nextData = safeClone(slotData) || {};
+                        keys.forEach(k => { if (nextData[k])
+                            delete nextData[k]; });
+                        slot.data = nextData;
+                    });
+                    first[CHAT_SHEET_GUIDE_FIELD_ACU] = nextContainer;
+                    changedAny = true;
+                }
+            }
+        }
+        catch (e) {
+            // ignore
+        }
+        for (const msg of chat) {
+            if (!msg || msg.is_user)
+                continue;
+            // 委托给 data 层的 repository 处理单条消息的字段删除
+            const msgChanged = purgeSheetKeysFromMessage_ACU(msg, keys);
+            if (msgChanged) {
+                changedAny = true;
+                changedCount++;
+            }
+        }
+        if (changedAny) {
+            await saveChatToHost_ACU();
+            try {
+                await loadAllChatMessages_ACU();
+            }
+            catch (e) { }
+        }
+        return { changed: changedAny, changedCount };
+    }
+    async function purgeSheetKeysFromChatHistoryHard_ACU(sheetKeysToPurge) {
+        const keys = Array.isArray(sheetKeysToPurge)
+            ? [...new Set(sheetKeysToPurge.filter(k => typeof k === 'string' && k.startsWith('sheet_')))]
+            : [];
+        if (keys.length === 0)
+            return { changed: false, changedCount: 0 };
+        return runTableWriteTransaction_ACU({
+            source: 'system_cleanup',
+            reason: 'purgeSheetKeysFromChatHistoryHard',
+            isolationKey: getCurrentIsolationKey_ACU(),
+            writeSet: keys.map(sheetKey => ({ kind: 'sheet', sheetKey })),
+            maintenanceMode: 'exclusive',
+        }, () => purgeSheetKeysFromChatHistoryHardCore_ACU(keys));
     }
 
     /**
@@ -85652,6 +86666,9 @@ $CONTENT
         const archiveBatchSize = normalizePositiveInteger_ACU$1(source.archiveBatchSize, defaults.archiveBatchSize);
         const archiveTriggerCount = normalizeArchiveTriggerCount_ACU(source.archiveTriggerCount, defaults.archiveTriggerCount ?? archiveBatchSize);
         const archiveMaxConcurrency = normalizePositiveInteger_ACU$1(source.archiveMaxConcurrency, defaults.archiveMaxConcurrency ?? 3);
+        const dynamicContextWindowMaxAiRounds = Math.max(2, normalizePositiveInteger_ACU$1(source.dynamicContextWindowMaxAiRounds, Number(defaults.dynamicContextWindowMaxAiRounds) || 15));
+        const dynamicContextWindowKeepAiRounds = Math.min(dynamicContextWindowMaxAiRounds - 1, Math.max(1, normalizePositiveInteger_ACU$1(source.dynamicContextWindowKeepAiRounds, Number(defaults.dynamicContextWindowKeepAiRounds) || 5)));
+        const dynamicContextWindowIdleShrinkMinutes = normalizeNonNegativeIntegerLocal_ACU(source.dynamicContextWindowIdleShrinkMinutes, Number(defaults.dynamicContextWindowIdleShrinkMinutes ?? 120));
         return {
             enabled: source.enabled === true,
             threshold: normalizePositiveInteger_ACU$1(source.threshold, defaults.threshold),
@@ -85685,6 +86702,11 @@ $CONTENT
             keywordPromptGroup: normalizeKeywordPromptGroup_ACU(source.keywordPromptGroup, defaults.keywordPromptGroup),
             recallCandidateLimit: normalizePositiveInteger_ACU$1(source.recallCandidateLimit, defaults.recallCandidateLimit),
             recentFixedExcludeCount: normalizeNonNegativeIntegerLocal_ACU(source.recentFixedExcludeCount, Number(defaults.recentFixedExcludeCount ?? 5)),
+            recentFixedExcludeExpression: normalizeRecentExcludeExpression_ACU(source.recentFixedExcludeExpression),
+            dynamicContextWindowEnabled: source.dynamicContextWindowEnabled === true,
+            dynamicContextWindowMaxAiRounds,
+            dynamicContextWindowKeepAiRounds,
+            dynamicContextWindowIdleShrinkMinutes,
             summaryIndexVectorColumns: normalizeColumnNameList_ACU(source.summaryIndexVectorColumns),
             summaryIndexPlotInjectColumns: normalizeColumnNameList_ACU(source.summaryIndexPlotInjectColumns),
             keywordGenerationEnabled: source.keywordGenerationEnabled !== false,
@@ -85859,6 +86881,11 @@ $CONTENT
             summaryIndexArchiveEmbeddingConcurrency,
             summaryIndexKeywordMinRows,
             summaryIndexRecentFixedExcludeCount: recentFixedExcludeCount,
+            recentFixedExcludeExpression: config.recentFixedExcludeExpression,
+            dynamicContextWindowEnabled: config.dynamicContextWindowEnabled,
+            dynamicContextWindowMaxAiRounds: config.dynamicContextWindowMaxAiRounds,
+            dynamicContextWindowKeepAiRounds: config.dynamicContextWindowKeepAiRounds,
+            dynamicContextWindowIdleShrinkMinutes: config.dynamicContextWindowIdleShrinkMinutes,
             summaryIndexHybridRetrievalEnabled: config.hybridRetrievalEnabled !== false,
             summaryIndexBm25CandidateLimit: bm25CandidateLimit,
             summaryIndexRrfK: rrfK,
@@ -86465,6 +87492,17 @@ $CONTENT
                 fillMissingOrLegacyDefault_ACU('summaryIndexKeywordMinRows', defaultVectorMemoryConfig_ACU.summaryIndexKeywordMinRows, [100]);
                 forceOverride_ACU('summaryIndexKeywordMinRows', defaultVectorMemoryConfig_ACU.summaryIndexKeywordMinRows, [100]);
                 fillMissing_ACU('recentFixedExcludeCount', defaultVectorMemoryConfig_ACU.recentFixedExcludeCount ?? 5);
+                if (typeof vectorConfig.recentFixedExcludeExpression !== 'string') {
+                    vectorConfig.recentFixedExcludeExpression = String(defaultVectorMemoryConfig_ACU.recentFixedExcludeExpression ?? '');
+                    shouldPersistSettingsAfterLoad_ACU = true;
+                }
+                if (typeof vectorConfig.dynamicContextWindowEnabled !== 'boolean') {
+                    vectorConfig.dynamicContextWindowEnabled = defaultVectorMemoryConfig_ACU.dynamicContextWindowEnabled === true;
+                    shouldPersistSettingsAfterLoad_ACU = true;
+                }
+                fillMissing_ACU('dynamicContextWindowMaxAiRounds', defaultVectorMemoryConfig_ACU.dynamicContextWindowMaxAiRounds ?? 15);
+                fillMissing_ACU('dynamicContextWindowKeepAiRounds', defaultVectorMemoryConfig_ACU.dynamicContextWindowKeepAiRounds ?? 5);
+                fillMissing_ACU('dynamicContextWindowIdleShrinkMinutes', defaultVectorMemoryConfig_ACU.dynamicContextWindowIdleShrinkMinutes ?? 120);
                 fillMissing_ACU('summaryIndexRollingDeltaEnabled', defaultVectorMemoryConfig_ACU.summaryIndexRollingDeltaEnabled === true);
                 fillMissing_ACU('summaryIndexRollingDeltaFoldThreshold', defaultVectorMemoryConfig_ACU.summaryIndexRollingDeltaFoldThreshold || 15);
                 fillMissing_ACU('hybridRetrievalEnabled', defaultVectorMemoryConfig_ACU.hybridRetrievalEnabled !== false);
@@ -103798,8 +104836,12 @@ $CONTENT
             chatKey: String(state.manifest?.chatKey || ''),
             isolationKey: normalizeSummaryVectorIsolationKey_ACU(latestLayer?.isolationKey ?? state.manifest?.isolationKey),
         };
-        // ── 固定排除最近 X 条（近期正文已在上下文中，不参与检索也不注入） + TopK 召回上限 ──
-        const rawRecentExcludeCount = Math.max(0, Math.floor(Number(config.summaryIndexRecentFixedExcludeCount) || 0));
+        // ── 固定排除最近 X 条（近期正文已在上下文中，不参与检索也不注入；支持 X / X-N 动态表达式） + TopK 召回上限 ──
+        const resolvedRecentExclude = resolveEffectiveRecentExcludeCount_ACU({
+            recentFixedExcludeCount: config.summaryIndexRecentFixedExcludeCount,
+            recentFixedExcludeExpression: config.recentFixedExcludeExpression,
+        });
+        const rawRecentExcludeCount = resolvedRecentExclude.count;
         const recentExcludedCount = Math.min(rawRecentExcludeCount, rows.length);
         const rowsSortedByOrderDesc = [...rows].sort((left, right) => (Number(right.rowOrder) || 0) - (Number(left.rowOrder) || 0));
         const recentExcludedRows = rowsSortedByOrderDesc.slice(0, recentExcludedCount);
@@ -104240,6 +105282,10 @@ $CONTENT
                     }
                 }
                 SillyTavern_API_ACU.eventSource.on(SillyTavern_API_ACU.eventTypes.CHAT_CHANGED, async (chatFileName) => {
+                    try {
+                        disarmPromptOnlyDynamicContextWindowMask_ACU('chat_changed');
+                    }
+                    catch (_) { }
                     logDebug_ACU(`ACU CHAT_CHANGED event: ${chatFileName}`);
                     const hasValidChatFileName_ACU = isValidChatFileName_ACU(chatFileName);
                     if (!hasValidChatFileName_ACU && !hasActiveChatMessages_ACU()) {
@@ -104273,6 +105319,19 @@ $CONTENT
                                 const userInputForInitialSeed = String(options.user_input || options.prompt || getSendTextareaValue_ACU() || '').trim();
                                 if (userInputForInitialSeed) {
                                     await ensureInitialSeedCheckpointBeforeGeneration_ACU('tavernhelper_generate_before_ai', { allowPendingFirstUserMessage: true });
+                                }
+                                if (shouldRunDynamicContextWindowForGeneration_ACU('tavernhelper', { quiet_prompt: options.quiet_prompt, automatic_trigger: options.automatic_trigger }, false)) {
+                                    try {
+                                        await applyDynamicContextWindowBeforeGeneration_ACU({
+                                            type: 'tavernhelper',
+                                            params: options,
+                                            dryRun: false,
+                                            source: 'tavernhelper',
+                                        });
+                                    }
+                                    catch (error) {
+                                        logWarn_ACU('[动态上下文窗口] TavernHelper.generate 发送前收缩失败，继续原始生成:', error);
+                                    }
                                 }
                                 if (shouldProcessSummaryVectorIndexForGeneration_ACU('tavernhelper', { quiet_prompt: options.quiet_prompt, automatic_trigger: options.automatic_trigger }, false)) {
                                     const userInput = String(options.user_input || options.prompt || getSendTextareaValue_ACU() || '').trim();
@@ -104430,6 +105489,7 @@ $CONTENT
                 if (SillyTavern_API_ACU.eventTypes.GENERATION_STOPPED) {
                     SillyTavern_API_ACU.eventSource.on(SillyTavern_API_ACU.eventTypes.GENERATION_STOPPED, () => {
                         try {
+                            disarmPromptOnlyDynamicContextWindowMask_ACU('generation_stopped');
                             discardLatestGenerationContext_ACU();
                         }
                         catch (e) { }
@@ -104437,6 +105497,10 @@ $CONTENT
                 }
                 if (SillyTavern_API_ACU.eventTypes.GENERATION_ENDED) {
                     const onGenerationEnded = (message_id) => {
+                        try {
+                            disarmPromptOnlyDynamicContextWindowMask_ACU('generation_ended');
+                        }
+                        catch (_) { }
                         logDebug_ACU(`ACU GENERATION_ENDED event for message_id: ${message_id}`);
                         // [触发修复] 原子捕获完整意图快照：事件参数只作为锚点，不承诺是 AI 数组下标。
                         // makeFirst 可能早于宿主把本轮 AI 回复追加进 chat，因此必须记录捕获时边界，
@@ -104458,6 +105522,10 @@ $CONTENT
                             }
                             : undefined;
                         if (shouldProcessAutoTableUpdateForGenerationEnded_ACU()) {
+                            try {
+                                touchDynamicContextWindowActivity_ACU();
+                            }
+                            catch (_) { }
                             handleNewMessageDebounced_ACU('GENERATION_ENDED', autoFillIntent);
                         }
                         else {
@@ -104487,6 +105555,19 @@ $CONTENT
                 if (SillyTavern_API_ACU.eventTypes.GENERATION_AFTER_COMMANDS) {
                     SillyTavern_API_ACU.eventSource.on(SillyTavern_API_ACU.eventTypes.GENERATION_AFTER_COMMANDS, async (type, params, dryRun) => {
                         // 前置过滤（纯 UI/宿主层判断）
+                        if (!params?._acu_dynamic_window_processed && shouldRunDynamicContextWindowForGeneration_ACU(type, params, dryRun)) {
+                            try {
+                                await applyDynamicContextWindowBeforeGeneration_ACU({
+                                    type,
+                                    params,
+                                    dryRun,
+                                    source: 'generation_after_commands',
+                                });
+                            }
+                            catch (error) {
+                                logWarn_ACU('[动态上下文窗口] GENERATION_AFTER_COMMANDS 发送前收缩失败，继续原始生成:', error);
+                            }
+                        }
                         if (params?._qrf_processed_by_hook)
                             return;
                         const shouldProcessSummaryVectorIndex = shouldProcessSummaryVectorIndexForGeneration_ACU(type, params, dryRun);
@@ -104542,6 +105623,9 @@ $CONTENT
                             // 策略1匹配，根据结果做 UI 操作
                             switch (s1.action) {
                                 case 'aborted':
+                                    if (params && typeof params === 'object') {
+                                        params._acu_plot_aborted = true;
+                                    }
                                     if (s1.manual) {
                                         // 停止生成
                                         try {
@@ -104593,6 +105677,9 @@ $CONTENT
                         const s2 = await orchestrateAfterCommandsStrategy2_ACU(String(textInBox || ''), runOptimizationLogicWithUI_ACU);
                         switch (s2.action) {
                             case 'aborted':
+                                if (params && typeof params === 'object') {
+                                    params._acu_plot_aborted = true;
+                                }
                                 if (s2.manual) {
                                     try {
                                         if (SillyTavern_API_ACU && typeof SillyTavern_API_ACU.stopGeneration === 'function')
@@ -104615,6 +105702,34 @@ $CONTENT
                         generationGate_ACU.lastUserSendIntentAt = 0;
                     });
                 }
+                // [动态上下文窗口] 在 GENERATION_AFTER_COMMANDS 末尾临时屏蔽超限旧楼层（仅内存态），
+                // 并在酒馆组装完提示词后立即恢复，确保界面 UI 不隐藏任何楼层。
+                if (SillyTavern_API_ACU.eventTypes.GENERATION_AFTER_COMMANDS) {
+                    SillyTavern_API_ACU.eventSource.on(SillyTavern_API_ACU.eventTypes.GENERATION_AFTER_COMMANDS, (type, params, dryRun) => {
+                        try {
+                            armPromptOnlyDynamicContextWindowMask_ACU({ type, params, dryRun });
+                        }
+                        catch (error) {
+                            logWarn_ACU('[动态上下文窗口] 挂载提示词屏蔽失败:', error);
+                        }
+                    });
+                }
+                const promptMaskDisarmEvents = [
+                    ['GENERATE_BEFORE_COMBINE_PROMPTS', 'generate_before_combine_prompts'],
+                    ['CHAT_COMPLETION_PROMPT_READY', 'chat_completion_prompt_ready'],
+                    ['GENERATE_AFTER_DATA', 'generate_after_data'],
+                ];
+                promptMaskDisarmEvents.forEach(([eventKey, fallbackName]) => {
+                    const eventName = SillyTavern_API_ACU?.eventTypes?.[eventKey] || fallbackName;
+                    if (eventName && typeof SillyTavern_API_ACU?.eventSource?.on === 'function') {
+                        SillyTavern_API_ACU.eventSource.on(eventName, () => {
+                            try {
+                                disarmPromptOnlyDynamicContextWindowMask_ACU(fallbackName);
+                            }
+                            catch (_) { }
+                        });
+                    }
+                });
                 const chatModificationEvents = ['MESSAGE_DELETED', 'MESSAGE_SWIPED'];
                 chatModificationEvents.forEach(evName => {
                     if (SillyTavern_API_ACU.eventTypes[evName]) {
@@ -126918,13 +128033,13 @@ Expected function or array of functions, received type ${typeof value}.`
 	key: 1,
 	class: "acu-dialog__field"
     };
-    const _hoisted_5$s = {
+    const _hoisted_5$t = {
 	key: 2,
 	class: "acu-dialog__checklist"
     };
-    const _hoisted_6$q = { class: "acu-dialog__check-option" };
-    const _hoisted_7$n = { class: "acu-dialog__check-label" };
-    const _hoisted_8$l = {
+    const _hoisted_6$r = { class: "acu-dialog__check-option" };
+    const _hoisted_7$o = { class: "acu-dialog__check-label" };
+    const _hoisted_8$m = {
 	key: 0,
 	class: "acu-dialog__check-description"
     };
@@ -126991,7 +128106,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				placeholder: $setup.renderedDialog.placeholder,
 				onKeyup: _cache[1] || (_cache[1] = withKeys(($event) => $setup.dialog.submitActive(), ["enter"]))
 			}, null, 8, ["modelValue", "placeholder"])])) : createCommentVNode("v-if", true),
-			$setup.renderedDialog.kind === "multiselect" ? (openBlock(), createElementBlock("div", _hoisted_5$s, [(openBlock(true), createElementBlock(
+			$setup.renderedDialog.kind === "multiselect" ? (openBlock(), createElementBlock("div", _hoisted_5$t, [(openBlock(true), createElementBlock(
 				Fragment,
 				null,
 				renderList($setup.renderedDialog.checkboxOptions || [], (option) => {
@@ -127001,15 +128116,15 @@ Expected function or array of functions, received type ${typeof value}.`
 						disabled: option.disabled,
 						"onUpdate:modelValue": ($event) => $setup.dialog.setCheckedValue(option.value, $event)
 					}, {
-						default: withCtx(() => [createBaseVNode("span", _hoisted_6$q, [createBaseVNode(
+						default: withCtx(() => [createBaseVNode("span", _hoisted_6$r, [createBaseVNode(
 							"span",
-							_hoisted_7$n,
+							_hoisted_7$o,
 							toDisplayString(option.label),
 							1
 							/* TEXT */
 						), option.description ? (openBlock(), createElementBlock(
 							"span",
-							_hoisted_8$l,
+							_hoisted_8$m,
 							toDisplayString(option.description),
 							1
 							/* TEXT */
@@ -127556,7 +128671,7 @@ Expected function or array of functions, received type ${typeof value}.`
 	class: "acu-v2-toast__icon",
 	"aria-hidden": "true"
     };
-    const _hoisted_5$r = { class: "acu-v2-toast__text" };
+    const _hoisted_5$s = { class: "acu-v2-toast__text" };
     function _sfc_render$10(_ctx, _cache, $props, $setup, $data, $options) {
 	return $setup.portalTarget ? (openBlock(), createBlock(Teleport, {
 		key: 0,
@@ -127583,7 +128698,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				)]),
 				createBaseVNode(
 					"p",
-					_hoisted_5$r,
+					_hoisted_5$s,
 					toDisplayString(entry.item.text),
 					1
 					/* TEXT */
@@ -128493,9 +129608,9 @@ Expected function or array of functions, received type ${typeof value}.`
 	key: 0,
 	class: "acu-panel__actions"
     };
-    const _hoisted_5$q = ["id", "aria-hidden"];
-    const _hoisted_6$p = { class: "acu-panel__description-region-inner" };
-    const _hoisted_7$m = { class: "acu-panel__body" };
+    const _hoisted_5$r = ["id", "aria-hidden"];
+    const _hoisted_6$q = { class: "acu-panel__description-region-inner" };
+    const _hoisted_7$n = { class: "acu-panel__body" };
     function _sfc_render$W(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createElementBlock("section", _hoisted_1$U, [
 		$props.title || _ctx.$slots.title || _ctx.$slots.actions || $setup.hasDescription ? (openBlock(), createElementBlock(
@@ -128543,7 +129658,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				id: $setup.descriptionId,
 				class: "acu-panel__description-region",
 				"aria-hidden": !$setup.descriptionOpen
-			}, [createBaseVNode("div", _hoisted_6$p, [createVNode($setup["AcuInfoBanner"], {
+			}, [createBaseVNode("div", _hoisted_6$q, [createVNode($setup["AcuInfoBanner"], {
 				class: "acu-panel__description-banner",
 				tone: $props.descriptionTone
 			}, {
@@ -128553,10 +129668,10 @@ Expected function or array of functions, received type ${typeof value}.`
 					/* TEXT */
 				)], true)]),
 				_: 3
-			}, 8, ["tone"])])], 8, _hoisted_5$q)), [[vShow, $setup.descriptionOpen]]) : createCommentVNode("v-if", true)]),
+			}, 8, ["tone"])])], 8, _hoisted_5$r)), [[vShow, $setup.descriptionOpen]]) : createCommentVNode("v-if", true)]),
 			_: 3
 		}),
-		createBaseVNode("div", _hoisted_7$m, [renderSlot(_ctx.$slots, "default", {}, undefined, true)])
+		createBaseVNode("div", _hoisted_7$n, [renderSlot(_ctx.$slots, "default", {}, undefined, true)])
 	]);
     }
     var AcuPanel = /*#__PURE__*/ _export_sfc(_sfc_main$W, [["render", _sfc_render$W], ["__scopeId", "data-v-c4139d23"]]);
@@ -128789,17 +129904,17 @@ Expected function or array of functions, received type ${typeof value}.`
 	class: "acu-preset-dd__menu"
     };
     const _hoisted_4$y = ["onClick"];
-    const _hoisted_5$p = { class: "acu-preset-dd__item-name" };
-    const _hoisted_6$o = {
+    const _hoisted_5$q = { class: "acu-preset-dd__item-name" };
+    const _hoisted_6$p = {
 	key: 0,
 	class: "acu-preset-dd__item-meta"
     };
-    const _hoisted_7$l = ["title", "onClick"];
-    const _hoisted_8$k = {
+    const _hoisted_7$m = ["title", "onClick"];
+    const _hoisted_8$l = {
 	key: 2,
 	class: "fa-solid fa-check acu-preset-dd__check"
     };
-    const _hoisted_9$g = {
+    const _hoisted_9$h = {
 	key: 0,
 	class: "acu-preset-dd__empty"
     };
@@ -128838,14 +129953,14 @@ Expected function or array of functions, received type ${typeof value}.`
 				}, [
 					createBaseVNode(
 						"span",
-						_hoisted_5$p,
+						_hoisted_5$q,
 						toDisplayString($setup.itemLabel(item)),
 						1
 						/* TEXT */
 					),
 					item.meta ? (openBlock(), createElementBlock(
 						"span",
-						_hoisted_6$o,
+						_hoisted_6$p,
 						toDisplayString(item.meta),
 						1
 						/* TEXT */
@@ -128862,15 +129977,15 @@ Expected function or array of functions, received type ${typeof value}.`
 						null,
 						2
 						/* CLASS */
-					)], 10, _hoisted_7$l)) : createCommentVNode("v-if", true),
-					$setup.itemValue(item) === $props.modelValue ? (openBlock(), createElementBlock("i", _hoisted_8$k)) : createCommentVNode("v-if", true)
+					)], 10, _hoisted_7$m)) : createCommentVNode("v-if", true),
+					$setup.itemValue(item) === $props.modelValue ? (openBlock(), createElementBlock("i", _hoisted_8$l)) : createCommentVNode("v-if", true)
 				], 10, _hoisted_4$y);
 			}),
 			128
 			/* KEYED_FRAGMENT */
 		)), !$props.items.length ? (openBlock(), createElementBlock(
 			"li",
-			_hoisted_9$g,
+			_hoisted_9$h,
 			toDisplayString($props.emptyText),
 			1
 			/* TEXT */
@@ -129180,21 +130295,21 @@ Expected function or array of functions, received type ${typeof value}.`
 	key: 0,
 	class: "acu-api-config-panel__muted"
     };
-    const _hoisted_5$o = {
+    const _hoisted_5$p = {
 	key: 1,
 	class: "acu-api-config-panel__danger"
     };
-    const _hoisted_6$n = { class: "acu-api-config-panel__inline-action" };
-    const _hoisted_7$k = { class: "acu-api-config-panel__inline-action" };
-    const _hoisted_8$j = {
+    const _hoisted_6$o = { class: "acu-api-config-panel__inline-action" };
+    const _hoisted_7$l = { class: "acu-api-config-panel__inline-action" };
+    const _hoisted_8$k = {
 	key: 0,
 	class: "acu-api-config-panel__muted"
     };
-    const _hoisted_9$f = {
+    const _hoisted_9$g = {
 	key: 1,
 	class: "acu-api-config-panel__danger"
     };
-    const _hoisted_10$e = {
+    const _hoisted_10$f = {
 	key: 0,
 	class: "acu-api-config-panel__two-col"
     };
@@ -129320,7 +130435,7 @@ Expected function or array of functions, received type ${typeof value}.`
 									_: 1
 								}), $setup.store.modelLoadStatus === "loading" ? (openBlock(), createElementBlock("span", _hoisted_4$w, "加载中...")) : $setup.store.modelLoadStatus === "error" ? (openBlock(), createElementBlock(
 									"span",
-									_hoisted_5$o,
+									_hoisted_5$p,
 									toDisplayString($setup.store.modelLoadError),
 									1
 									/* TEXT */
@@ -129354,7 +130469,7 @@ Expected function or array of functions, received type ${typeof value}.`
 									}, null, 8, ["options", "model-value"])]),
 									_: 1
 								}),
-								createBaseVNode("div", _hoisted_6$n, [createVNode($setup["AcuButton"], { onClick: $setup.store.refreshTavernProfiles }, {
+								createBaseVNode("div", _hoisted_6$o, [createVNode($setup["AcuButton"], { onClick: $setup.store.refreshTavernProfiles }, {
 									default: withCtx(() => [..._cache[20] || (_cache[20] = [createTextVNode(
 										"刷新列表",
 										-1
@@ -129374,16 +130489,16 @@ Expected function or array of functions, received type ${typeof value}.`
 									}, null, 8, ["modelValue"])]),
 									_: 1
 								}),
-								createBaseVNode("div", _hoisted_7$k, [createVNode($setup["AcuButton"], { onClick: $setup.loadModelsForActive }, {
+								createBaseVNode("div", _hoisted_7$l, [createVNode($setup["AcuButton"], { onClick: $setup.loadModelsForActive }, {
 									default: withCtx(() => [..._cache[21] || (_cache[21] = [createTextVNode(
 										"加载模型",
 										-1
 										/* CACHED */
 									)])]),
 									_: 1
-								}), $setup.store.modelLoadStatus === "loading" ? (openBlock(), createElementBlock("span", _hoisted_8$j, "加载中...")) : $setup.store.modelLoadStatus === "error" ? (openBlock(), createElementBlock(
+								}), $setup.store.modelLoadStatus === "loading" ? (openBlock(), createElementBlock("span", _hoisted_8$k, "加载中...")) : $setup.store.modelLoadStatus === "error" ? (openBlock(), createElementBlock(
 									"span",
-									_hoisted_9$f,
+									_hoisted_9$g,
 									toDisplayString($setup.store.modelLoadError),
 									1
 									/* TEXT */
@@ -129405,7 +130520,7 @@ Expected function or array of functions, received type ${typeof value}.`
 							/* STABLE_FRAGMENT */
 						)) : createCommentVNode("v-if", true)
 					]),
-					$setup.activeConnectionMode === "custom" || $setup.activeConnectionMode === "tavern" ? (openBlock(), createElementBlock("div", _hoisted_10$e, [createVNode($setup["AcuFormRow"], { label: "最大回复长度" }, {
+					$setup.activeConnectionMode === "custom" || $setup.activeConnectionMode === "tavern" ? (openBlock(), createElementBlock("div", _hoisted_10$f, [createVNode($setup["AcuFormRow"], { label: "最大回复长度" }, {
 						default: withCtx(() => [createVNode($setup["AcuInput"], {
 							modelValue: $setup.activeDraft.max_tokens,
 							"onUpdate:modelValue": _cache[11] || (_cache[11] = ($event) => $setup.activeDraft.max_tokens = $event),
@@ -131403,6 +132518,228 @@ Expected function or array of functions, received type ${typeof value}.`
     }
 
     /**
+     * useDynamicContextWindowConfig — 动态上下文窗口（缓存友好型按 AI 轮数批量隐藏）配置与状态读写。
+     */
+    function getDefaultMaxAiRounds() {
+        const val = Number(defaultVectorMemoryConfig_ACU.dynamicContextWindowMaxAiRounds);
+        return Number.isFinite(val) && val >= 2 ? Math.floor(val) : 15;
+    }
+    function getDefaultKeepAiRounds() {
+        const val = Number(defaultVectorMemoryConfig_ACU.dynamicContextWindowKeepAiRounds);
+        return Number.isFinite(val) && val >= 1 ? Math.floor(val) : 5;
+    }
+    function getDefaultIdleShrinkMinutes() {
+        const val = Number(defaultVectorMemoryConfig_ACU.dynamicContextWindowIdleShrinkMinutes);
+        return Number.isFinite(val) && val >= 0 ? Math.floor(val) : 120;
+    }
+    function useDynamicContextWindowConfig() {
+        const toast = useToastStore();
+        const enabled = ref(false);
+        const maxAiRounds = ref(getDefaultMaxAiRounds());
+        const keepAiRounds = ref(getDefaultKeepAiRounds());
+        const idleShrinkMinutes = ref(getDefaultIdleShrinkMinutes());
+        const stats = ref({
+            completedEndIndex: -1,
+            promptStartIndex: 0,
+            promptExcludedFloorCount: 0,
+            activeFloorIndices: [],
+            activeFloorCount: 0,
+            activeAiIndices: [],
+            activeAiRounds: 0,
+            hiddenFloorCount: 0,
+            totalCompletedFloors: 0,
+        });
+        function refreshStats() {
+            stats.value = getActiveContextWindowStats_ACU();
+        }
+        function refresh() {
+            const config = getCurrentVectorMemoryConfig_ACU();
+            enabled.value = config?.dynamicContextWindowEnabled === true;
+            const rawMax = Number(config?.dynamicContextWindowMaxAiRounds);
+            const resolvedMax = Number.isFinite(rawMax) && rawMax >= 2
+                ? Math.floor(rawMax)
+                : getDefaultMaxAiRounds();
+            maxAiRounds.value = resolvedMax;
+            const rawKeep = Number(config?.dynamicContextWindowKeepAiRounds);
+            const resolvedKeep = Number.isFinite(rawKeep) && rawKeep >= 1
+                ? Math.min(resolvedMax - 1, Math.floor(rawKeep))
+                : Math.min(resolvedMax - 1, getDefaultKeepAiRounds());
+            keepAiRounds.value = resolvedKeep;
+            const rawIdle = Number(config?.dynamicContextWindowIdleShrinkMinutes);
+            idleShrinkMinutes.value = Number.isFinite(rawIdle) && rawIdle >= 0
+                ? Math.floor(rawIdle)
+                : getDefaultIdleShrinkMinutes();
+            refreshStats();
+        }
+        async function setEnabled(val) {
+            const prevEnabled = enabled.value;
+            const next = val === true;
+            enabled.value = next;
+            const result = updateGlobalVectorMemoryConfigFields_ACU({
+                dynamicContextWindowEnabled: next,
+            });
+            if (!result.ok) {
+                toast.error(result.message || '保存失败。');
+                return;
+            }
+            if (next && !prevEnabled) {
+                try {
+                    const initRes = await initializeDynamicContextWindowIfNeeded_ACU();
+                    refreshStats();
+                    if (initRes.initialized) {
+                        toast.success(`已启用动态上下文窗口，并按当前 ${initRes.totalAiRounds} 轮历史自动重算窗口：省略前 ${initRes.promptStartIndex} 层，活跃 ${initRes.activeAiRoundsAfter} 轮 AI（不影响界面显示）。`);
+                    }
+                }
+                catch (error) {
+                    toast.error(`启用时初始化重算窗口失败：${error?.message || String(error)}`);
+                }
+            }
+        }
+        function commitMaxAiRounds(raw) {
+            const trimmed = typeof raw === 'string' ? raw.trim() : raw;
+            const parsed = trimmed === '' ? Number.NaN : Number(trimmed);
+            if (!Number.isInteger(parsed) || parsed < 2) {
+                const fallback = getDefaultMaxAiRounds();
+                toast.warning(`触发上限 N 必须是 >= 2 的整数，已重置为默认值 ${fallback}。`);
+                maxAiRounds.value = fallback;
+                const patch = {
+                    dynamicContextWindowMaxAiRounds: fallback,
+                };
+                if (keepAiRounds.value >= fallback) {
+                    keepAiRounds.value = fallback - 1;
+                    patch.dynamicContextWindowKeepAiRounds = keepAiRounds.value;
+                }
+                const result = updateGlobalVectorMemoryConfigFields_ACU(patch);
+                if (!result.ok)
+                    toast.error(result.message || '保存失败。');
+                return;
+            }
+            maxAiRounds.value = parsed;
+            const patch = {
+                dynamicContextWindowMaxAiRounds: parsed,
+            };
+            if (keepAiRounds.value >= parsed) {
+                const clampedKeep = parsed - 1;
+                keepAiRounds.value = clampedKeep;
+                patch.dynamicContextWindowKeepAiRounds = clampedKeep;
+                toast.warning(`截断保留 M 必须小于触发上限 N，已自动调整为 ${clampedKeep}。`);
+            }
+            const result = updateGlobalVectorMemoryConfigFields_ACU(patch);
+            if (!result.ok)
+                toast.error(result.message || '保存失败。');
+        }
+        function commitKeepAiRounds(raw) {
+            const trimmed = typeof raw === 'string' ? raw.trim() : raw;
+            const parsed = trimmed === '' ? Number.NaN : Number(trimmed);
+            if (!Number.isInteger(parsed) || parsed < 1 || parsed >= maxAiRounds.value) {
+                const fallback = Math.min(maxAiRounds.value - 1, getDefaultKeepAiRounds());
+                toast.warning(`截断保留 M 必须是 1 到 ${maxAiRounds.value - 1} 的整数，已重置为 ${fallback}。`);
+                keepAiRounds.value = fallback;
+                const result = updateGlobalVectorMemoryConfigFields_ACU({
+                    dynamicContextWindowKeepAiRounds: fallback,
+                });
+                if (!result.ok)
+                    toast.error(result.message || '保存失败。');
+                return;
+            }
+            keepAiRounds.value = parsed;
+            const result = updateGlobalVectorMemoryConfigFields_ACU({
+                dynamicContextWindowKeepAiRounds: parsed,
+            });
+            if (!result.ok)
+                toast.error(result.message || '保存失败。');
+        }
+        function commitIdleShrinkMinutes(raw) {
+            const trimmed = typeof raw === 'string' ? raw.trim() : raw;
+            const parsed = trimmed === '' ? Number.NaN : Number(trimmed);
+            if (!Number.isInteger(parsed) || parsed < 0) {
+                const fallback = getDefaultIdleShrinkMinutes();
+                toast.warning(`空闲顺手收缩分钟数必须是非负整数，已重置为默认值 ${fallback}。`);
+                idleShrinkMinutes.value = fallback;
+                const result = updateGlobalVectorMemoryConfigFields_ACU({
+                    dynamicContextWindowIdleShrinkMinutes: fallback,
+                });
+                if (!result.ok)
+                    toast.error(result.message || '保存失败。');
+                return;
+            }
+            idleShrinkMinutes.value = parsed;
+            const result = updateGlobalVectorMemoryConfigFields_ACU({
+                dynamicContextWindowIdleShrinkMinutes: parsed,
+            });
+            if (!result.ok)
+                toast.error(result.message || '保存失败。');
+        }
+        async function shrinkNow() {
+            try {
+                const res = await shrinkDynamicContextWindowNow_ACU();
+                refreshStats();
+                if (res.hiddenCount > 0) {
+                    toast.success(`提示词窗口已省略前 ${res.hiddenCount} 层历史（不影响界面显示），活跃轮次：${res.activeAiRoundsBefore} → ${res.activeAiRoundsAfter}。`);
+                }
+                else {
+                    toast.info(`当前提示词窗口活跃 ${res.activeAiRoundsBefore} 轮 AI，未超过保留下限 ${keepAiRounds.value} 轮，无需收缩。`);
+                }
+                return true;
+            }
+            catch (error) {
+                toast.error(`立即收缩失败：${error?.message || String(error)}`);
+                return false;
+            }
+        }
+        async function recalculateWindow() {
+            try {
+                const res = await recalculateDynamicContextWindowAnchor_ACU();
+                refreshStats();
+                if (res.changed) {
+                    toast.success(`已按规则重算提示词窗口：省略前 ${res.promptStartIndex} 层历史，活跃轮次 ${res.activeAiRoundsBefore} → ${res.activeAiRoundsAfter}（总计 ${res.totalAiRounds} 轮 AI，不影响界面显示）。`);
+                }
+                else {
+                    toast.info(`当前提示词窗口已符合规则（活跃 ${res.activeAiRoundsAfter} 轮 AI，省略前 ${res.promptStartIndex} 层），无需调整。`);
+                }
+                return true;
+            }
+            catch (error) {
+                toast.error(`重算窗口失败：${error?.message || String(error)}`);
+                return false;
+            }
+        }
+        async function restoreAll() {
+            try {
+                const res = await restoreAllHiddenFloors_ACU();
+                refreshStats();
+                if (res.restoredCount > 0) {
+                    toast.success(`已重置提示词窗口，恢复包含全部 ${res.restoredCount} 层历史消息（不影响界面显示）。`);
+                }
+                else {
+                    toast.info('当前提示词窗口未省略任何历史消息。');
+                }
+                return true;
+            }
+            catch (error) {
+                toast.error(`恢复显示失败：${error?.message || String(error)}`);
+                return false;
+            }
+        }
+        return {
+            enabled,
+            maxAiRounds,
+            keepAiRounds,
+            idleShrinkMinutes,
+            stats,
+            refresh,
+            refreshStats,
+            setEnabled,
+            commitMaxAiRounds,
+            commitKeepAiRounds,
+            commitIdleShrinkMinutes,
+            shrinkNow,
+            recalculateWindow,
+            restoreAll,
+        };
+    }
+
+    /**
      * usePlotTaskEditing — 抽屉 edit 视图内的任务列表 + 当前任务编辑（D23.3）
      *
      * 一次只编辑一个 preset 的 plotTasks 数组；操作的是抽屉内的 draft（不是 settings_ACU），
@@ -131987,8 +133324,9 @@ Expected function or array of functions, received type ${typeof value}.`
     /**
      * useRecentFixedExcludeConfig — 剧情推进/向量召回共用的「固定排除最新 N 条」配置读写。
      *
-     * 权威字段保存在 globalMeta_ACU.vectorMemoryConfigGlobal.recentFixedExcludeCount，
-     * 无论交火模式是否开启都对剧情推进（$5 与本地直出）生效，交火启用时也同步用于召回前排除。
+     * 权威字段保存在 globalMeta_ACU.vectorMemoryConfigGlobal.recentFixedExcludeCount 与
+     * recentFixedExcludeExpression，无论交火模式是否开启都对剧情推进（$5 与本地直出）生效，
+     * 交火启用时也同步用于召回前排除。
      */
     function getDefaultRecentFixedExcludeCount() {
         const value = Number(defaultVectorMemoryConfig_ACU.recentFixedExcludeCount);
@@ -131997,44 +133335,91 @@ Expected function or array of functions, received type ${typeof value}.`
     function useRecentFixedExcludeConfig() {
         const toast = useToastStore();
         const recentFixedExcludeCount = ref(getDefaultRecentFixedExcludeCount());
+        const recentFixedExcludeInput = ref(String(getDefaultRecentFixedExcludeCount()));
+        const resolvedExclude = ref({
+            count: getDefaultRecentFixedExcludeCount(),
+            mode: 'static',
+            expression: '',
+            activeAiRounds: 0,
+        });
+        function updateResolvedPreview(config) {
+            resolvedExclude.value = resolveEffectiveRecentExcludeCount_ACU(config);
+        }
         function refresh() {
             const config = getCurrentVectorMemoryConfig_ACU();
             const raw = Number(config?.recentFixedExcludeCount);
-            recentFixedExcludeCount.value = Number.isFinite(raw) && raw >= 0
+            const fallbackCount = Number.isFinite(raw) && raw >= 0
                 ? Math.floor(raw)
                 : getDefaultRecentFixedExcludeCount();
+            const expr = typeof config?.recentFixedExcludeExpression === 'string'
+                ? config.recentFixedExcludeExpression.trim()
+                : '';
+            recentFixedExcludeCount.value = fallbackCount;
+            recentFixedExcludeInput.value = expr || String(fallbackCount);
+            updateResolvedPreview({
+                recentFixedExcludeCount: fallbackCount,
+                recentFixedExcludeExpression: expr,
+            });
         }
         function preview(raw) {
-            const value = Number(raw);
-            recentFixedExcludeCount.value = Number.isFinite(value) ? Math.floor(value) : 0;
+            recentFixedExcludeInput.value = raw == null ? '' : String(raw);
+            const parsed = parseRecentExcludeRule_ACU(raw);
+            if (parsed.valid && parsed.mode === 'static') {
+                recentFixedExcludeCount.value = parsed.count;
+            }
         }
         function commit(raw) {
-            const trimmed = typeof raw === 'string' ? raw.trim() : raw;
-            const parsed = trimmed === '' ? Number.NaN : Number(trimmed);
-            if (!Number.isFinite(parsed) || parsed < 0) {
+            const parsed = parseRecentExcludeRule_ACU(raw);
+            if (!parsed.valid) {
                 const fallback = getDefaultRecentFixedExcludeCount();
-                recentFixedExcludeCount.value = Number.isFinite(parsed) ? Math.floor(parsed) : 0;
-                toast.warning(`固定排除必须是非负整数，已重置为默认值 ${fallback}。`);
+                toast.warning(`固定排除必须是非负整数或含 X 的合法四则运算表达式（如 X-2、X/2-1），已重置为默认值 ${fallback}。`);
                 recentFixedExcludeCount.value = fallback;
+                recentFixedExcludeInput.value = String(fallback);
                 const result = updateGlobalVectorMemoryConfigFields_ACU({
                     recentFixedExcludeCount: fallback,
+                    recentFixedExcludeExpression: '',
                 });
                 if (!result.ok) {
                     toast.error(result.message || '保存失败。');
                 }
+                updateResolvedPreview({
+                    recentFixedExcludeCount: fallback,
+                    recentFixedExcludeExpression: '',
+                });
                 return;
             }
-            const num = Math.floor(parsed);
-            recentFixedExcludeCount.value = num;
+            if (parsed.mode === 'dynamic') {
+                recentFixedExcludeInput.value = parsed.normalizedText;
+                const result = updateGlobalVectorMemoryConfigFields_ACU({
+                    recentFixedExcludeExpression: parsed.normalizedText,
+                });
+                if (!result.ok) {
+                    toast.error(result.message || '保存失败。');
+                }
+                updateResolvedPreview({
+                    recentFixedExcludeCount: recentFixedExcludeCount.value,
+                    recentFixedExcludeExpression: parsed.normalizedText,
+                });
+                return;
+            }
+            recentFixedExcludeCount.value = parsed.count;
+            recentFixedExcludeInput.value = String(parsed.count);
             const result = updateGlobalVectorMemoryConfigFields_ACU({
-                recentFixedExcludeCount: num,
+                recentFixedExcludeCount: parsed.count,
+                recentFixedExcludeExpression: '',
             });
             if (!result.ok) {
                 toast.error(result.message || '保存失败。');
             }
+            updateResolvedPreview({
+                recentFixedExcludeCount: parsed.count,
+                recentFixedExcludeExpression: '',
+            });
         }
         return {
             recentFixedExcludeCount,
+            recentFixedExcludeInput,
+            resolvedExclude,
             refresh,
             preview,
             commit,
@@ -132774,13 +134159,13 @@ Expected function or array of functions, received type ${typeof value}.`
     const _hoisted_2$C = { class: "acu-prompt-segs__add" };
     const _hoisted_3$w = { class: "acu-prompt-segs__list" };
     const _hoisted_4$u = { class: "acu-prompt-segs__item-head" };
-    const _hoisted_5$n = { class: "acu-prompt-segs__index" };
-    const _hoisted_6$m = { class: "acu-prompt-segs__actions" };
-    const _hoisted_7$j = {
+    const _hoisted_5$o = { class: "acu-prompt-segs__index" };
+    const _hoisted_6$n = { class: "acu-prompt-segs__actions" };
+    const _hoisted_7$k = {
 	key: 0,
 	class: "acu-prompt-segs__empty"
     };
-    const _hoisted_8$i = { class: "acu-prompt-segs__add" };
+    const _hoisted_8$j = { class: "acu-prompt-segs__add" };
     function _sfc_render$K(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createElementBlock("div", _hoisted_1$J, [
 		createBaseVNode("div", _hoisted_2$C, [createVNode($setup["AcuButton"], {
@@ -132811,7 +134196,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				}, [createBaseVNode("header", _hoisted_4$u, [
 					createBaseVNode(
 						"span",
-						_hoisted_5$n,
+						_hoisted_5$o,
 						"#" + toDisplayString(index + 1),
 						1
 						/* TEXT */
@@ -132840,7 +134225,7 @@ Expected function or array of functions, received type ${typeof value}.`
 						"model-value",
 						"onUpdate:modelValue"
 					])) : createCommentVNode("v-if", true),
-					createBaseVNode("div", _hoisted_6$m, [$props.allowMove ? (openBlock(), createElementBlock(
+					createBaseVNode("div", _hoisted_6$n, [$props.allowMove ? (openBlock(), createElementBlock(
 						Fragment,
 						{ key: 0 },
 						[createVNode($setup["AcuIconButton"], {
@@ -132893,12 +134278,12 @@ Expected function or array of functions, received type ${typeof value}.`
 			/* KEYED_FRAGMENT */
 		)), !$props.segments.length ? (openBlock(), createElementBlock(
 			"li",
-			_hoisted_7$j,
+			_hoisted_7$k,
 			toDisplayString($props.emptyText),
 			1
 			/* TEXT */
 		)) : createCommentVNode("v-if", true)]),
-		createBaseVNode("div", _hoisted_8$i, [createVNode($setup["AcuButton"], {
+		createBaseVNode("div", _hoisted_8$j, [createVNode($setup["AcuButton"], {
 			size: "sm",
 			class: "acu-prompt-segs__add-btn",
 			onClick: _cache[1] || (_cache[1] = ($event) => _ctx.$emit("add", "bottom"))
@@ -133021,12 +134406,12 @@ Expected function or array of functions, received type ${typeof value}.`
     const _hoisted_2$B = { class: "acu-v2-plot-task-editor__section" };
     const _hoisted_3$v = { class: "acu-v2-plot-task-editor__grid" };
     const _hoisted_4$t = { class: "acu-v2-plot-task-editor__grid" };
-    const _hoisted_5$m = { class: "acu-v2-plot-task-editor__section" };
-    const _hoisted_6$l = { class: "acu-v2-plot-task-editor__grid acu-v2-plot-task-editor__grid--wide" };
-    const _hoisted_7$i = { class: "acu-v2-plot-task-editor__toggles" };
-    const _hoisted_8$h = { class: "acu-v2-plot-task-editor__grid" };
-    const _hoisted_9$e = { class: "acu-v2-plot-task-editor__grid acu-v2-plot-task-editor__grid--wide" };
-    const _hoisted_10$d = { class: "acu-v2-plot-task-editor__section" };
+    const _hoisted_5$n = { class: "acu-v2-plot-task-editor__section" };
+    const _hoisted_6$m = { class: "acu-v2-plot-task-editor__grid acu-v2-plot-task-editor__grid--wide" };
+    const _hoisted_7$j = { class: "acu-v2-plot-task-editor__toggles" };
+    const _hoisted_8$i = { class: "acu-v2-plot-task-editor__grid" };
+    const _hoisted_9$f = { class: "acu-v2-plot-task-editor__grid acu-v2-plot-task-editor__grid--wide" };
+    const _hoisted_10$e = { class: "acu-v2-plot-task-editor__section" };
     const _hoisted_11$c = { class: "acu-v2-plot-task-editor__section" };
     const _hoisted_12$9 = {
 	key: 1,
@@ -133122,7 +134507,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				})
 			])
 		]),
-		createBaseVNode("fieldset", _hoisted_5$m, [
+		createBaseVNode("fieldset", _hoisted_5$n, [
 			_cache[24] || (_cache[24] = createBaseVNode(
 				"legend",
 				null,
@@ -133137,7 +134522,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				-1
 				/* CACHED */
 			)),
-			createBaseVNode("div", _hoisted_6$l, [createVNode($setup["AcuFormRow"], {
+			createBaseVNode("div", _hoisted_6$m, [createVNode($setup["AcuFormRow"], {
 				label: "任务描述",
 				hint: "说明这个推进任务负责什么。留空时不参与 Agent Skill 判断。"
 			}, {
@@ -133164,7 +134549,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				}, null, 8, ["model-value"])]),
 				_: 1
 			})]),
-			createBaseVNode("div", _hoisted_7$i, [
+			createBaseVNode("div", _hoisted_7$j, [
 				createVNode($setup["AcuToggle"], {
 					"model-value": $props.task.agentControl.enabled,
 					label: $props.task.agentControl.enabled ? "Agent 可控制此任务" : "Agent 不控制此任务",
@@ -133191,7 +134576,7 @@ Expected function or array of functions, received type ${typeof value}.`
 					"onUpdate:modelValue": _cache[13] || (_cache[13] = ($event) => $setup.patchAgentControl({ allowParallel: $event }))
 				}, null, 8, ["model-value"])
 			]),
-			createBaseVNode("div", _hoisted_8$h, [createVNode($setup["AcuFormRow"], {
+			createBaseVNode("div", _hoisted_8$i, [createVNode($setup["AcuFormRow"], {
 				label: "偏好阶段",
 				hint: "Agent 排序参考；留空则不指定。"
 			}, {
@@ -133216,7 +134601,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				}, null, 8, ["model-value"])]),
 				_: 1
 			})]),
-			createBaseVNode("div", _hoisted_9$e, [createVNode($setup["AcuFormRow"], {
+			createBaseVNode("div", _hoisted_9$f, [createVNode($setup["AcuFormRow"], {
 				label: "依赖任务 ID",
 				hint: "逗号分隔。Agent 排序时应先执行这些任务；非法或循环依赖会在运行时校验。"
 			}, {
@@ -133240,7 +134625,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				_: 1
 			})])
 		]),
-		createBaseVNode("fieldset", _hoisted_10$d, [_cache[26] || (_cache[26] = createBaseVNode(
+		createBaseVNode("fieldset", _hoisted_10$e, [_cache[26] || (_cache[26] = createBaseVNode(
 			"legend",
 			null,
 			"当前任务使用的 API",
@@ -133305,17 +134690,17 @@ Expected function or array of functions, received type ${typeof value}.`
     const _hoisted_2$A = { class: "acu-v2-plot-tasks__toolbar" };
     const _hoisted_3$u = { class: "acu-v2-plot-tasks__cards" };
     const _hoisted_4$s = ["onClick"];
-    const _hoisted_5$l = { class: "acu-v2-plot-tasks__name" };
-    const _hoisted_6$k = {
+    const _hoisted_5$m = { class: "acu-v2-plot-tasks__name" };
+    const _hoisted_6$l = {
 	class: "acu-v2-plot-tasks__stage",
 	title: "阶段号 — 同阶段并发，跨阶段串行"
     };
-    const _hoisted_7$h = { class: "acu-v2-plot-tasks__seg-count" };
-    const _hoisted_8$g = {
+    const _hoisted_7$i = { class: "acu-v2-plot-tasks__seg-count" };
+    const _hoisted_8$h = {
 	key: 0,
 	class: "acu-v2-plot-tasks__disabled-label"
     };
-    const _hoisted_9$d = {
+    const _hoisted_9$e = {
 	key: 0,
 	class: "acu-v2-plot-tasks__empty"
     };
@@ -133371,31 +134756,31 @@ Expected function or array of functions, received type ${typeof value}.`
 			}, [
 				createBaseVNode(
 					"span",
-					_hoisted_5$l,
+					_hoisted_5$m,
 					toDisplayString(task.name),
 					1
 					/* TEXT */
 				),
 				createBaseVNode(
 					"span",
-					_hoisted_6$k,
+					_hoisted_6$l,
 					"阶段 " + toDisplayString(task.stage),
 					1
 					/* TEXT */
 				),
 				createBaseVNode(
 					"span",
-					_hoisted_7$h,
+					_hoisted_7$i,
 					toDisplayString(task.promptGroup.length) + " 段",
 					1
 					/* TEXT */
 				),
-				!task.enabled ? (openBlock(), createElementBlock("span", _hoisted_8$g, "已禁用")) : createCommentVNode("v-if", true)
+				!task.enabled ? (openBlock(), createElementBlock("span", _hoisted_8$h, "已禁用")) : createCommentVNode("v-if", true)
 			], 10, _hoisted_4$s);
 		}),
 		128
 		/* KEYED_FRAGMENT */
-	)), !$props.tasks.length ? (openBlock(), createElementBlock("div", _hoisted_9$d, "暂无任务，点击右上 + 新增。")) : createCommentVNode("v-if", true)])]);
+	)), !$props.tasks.length ? (openBlock(), createElementBlock("div", _hoisted_9$e, "暂无任务，点击右上 + 新增。")) : createCommentVNode("v-if", true)])]);
     }
     var PlotTaskList = /*#__PURE__*/ _export_sfc(_sfc_main$H, [["render", _sfc_render$H], ["__scopeId", "data-v-ee3c6f4c"]]);
 
@@ -133442,10 +134827,10 @@ Expected function or array of functions, received type ${typeof value}.`
     const _hoisted_2$z = { class: "acu-v2-manage-item__info" };
     const _hoisted_3$t = { class: "acu-v2-manage-item__actions" };
     const _hoisted_4$r = { class: "acu-v2-form__section" };
-    const _hoisted_5$k = { class: "acu-v2-form__section" };
-    const _hoisted_6$j = { class: "acu-v2-plot-drawer__rules" };
-    const _hoisted_7$g = { class: "acu-v2-form__section" };
-    const _hoisted_8$f = { class: "acu-v2-plot-drawer__actions" };
+    const _hoisted_5$l = { class: "acu-v2-form__section" };
+    const _hoisted_6$k = { class: "acu-v2-plot-drawer__rules" };
+    const _hoisted_7$h = { class: "acu-v2-form__section" };
+    const _hoisted_8$g = { class: "acu-v2-plot-drawer__actions" };
     function _sfc_render$G(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createBlock($setup["AcuDrawer"], {
 		"is-open": $props.isOpen,
@@ -133593,7 +134978,7 @@ Expected function or array of functions, received type ${typeof value}.`
 						}, null, 8, ["model-value"])]),
 						_: 1
 					})]),
-					createBaseVNode("fieldset", _hoisted_5$k, [
+					createBaseVNode("fieldset", _hoisted_5$l, [
 						_cache[23] || (_cache[23] = createBaseVNode(
 							"legend",
 							null,
@@ -133612,7 +134997,7 @@ Expected function or array of functions, received type ${typeof value}.`
 							)])]),
 							_: 1
 						}),
-						createBaseVNode("div", _hoisted_6$j, [createVNode($setup["AcuRulePairList"], {
+						createBaseVNode("div", _hoisted_6$k, [createVNode($setup["AcuRulePairList"], {
 							label: "提取规则",
 							"model-value": $props.contextRules.extractRules,
 							"start-placeholder": "提取开始边界",
@@ -133674,7 +135059,7 @@ Expected function or array of functions, received type ${typeof value}.`
 						"api-preset-options",
 						"task-api-override"
 					]),
-					createBaseVNode("fieldset", _hoisted_7$g, [
+					createBaseVNode("fieldset", _hoisted_7$h, [
 						_cache[24] || (_cache[24] = createBaseVNode(
 							"legend",
 							null,
@@ -133722,7 +135107,7 @@ Expected function or array of functions, received type ${typeof value}.`
 						)]),
 						_: 1
 					})) : createCommentVNode("v-if", true),
-					createBaseVNode("footer", _hoisted_8$f, [createVNode($setup["AcuButton"], { onClick: _cache[15] || (_cache[15] = ($event) => _ctx.$emit("back")) }, {
+					createBaseVNode("footer", _hoisted_8$g, [createVNode($setup["AcuButton"], { onClick: _cache[15] || (_cache[15] = ($event) => _ctx.$emit("back")) }, {
 						default: withCtx(() => [..._cache[25] || (_cache[25] = [createTextVNode(
 							"关闭",
 							-1
@@ -133773,6 +135158,7 @@ Expected function or array of functions, received type ${typeof value}.`
             const { apiStore, followActiveApiLabel, apiPresetSelectOptions: pageApiSelectOptions, } = useApiPresetSelectOptions();
             const management = usePlotPresetManagement();
             const recentExclude = useRecentFixedExcludeConfig();
+            const dynamicWindow = useDynamicContextWindowConfig();
             const devOptions = useDevOptions();
             const presetDropdownItems = computed(() => [
                 {
@@ -133844,23 +135230,40 @@ Expected function or array of functions, received type ${typeof value}.`
                     /* ignore */
                 }
             }
+            async function onToggleDynamicWindow(val) {
+                await dynamicWindow.setEnabled(val);
+                recentExclude.refresh();
+            }
+            async function onShrinkNow() {
+                await dynamicWindow.shrinkNow();
+                recentExclude.refresh();
+            }
+            async function onRecalculateWindow() {
+                await dynamicWindow.recalculateWindow();
+                recentExclude.refresh();
+            }
+            async function onRestoreAll() {
+                await dynamicWindow.restoreAll();
+                recentExclude.refresh();
+            }
             function refreshAll() {
                 store.refreshFromSettings();
                 apiStore.refreshFromSettings();
                 if (props.showContextSettings) {
                     recentExclude.refresh();
+                    dynamicWindow.refresh();
                 }
             }
             onMounted(refreshAll);
             watch(useChatChangedTick(), refreshAll);
-            const __returned__ = { props, store, dialogStore, toast, apiStore, followActiveApiLabel, pageApiSelectOptions, management, recentExclude, devOptions, presetDropdownItems, apiPresetOptions, currentTaskApiOverride, onTaskApiOverride, onDelete, onExport, onImportFile, refreshAll, get plotCopy() { return plotCopy; }, AcuBadge, AcuFileButton, AcuFormRow, AcuIconButton, AcuInput, AcuPanel, AcuPresetDropdown, AcuSelect, AcuText, PlotPresetDrawer };
+            const __returned__ = { props, store, dialogStore, toast, apiStore, followActiveApiLabel, pageApiSelectOptions, management, recentExclude, dynamicWindow, devOptions, presetDropdownItems, apiPresetOptions, currentTaskApiOverride, onTaskApiOverride, onDelete, onExport, onImportFile, onToggleDynamicWindow, onShrinkNow, onRecalculateWindow, onRestoreAll, refreshAll, get plotCopy() { return plotCopy; }, AcuBadge, AcuButton, AcuFileButton, AcuFormRow, AcuIconButton, AcuInput, AcuPanel, AcuPresetDropdown, AcuSelect, AcuText, AcuToggle, PlotPresetDrawer };
             Object.defineProperty(__returned__, '__isScriptSetup', { enumerable: false, value: true });
             return __returned__;
         }
     });
 
-    injectSfcStyle("\n.acu-plot-preset-panel__status-line[data-v-3e39851c] {\r\n  margin: 0 0 10px;\r\n  font-size: var(--acu-font-size-body, 12px);\r\n  line-height: var(--acu-line-height-body, 1.45);\n}\n.acu-plot-preset-panel__select-row[data-v-3e39851c] {\r\n  display: grid;\r\n  grid-template-columns: minmax(0, 1fr) repeat(3, max-content);\r\n  gap: 6px;\r\n  align-items: stretch;\r\n  margin-bottom: 12px;\r\n  min-width: 0;\n}\n.acu-plot-preset-panel__context-grid[data-v-3e39851c] {\r\n  display: grid;\r\n  grid-template-columns: repeat(2, minmax(0, 1fr));\r\n  gap: 12px;\r\n  margin-top: 12px;\n}\n.acu-plot-preset-panel__context-full[data-v-3e39851c] {\r\n  grid-column: 1 / -1;\n}\n@media (max-width: 640px) {\n.acu-plot-preset-panel__context-grid[data-v-3e39851c] {\r\n    grid-template-columns: 1fr;\n}\n}\r\n", "src/presentation-v2/components/PlotPresetPanel.vue#style-0-3e39851c");
-    var PlotPresetPanel_vue_vue_type_style_index_0_scoped_3e39851c_lang = null;
+    injectSfcStyle("\n.acu-plot-preset-panel__status-line[data-v-7f9530fd] {\r\n  margin: 0 0 10px;\r\n  font-size: var(--acu-font-size-body, 12px);\r\n  line-height: var(--acu-line-height-body, 1.45);\n}\n.acu-plot-preset-panel__select-row[data-v-7f9530fd] {\r\n  display: grid;\r\n  grid-template-columns: minmax(0, 1fr) repeat(3, max-content);\r\n  gap: 6px;\r\n  align-items: stretch;\r\n  margin-bottom: 12px;\r\n  min-width: 0;\n}\n.acu-plot-preset-panel__context-grid[data-v-7f9530fd] {\r\n  display: grid;\r\n  grid-template-columns: repeat(2, minmax(0, 1fr));\r\n  gap: 12px;\r\n  margin-top: 12px;\n}\n.acu-plot-preset-panel__context-full[data-v-7f9530fd] {\r\n  grid-column: 1 / -1;\n}\n.acu-plot-preset-panel__dynamic-preview[data-v-7f9530fd] {\r\n  margin: 6px 0 0;\r\n  font-size: var(--acu-font-size-caption, 11px);\r\n  color: var(--acu-accent, var(--acu-text-2));\r\n  line-height: 1.4;\n}\n.acu-plot-preset-panel__dynamic-window-card[data-v-7f9530fd] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 10px;\r\n  padding: 12px;\r\n  border-radius: var(--acu-radius-md, 8px);\r\n  background: var(--acu-bg-1, rgba(255, 255, 255, 0.03));\r\n  border: 1px solid var(--acu-border-1, rgba(255, 255, 255, 0.08));\n}\n.acu-plot-preset-panel__dynamic-window-params[data-v-7f9530fd] {\r\n  display: grid;\r\n  grid-template-columns: repeat(3, minmax(0, 1fr));\r\n  gap: 10px;\n}\n.acu-plot-preset-panel__dynamic-window-footer[data-v-7f9530fd] {\r\n  display: flex;\r\n  flex-wrap: wrap;\r\n  align-items: center;\r\n  justify-content: space-between;\r\n  gap: 8px;\n}\n.acu-plot-preset-panel__dynamic-window-status[data-v-7f9530fd] {\r\n  font-size: var(--acu-font-size-caption, 11px);\r\n  color: var(--acu-text-2);\n}\n.acu-plot-preset-panel__dynamic-window-actions[data-v-7f9530fd] {\r\n  display: inline-flex;\r\n  flex-wrap: wrap;\r\n  gap: 6px;\n}\n@media (max-width: 640px) {\n.acu-plot-preset-panel__context-grid[data-v-7f9530fd] {\r\n    grid-template-columns: 1fr;\n}\n.acu-plot-preset-panel__dynamic-window-params[data-v-7f9530fd] {\r\n    grid-template-columns: 1fr;\n}\n}\r\n", "src/presentation-v2/components/PlotPresetPanel.vue#style-0-7f9530fd");
+    var PlotPresetPanel_vue_vue_type_style_index_0_scoped_7f9530fd_lang = null;
 
     const _hoisted_1$F = { class: "acu-text__value" };
     const _hoisted_2$y = { class: "acu-text__value" };
@@ -133869,6 +135272,19 @@ Expected function or array of functions, received type ${typeof value}.`
 	key: 1,
 	class: "acu-plot-preset-panel__context-grid"
     };
+    const _hoisted_5$k = {
+	key: 0,
+	class: "acu-plot-preset-panel__dynamic-preview",
+	"data-acu-plot-preview": "recentFixedExclude"
+    };
+    const _hoisted_6$j = { class: "acu-plot-preset-panel__context-full acu-plot-preset-panel__dynamic-window-card" };
+    const _hoisted_7$g = { class: "acu-plot-preset-panel__dynamic-window-params" };
+    const _hoisted_8$f = { class: "acu-plot-preset-panel__dynamic-window-footer" };
+    const _hoisted_9$d = {
+	class: "acu-plot-preset-panel__dynamic-window-status",
+	"data-acu-plot-status": "dynamicContextWindow"
+    };
+    const _hoisted_10$d = { class: "acu-plot-preset-panel__dynamic-window-actions" };
     function _sfc_render$F(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createBlock($setup["AcuPanel"], {
 		title: $setup.plotCopy.panels.preset.title,
@@ -133878,7 +135294,7 @@ Expected function or array of functions, received type ${typeof value}.`
 			key: 0,
 			variant: "neutral"
 		}, {
-			default: withCtx(() => [..._cache[10] || (_cache[10] = [createTextVNode(
+			default: withCtx(() => [..._cache[14] || (_cache[14] = [createTextVNode(
 				"使用默认预设",
 				-1
 				/* CACHED */
@@ -133891,7 +135307,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				class: "acu-plot-preset-panel__status-line acu-v2-plot-page__status-line"
 			}, {
 				default: withCtx(() => [
-					_cache[14] || (_cache[14] = createTextVNode(
+					_cache[18] || (_cache[18] = createTextVNode(
 						" 当前聊天: ",
 						-1
 						/* CACHED */
@@ -133906,7 +135322,7 @@ Expected function or array of functions, received type ${typeof value}.`
 					$setup.store.defaultPresetName ? (openBlock(), createElementBlock(
 						Fragment,
 						{ key: 0 },
-						[_cache[11] || (_cache[11] = createTextVNode(
+						[_cache[15] || (_cache[15] = createTextVNode(
 							" · 全局默认: ",
 							-1
 							/* CACHED */
@@ -133922,11 +135338,11 @@ Expected function or array of functions, received type ${typeof value}.`
 					)) : (openBlock(), createElementBlock(
 						Fragment,
 						{ key: 1 },
-						[_cache[12] || (_cache[12] = createTextVNode(
+						[_cache[16] || (_cache[16] = createTextVNode(
 							" · 全局默认: ",
 							-1
 							/* CACHED */
-						)), _cache[13] || (_cache[13] = createBaseVNode(
+						)), _cache[17] || (_cache[17] = createBaseVNode(
 							"strong",
 							{ class: "acu-text__value" },
 							"默认预设",
@@ -133971,7 +135387,7 @@ Expected function or array of functions, received type ${typeof value}.`
 					accept: "application/json,.json",
 					onFile: $setup.onImportFile
 				}, {
-					default: withCtx(() => [..._cache[15] || (_cache[15] = [createBaseVNode(
+					default: withCtx(() => [..._cache[19] || (_cache[19] = [createBaseVNode(
 						"i",
 						{ class: "fa-solid fa-download" },
 						null,
@@ -134037,19 +135453,120 @@ Expected function or array of functions, received type ${typeof value}.`
 				createVNode($setup["AcuFormRow"], {
 					class: "acu-plot-preset-panel__context-full",
 					label: "固定排除（排除最新 N 条）",
-					hint: "最新的 N 条纪要直接排除，不参与检索也不注入（近期正文已在上下文中，如设 5）；无论是否开启交火模式或触发向量召回，发给推进 AI 的纪要与本地直出均会排除最新 N 条；填 0 表示不排除。"
+					hint: "支持非负整数（如 5，填 0 表示不排除）或含 X 的四则运算表达式（X = 当前活跃 AI 轮数，支持 + - * / 与括号，结果向下取整且不小于 0；如 X-2、X/2-1、(X-2)/2）。无论是否开启交火模式或触发向量召回，发给推进 AI 的纪要与本地直出均生效。"
 				}, {
 					default: withCtx(() => [createVNode($setup["AcuInput"], {
-						"model-value": $setup.recentExclude.recentFixedExcludeCount.value,
-						type: "number",
-						min: 0,
-						step: 1,
+						"model-value": $setup.recentExclude.recentFixedExcludeInput.value,
+						type: "text",
+						placeholder: "如 5、X-2、X/2-1",
 						"data-acu-plot-field": "recentFixedExcludeCount",
 						"onUpdate:modelValue": _cache[5] || (_cache[5] = ($event) => $setup.recentExclude.preview($event)),
 						onChange: _cache[6] || (_cache[6] = ($event) => $setup.recentExclude.commit($event))
-					}, null, 8, ["model-value"])]),
+					}, null, 8, ["model-value"]), $setup.recentExclude.resolvedExclude.value.mode === "dynamic" ? (openBlock(), createElementBlock(
+						"p",
+						_hoisted_5$k,
+						" 当前活跃 " + toDisplayString($setup.recentExclude.resolvedExclude.value.activeAiRounds) + " 轮 AI → 表达式 " + toDisplayString($setup.recentExclude.resolvedExclude.value.expression) + " 实际排除最新 " + toDisplayString($setup.recentExclude.resolvedExclude.value.count) + " 条纪要 ",
+						1
+						/* TEXT */
+					)) : createCommentVNode("v-if", true)]),
 					_: 1
-				})
+				}),
+				createBaseVNode("div", _hoisted_6$j, [
+					createVNode($setup["AcuFormRow"], {
+						label: "动态上下文窗口（缓存优化）",
+						hint: "活跃 AI 轮数未满 N 时只尾部追加以锁定前缀缓存；超过 N 或空闲超时后仅在提示词组装时批量省略旧楼层（含开场白）保留最新 M 轮，聊天界面 UI 保持全部正常显示。开启后请关闭酒馆原有的「去除远楼层」正则。"
+					}, {
+						default: withCtx(() => [createVNode($setup["AcuToggle"], {
+							"model-value": $setup.dynamicWindow.enabled.value,
+							label: "启用动态上下文窗口（满 N 轮截回 M 轮，仅隐藏提示词）",
+							"data-acu-plot-field": "dynamicContextWindowEnabled",
+							"onUpdate:modelValue": _cache[7] || (_cache[7] = ($event) => $setup.onToggleDynamicWindow($event))
+						}, null, 8, ["model-value"])]),
+						_: 1
+					}),
+					createBaseVNode("div", _hoisted_7$g, [
+						createVNode($setup["AcuFormRow"], { label: "触发上限 N（AI 轮数）" }, {
+							default: withCtx(() => [createVNode($setup["AcuInput"], {
+								"model-value": $setup.dynamicWindow.maxAiRounds.value,
+								type: "number",
+								min: 2,
+								step: 1,
+								"data-acu-plot-field": "dynamicContextWindowMaxAiRounds",
+								onChange: _cache[8] || (_cache[8] = ($event) => $setup.dynamicWindow.commitMaxAiRounds($event))
+							}, null, 8, ["model-value"])]),
+							_: 1
+						}),
+						createVNode($setup["AcuFormRow"], { label: "截断保留 M（AI 轮数）" }, {
+							default: withCtx(() => [createVNode($setup["AcuInput"], {
+								"model-value": $setup.dynamicWindow.keepAiRounds.value,
+								type: "number",
+								min: 1,
+								step: 1,
+								"data-acu-plot-field": "dynamicContextWindowKeepAiRounds",
+								onChange: _cache[9] || (_cache[9] = ($event) => $setup.dynamicWindow.commitKeepAiRounds($event))
+							}, null, 8, ["model-value"])]),
+							_: 1
+						}),
+						createVNode($setup["AcuFormRow"], { label: "空闲顺手收缩（分钟，0 关闭）" }, {
+							default: withCtx(() => [createVNode($setup["AcuInput"], {
+								"model-value": $setup.dynamicWindow.idleShrinkMinutes.value,
+								type: "number",
+								min: 0,
+								step: 1,
+								"data-acu-plot-field": "dynamicContextWindowIdleShrinkMinutes",
+								onChange: _cache[10] || (_cache[10] = ($event) => $setup.dynamicWindow.commitIdleShrinkMinutes($event))
+							}, null, 8, ["model-value"])]),
+							_: 1
+						})
+					]),
+					createBaseVNode("div", _hoisted_8$f, [createBaseVNode(
+						"span",
+						_hoisted_9$d,
+						" 当前活跃 " + toDisplayString($setup.dynamicWindow.stats.value.activeAiRounds) + " / " + toDisplayString($setup.dynamicWindow.maxAiRounds.value) + " 轮 AI（共 " + toDisplayString($setup.dynamicWindow.stats.value.activeFloorCount) + " 层，提示词已省略前 " + toDisplayString($setup.dynamicWindow.stats.value.promptExcludedFloorCount) + " 层） ",
+						1
+						/* TEXT */
+					), createBaseVNode("div", _hoisted_10$d, [
+						createVNode($setup["AcuButton"], {
+							size: "sm",
+							variant: "default",
+							"data-acu-plot-action": "shrinkNow",
+							onClick: $setup.onShrinkNow
+						}, {
+							default: withCtx(() => [..._cache[20] || (_cache[20] = [createTextVNode(
+								" 立即收缩 ",
+								-1
+								/* CACHED */
+							)])]),
+							_: 1
+						}),
+						createVNode($setup["AcuButton"], {
+							size: "sm",
+							variant: "default",
+							"data-acu-plot-action": "recalculateWindow",
+							onClick: $setup.onRecalculateWindow
+						}, {
+							default: withCtx(() => [..._cache[21] || (_cache[21] = [createTextVNode(
+								" 重算窗口 ",
+								-1
+								/* CACHED */
+							)])]),
+							_: 1
+						}),
+						createVNode($setup["AcuButton"], {
+							size: "sm",
+							variant: "default",
+							"data-acu-plot-action": "restoreAll",
+							onClick: $setup.onRestoreAll
+						}, {
+							default: withCtx(() => [..._cache[22] || (_cache[22] = [createTextVNode(
+								" 重置窗口 ",
+								-1
+								/* CACHED */
+							)])]),
+							_: 1
+						})
+					])])
+				])
 			])) : createCommentVNode("v-if", true),
 			createVNode($setup["PlotPresetDrawer"], {
 				"is-open": $setup.management.isDrawerOpen.value,
@@ -134070,12 +135587,12 @@ Expected function or array of functions, received type ${typeof value}.`
 				onClose: $setup.management.closeDrawer,
 				onBack: $setup.management.backToManage,
 				onOpenCreate: $setup.management.openCreate,
-				onOpenEdit: _cache[7] || (_cache[7] = ($event) => $setup.management.openEdit($event)),
-				onSetDefault: _cache[8] || (_cache[8] = ($event) => $setup.store.setDefaultPreset($event)),
+				onOpenEdit: _cache[11] || (_cache[11] = ($event) => $setup.management.openEdit($event)),
+				onSetDefault: _cache[12] || (_cache[12] = ($event) => $setup.store.setDefaultPreset($event)),
 				onDelete: $setup.onDelete,
 				onExport: $setup.onExport,
 				onSave: $setup.management.saveDraft,
-				onUpdateName: _cache[9] || (_cache[9] = ($event) => $setup.management.draftMeta.name = $event),
+				onUpdateName: _cache[13] || (_cache[13] = ($event) => $setup.management.draftMeta.name = $event),
 				onUpdateContextExtractRules: $setup.management.setContextExtractRules,
 				onUpdateContextExcludeRules: $setup.management.setContextExcludeRules,
 				onUpdateTaskApiOverride: $setup.onTaskApiOverride,
@@ -134110,7 +135627,7 @@ Expected function or array of functions, received type ${typeof value}.`
 		_: 1
 	}, 8, ["title", "description"]);
     }
-    var PlotPresetPanel = /*#__PURE__*/ _export_sfc(_sfc_main$F, [["render", _sfc_render$F], ["__scopeId", "data-v-3e39851c"]]);
+    var PlotPresetPanel = /*#__PURE__*/ _export_sfc(_sfc_main$F, [["render", _sfc_render$F], ["__scopeId", "data-v-7f9530fd"]]);
 
     var _sfc_main$E = /*@__PURE__*/ defineComponent({
         __name: 'TablePresetDrawer',

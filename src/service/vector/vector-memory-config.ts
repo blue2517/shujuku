@@ -4,6 +4,7 @@ import { globalMeta_ACU, saveGlobalMeta_ACU } from '../../data/repositories/prof
 import { currentChatFileIdentifier_ACU, settings_ACU } from '../runtime/state-manager';
 import { getCurrentWorldbookConfig_ACU } from '../settings/settings-readers';
 import { saveSettings_ACU } from '../settings/settings-service';
+import { normalizeRecentExcludeExpression_ACU } from '../../shared/recent-exclude-expression';
 
 /**
  * 事务式更新全局向量配置字段：快照 → 修改 → 保存 → 失败回滚。
@@ -65,6 +66,11 @@ export interface VectorMemoryConfig_ACU {
     keywordPromptGroup: VectorMemoryKeywordPromptSegment_ACU[];
     recallCandidateLimit: number;
     recentFixedExcludeCount: number;
+    recentFixedExcludeExpression: string;
+    dynamicContextWindowEnabled: boolean;
+    dynamicContextWindowMaxAiRounds: number;
+    dynamicContextWindowKeepAiRounds: number;
+    dynamicContextWindowIdleShrinkMinutes: number;
     summaryIndexVectorColumns: string[];
     summaryIndexPlotInjectColumns: string[];
     keywordGenerationEnabled: boolean;
@@ -185,6 +191,27 @@ export function normalizeVectorMemoryConfig_ACU(rawConfig: any): VectorMemoryCon
         source.archiveMaxConcurrency,
         (defaults as any).archiveMaxConcurrency ?? 3,
     );
+    const dynamicContextWindowMaxAiRounds = Math.max(
+        2,
+        normalizePositiveInteger_ACU(
+            (source as any).dynamicContextWindowMaxAiRounds,
+            Number((defaults as any).dynamicContextWindowMaxAiRounds) || 15,
+        ),
+    );
+    const dynamicContextWindowKeepAiRounds = Math.min(
+        dynamicContextWindowMaxAiRounds - 1,
+        Math.max(
+            1,
+            normalizePositiveInteger_ACU(
+                (source as any).dynamicContextWindowKeepAiRounds,
+                Number((defaults as any).dynamicContextWindowKeepAiRounds) || 5,
+            ),
+        ),
+    );
+    const dynamicContextWindowIdleShrinkMinutes = normalizeNonNegativeIntegerLocal_ACU(
+        (source as any).dynamicContextWindowIdleShrinkMinutes,
+        Number((defaults as any).dynamicContextWindowIdleShrinkMinutes ?? 120),
+    );
 
     return {
         enabled: source.enabled === true,
@@ -228,6 +255,11 @@ export function normalizeVectorMemoryConfig_ACU(rawConfig: any): VectorMemoryCon
             (source as any).recentFixedExcludeCount,
             Number((defaults as any).recentFixedExcludeCount ?? 5),
         ),
+        recentFixedExcludeExpression: normalizeRecentExcludeExpression_ACU((source as any).recentFixedExcludeExpression),
+        dynamicContextWindowEnabled: (source as any).dynamicContextWindowEnabled === true,
+        dynamicContextWindowMaxAiRounds,
+        dynamicContextWindowKeepAiRounds,
+        dynamicContextWindowIdleShrinkMinutes,
         summaryIndexVectorColumns: normalizeColumnNameList_ACU((source as any).summaryIndexVectorColumns),
         summaryIndexPlotInjectColumns: normalizeColumnNameList_ACU((source as any).summaryIndexPlotInjectColumns),
         keywordGenerationEnabled: (source as any).keywordGenerationEnabled !== false,
@@ -406,6 +438,11 @@ export interface SummaryVectorIndexEffectiveConfig_ACU extends VectorMemoryConfi
     summaryIndexArchiveEmbeddingConcurrency: number;
     summaryIndexKeywordMinRows: number;
     summaryIndexRecentFixedExcludeCount: number;
+    recentFixedExcludeExpression: string;
+    dynamicContextWindowEnabled: boolean;
+    dynamicContextWindowMaxAiRounds: number;
+    dynamicContextWindowKeepAiRounds: number;
+    dynamicContextWindowIdleShrinkMinutes: number;
     summaryIndexHybridRetrievalEnabled: boolean;
     summaryIndexBm25CandidateLimit: number;
     summaryIndexRrfK: number;
@@ -478,6 +515,11 @@ export function getEffectiveSummaryVectorIndexConfig_ACU(configInput?: any): Sum
         summaryIndexArchiveEmbeddingConcurrency,
         summaryIndexKeywordMinRows,
         summaryIndexRecentFixedExcludeCount: recentFixedExcludeCount,
+        recentFixedExcludeExpression: config.recentFixedExcludeExpression,
+        dynamicContextWindowEnabled: config.dynamicContextWindowEnabled,
+        dynamicContextWindowMaxAiRounds: config.dynamicContextWindowMaxAiRounds,
+        dynamicContextWindowKeepAiRounds: config.dynamicContextWindowKeepAiRounds,
+        dynamicContextWindowIdleShrinkMinutes: config.dynamicContextWindowIdleShrinkMinutes,
         summaryIndexHybridRetrievalEnabled: config.hybridRetrievalEnabled !== false,
         summaryIndexBm25CandidateLimit: bm25CandidateLimit,
         summaryIndexRrfK: rrfK,

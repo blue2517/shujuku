@@ -876,4 +876,44 @@ describe('stripQueryTags_ACU / extractCompleteTailSentences_ACU / 直出检索�
     expect(rankedDiag?.denseScore).toBe(1);
     expect(getLatestSummaryVectorRecallDiagnostics_ACU()?.queryText).toBe(result.diagnostics?.queryText);
   });
+
+  it('当配置 recentFixedExcludeExpression 为 X-1 时，按当前未隐藏活跃 AI 轮数动态排除最新条目', async () => {
+    const r1 = row_ACU('r1', 1, 'summary old');
+    const r2 = row_ACU('r2', 2, 'summary mid');
+    const r3 = row_ACU('r3', 3, 'summary latest');
+    h.rows = [r1, r2, r3];
+    h.chunks = [
+      chunk_ACU(r1, '最早事件', [1, 0]),
+      chunk_ACU(r2, '中段事件', [1, 0]),
+      chunk_ACU(r3, '最新事件', [1, 0]),
+    ];
+    h.chat = [
+      { is_user: false, is_system: true, mes: '已隐藏楼层' },
+      { is_user: true, is_system: false, mes: 'u1' },
+      { is_user: false, is_system: false, mes: 'a1' },
+      { is_user: true, is_system: false, mes: 'u2' },
+      { is_user: false, is_system: false, mes: 'a2' },
+      { is_user: true, is_system: false, mes: 'u3' },
+      { is_user: false, is_system: false, mes: 'a3' },
+    ] as any;
+    h.config = defaultConfig_ACU({
+      keywordGenerationEnabled: false,
+      summaryIndexKeywordMinRows: 1,
+      summaryIndexRecentFixedExcludeCount: 0,
+      recentFixedExcludeExpression: 'X-1',
+      topK: 5,
+      recallCandidateLimit: 5,
+      summaryIndexMinScore: 0,
+    });
+
+    const result = await processSummaryVectorIndexBeforeGeneration_ACU({
+      userInput: '测试动态排除',
+      source: 'dynamic-expression',
+    });
+
+    expect(result.success).toBe(true);
+    // 活跃 AI 轮数 X = 3，X-1 = 2，因此排除最新 2 条（r3, r2），仅命中 r1
+    expect(result.selectedIndexCodes).toEqual(['IDX-1']);
+    expect(getLatestSummaryVectorRecallDiagnostics_ACU()?.recentExcludedCount).toBe(2);
+  });
 });

@@ -105,18 +105,106 @@
       <AcuFormRow
         class="acu-plot-preset-panel__context-full"
         label="固定排除（排除最新 N 条）"
-        hint="最新的 N 条纪要直接排除，不参与检索也不注入（近期正文已在上下文中，如设 5）；无论是否开启交火模式或触发向量召回，发给推进 AI 的纪要与本地直出均会排除最新 N 条；填 0 表示不排除。"
+        hint="支持非负整数（如 5，填 0 表示不排除）或含 X 的四则运算表达式（X = 当前活跃 AI 轮数，支持 + - * / 与括号，结果向下取整且不小于 0；如 X-2、X/2-1、(X-2)/2）。无论是否开启交火模式或触发向量召回，发给推进 AI 的纪要与本地直出均生效。"
       >
         <AcuInput
-          :model-value="recentExclude.recentFixedExcludeCount.value"
-          type="number"
-          :min="0"
-          :step="1"
+          :model-value="recentExclude.recentFixedExcludeInput.value"
+          type="text"
+          placeholder="如 5、X-2、X/2-1"
           data-acu-plot-field="recentFixedExcludeCount"
           @update:model-value="recentExclude.preview($event)"
           @change="recentExclude.commit($event)"
         />
+        <p
+          v-if="recentExclude.resolvedExclude.value.mode === 'dynamic'"
+          class="acu-plot-preset-panel__dynamic-preview"
+          data-acu-plot-preview="recentFixedExclude"
+        >
+          当前活跃 {{ recentExclude.resolvedExclude.value.activeAiRounds }} 轮 AI → 表达式 {{ recentExclude.resolvedExclude.value.expression }} 实际排除最新 {{ recentExclude.resolvedExclude.value.count }} 条纪要
+        </p>
       </AcuFormRow>
+
+      <div class="acu-plot-preset-panel__context-full acu-plot-preset-panel__dynamic-window-card">
+        <AcuFormRow
+          label="动态上下文窗口（缓存优化）"
+          hint="活跃 AI 轮数未满 N 时只尾部追加以锁定前缀缓存；超过 N 或空闲超时后仅在提示词组装时批量省略旧楼层（含开场白）保留最新 M 轮，聊天界面 UI 保持全部正常显示。开启后请关闭酒馆原有的「去除远楼层」正则。"
+        >
+          <AcuToggle
+            :model-value="dynamicWindow.enabled.value"
+            label="启用动态上下文窗口（满 N 轮截回 M 轮，仅隐藏提示词）"
+            data-acu-plot-field="dynamicContextWindowEnabled"
+            @update:model-value="onToggleDynamicWindow($event)"
+          />
+        </AcuFormRow>
+
+        <div class="acu-plot-preset-panel__dynamic-window-params">
+          <AcuFormRow label="触发上限 N（AI 轮数）">
+            <AcuInput
+              :model-value="dynamicWindow.maxAiRounds.value"
+              type="number"
+              :min="2"
+              :step="1"
+              data-acu-plot-field="dynamicContextWindowMaxAiRounds"
+              @change="dynamicWindow.commitMaxAiRounds($event)"
+            />
+          </AcuFormRow>
+          <AcuFormRow label="截断保留 M（AI 轮数）">
+            <AcuInput
+              :model-value="dynamicWindow.keepAiRounds.value"
+              type="number"
+              :min="1"
+              :step="1"
+              data-acu-plot-field="dynamicContextWindowKeepAiRounds"
+              @change="dynamicWindow.commitKeepAiRounds($event)"
+            />
+          </AcuFormRow>
+          <AcuFormRow label="空闲顺手收缩（分钟，0 关闭）">
+            <AcuInput
+              :model-value="dynamicWindow.idleShrinkMinutes.value"
+              type="number"
+              :min="0"
+              :step="1"
+              data-acu-plot-field="dynamicContextWindowIdleShrinkMinutes"
+              @change="dynamicWindow.commitIdleShrinkMinutes($event)"
+            />
+          </AcuFormRow>
+        </div>
+
+        <div class="acu-plot-preset-panel__dynamic-window-footer">
+          <span
+            class="acu-plot-preset-panel__dynamic-window-status"
+            data-acu-plot-status="dynamicContextWindow"
+          >
+            当前活跃 {{ dynamicWindow.stats.value.activeAiRounds }} / {{ dynamicWindow.maxAiRounds.value }} 轮 AI（共 {{ dynamicWindow.stats.value.activeFloorCount }} 层，提示词已省略前 {{ dynamicWindow.stats.value.promptExcludedFloorCount }} 层）
+          </span>
+          <div class="acu-plot-preset-panel__dynamic-window-actions">
+            <AcuButton
+              size="sm"
+              variant="default"
+              data-acu-plot-action="shrinkNow"
+              @click="onShrinkNow"
+            >
+              立即收缩
+            </AcuButton>
+            <AcuButton
+              size="sm"
+              variant="default"
+              data-acu-plot-action="recalculateWindow"
+              @click="onRecalculateWindow"
+            >
+              重算窗口
+            </AcuButton>
+            <AcuButton
+              size="sm"
+              variant="default"
+              data-acu-plot-action="restoreAll"
+              @click="onRestoreAll"
+            >
+              重置窗口
+            </AcuButton>
+          </div>
+        </div>
+      </div>
     </div>
 
     <PlotPresetDrawer
@@ -158,6 +246,7 @@ import { computed, onMounted, watch } from "vue";
 import { useChatChangedTick } from "../composables/useChatChangedListener";
 import { useDevOptions } from "../composables/useDevOptions";
 import { useApiPresetSelectOptions } from "../composables/useApiPresetSelectOptions";
+import { useDynamicContextWindowConfig } from "../composables/useDynamicContextWindowConfig";
 import { usePlotPresetManagement } from "../composables/usePlotPresetManagement";
 import { useRecentFixedExcludeConfig } from "../composables/useRecentFixedExcludeConfig";
 import { useUiCloseGuard } from "../composables/useUiCloseGuard";
@@ -166,6 +255,7 @@ import { useDialogStore } from "../stores/dialog-store";
 import { usePlotPresetStore } from "../stores/plot-preset-store";
 import { useToastStore } from "../stores/toast-store";
 import AcuBadge from "./_lib/AcuBadge.vue";
+import AcuButton from "./_lib/AcuButton.vue";
 import AcuFileButton from "./_lib/AcuFileButton.vue";
 import AcuFormRow from "./_lib/AcuFormRow.vue";
 import AcuIconButton from "./_lib/AcuIconButton.vue";
@@ -175,6 +265,7 @@ import type { PresetDropdownItem } from "./_lib/AcuPresetDropdown.vue";
 import AcuPresetDropdown from "./_lib/AcuPresetDropdown.vue";
 import AcuSelect from "./_lib/AcuSelect.vue";
 import AcuText from "./_lib/AcuText.vue";
+import AcuToggle from "./_lib/AcuToggle.vue";
 import PlotPresetDrawer from "./PlotPresetDrawer.vue";
 
 const props = withDefaults(
@@ -200,6 +291,7 @@ const {
 } = useApiPresetSelectOptions();
 const management = usePlotPresetManagement();
 const recentExclude = useRecentFixedExcludeConfig();
+const dynamicWindow = useDynamicContextWindowConfig();
 const devOptions = useDevOptions();
 
 const presetDropdownItems = computed<PresetDropdownItem[]>(() => [
@@ -274,11 +366,32 @@ async function onImportFile(file: File): Promise<void> {
   }
 }
 
+async function onToggleDynamicWindow(val: boolean): Promise<void> {
+  await dynamicWindow.setEnabled(val);
+  recentExclude.refresh();
+}
+
+async function onShrinkNow(): Promise<void> {
+  await dynamicWindow.shrinkNow();
+  recentExclude.refresh();
+}
+
+async function onRecalculateWindow(): Promise<void> {
+  await dynamicWindow.recalculateWindow();
+  recentExclude.refresh();
+}
+
+async function onRestoreAll(): Promise<void> {
+  await dynamicWindow.restoreAll();
+  recentExclude.refresh();
+}
+
 function refreshAll(): void {
   store.refreshFromSettings();
   apiStore.refreshFromSettings();
   if (props.showContextSettings) {
     recentExclude.refresh();
+    dynamicWindow.refresh();
   }
 }
 
@@ -313,8 +426,54 @@ watch(useChatChangedTick(), refreshAll);
   grid-column: 1 / -1;
 }
 
+.acu-plot-preset-panel__dynamic-preview {
+  margin: 6px 0 0;
+  font-size: var(--acu-font-size-caption, 11px);
+  color: var(--acu-accent, var(--acu-text-2));
+  line-height: 1.4;
+}
+
+.acu-plot-preset-panel__dynamic-window-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--acu-radius-md, 8px);
+  background: var(--acu-bg-1, rgba(255, 255, 255, 0.03));
+  border: 1px solid var(--acu-border-1, rgba(255, 255, 255, 0.08));
+}
+
+.acu-plot-preset-panel__dynamic-window-params {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.acu-plot-preset-panel__dynamic-window-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.acu-plot-preset-panel__dynamic-window-status {
+  font-size: var(--acu-font-size-caption, 11px);
+  color: var(--acu-text-2);
+}
+
+.acu-plot-preset-panel__dynamic-window-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
 @media (max-width: 640px) {
   .acu-plot-preset-panel__context-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .acu-plot-preset-panel__dynamic-window-params {
     grid-template-columns: 1fr;
   }
 }

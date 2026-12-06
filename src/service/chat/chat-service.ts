@@ -15,6 +15,7 @@ export {
     stopGeneration_ACU,
     deleteLastMessage_ACU,
     setChatMessages_ACU,
+    saveChatMetadataToHost_ACU,
     emitMessageUpdated_ACU,
 } from '../../data/gateways/chat-gateway';
 export { purgeCurrentChatDatabaseState_ACU, type ChatDatabasePurgeResult_ACU } from './chat-database-purge';

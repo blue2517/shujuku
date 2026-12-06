@@ -6,6 +6,7 @@ import { logDebug_ACU, logWarn_ACU } from '../../shared/utils';
 import { stripAngleBracketsInsideThinkingBlocks_ACU } from '../../shared/thinking-tag-utils';
 import { normalizeSummaryVectorIndexScope_ACU, normalizeSummaryVectorIsolationKey_ACU } from '../../shared/summary-vector-index-scope';
 import { getChatArray_ACU } from '../chat/chat-service';
+import { resolveEffectiveRecentExcludeCount_ACU } from '../runtime/dynamic-context-window';
 import { callAIWithPreset_ACU } from '../ai/api-call';
 import { getCurrentWorldbookConfig_ACU } from '../settings/settings-readers';
 import { globalMeta_ACU } from '../../data/repositories/profile-repo';
@@ -913,8 +914,12 @@ export async function processSummaryVectorIndexBeforeGeneration_ACU(
         isolationKey: normalizeSummaryVectorIsolationKey_ACU(latestLayer?.isolationKey ?? state.manifest?.isolationKey),
     };
 
-    // ── 固定排除最近 X 条（近期正文已在上下文中，不参与检索也不注入） + TopK 召回上限 ──
-    const rawRecentExcludeCount = Math.max(0, Math.floor(Number(config.summaryIndexRecentFixedExcludeCount) || 0));
+    // ── 固定排除最近 X 条（近期正文已在上下文中，不参与检索也不注入；支持 X / X-N 动态表达式） + TopK 召回上限 ──
+    const resolvedRecentExclude = resolveEffectiveRecentExcludeCount_ACU({
+        recentFixedExcludeCount: config.summaryIndexRecentFixedExcludeCount,
+        recentFixedExcludeExpression: (config as any).recentFixedExcludeExpression,
+    });
+    const rawRecentExcludeCount = resolvedRecentExclude.count;
     const recentExcludedCount = Math.min(rawRecentExcludeCount, rows.length);
     const rowsSortedByOrderDesc = [...rows].sort(
         (left, right) => (Number(right.rowOrder) || 0) - (Number(left.rowOrder) || 0),

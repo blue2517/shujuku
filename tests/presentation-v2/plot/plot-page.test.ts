@@ -653,10 +653,10 @@ describe('PlotPage', () => {
     mount.__resetAcuV2MountForTests();
   });
 
-  it('剧情推进页渲染固定排除（排除最新 N 条），支持 0 与非负整数保存，负数时 toast 提示并重置为默认值 5', async () => {
+  it('剧情推进页渲染固定排除（排除最新 N 条），支持非负整数、X-2 动态表达式保存与实时预览，非法值 toast 提示并重置为默认值 5', async () => {
     const settings = createSettings();
     settings.summaryVectorIndexModeDefault = false;
-    settings.vectorMemoryConfig = { recentFixedExcludeCount: 8 };
+    settings.vectorMemoryConfig = { recentFixedExcludeCount: 8, recentFixedExcludeExpression: '' };
     const alertSpy = vi.spyOn(window, 'alert');
 
     const { mount, saveSettings } = await mountPlotPage({ settings });
@@ -667,7 +667,7 @@ describe('PlotPage', () => {
 
     const input = document.querySelector('[data-acu-plot-field="recentFixedExcludeCount"] input') as HTMLInputElement | null;
     expect(input).not.toBeNull();
-    expect(input!.min).toBe('0');
+    expect(input!.type).toBe('text');
     expect(input!.value).toBe('8');
 
     input!.value = '0';
@@ -678,8 +678,32 @@ describe('PlotPage', () => {
 
     expect(document.querySelector('.acu-v2-toast--warning')).toBeNull();
     expect(settings.vectorMemoryConfig.recentFixedExcludeCount).toBe(0);
+    expect(settings.vectorMemoryConfig.recentFixedExcludeExpression).toBe('');
     expect(input!.value).toBe('0');
     expect(saveSettings).toHaveBeenCalled();
+
+    input!.value = 'x-2';
+    input!.dispatchEvent(new Event('input', { bubbles: true }));
+    await nextTick();
+    input!.dispatchEvent(new Event('change', { bubbles: true }));
+    await nextTick();
+
+    expect(document.querySelector('.acu-v2-toast--warning')).toBeNull();
+    expect(settings.vectorMemoryConfig.recentFixedExcludeExpression).toBe('X-2');
+    expect(input!.value).toBe('X-2');
+    const previewEl = document.querySelector('[data-acu-plot-preview="recentFixedExclude"]');
+    expect(previewEl?.textContent || '').toContain('表达式 X-2');
+
+    input!.value = 'x/2-1';
+    input!.dispatchEvent(new Event('input', { bubbles: true }));
+    await nextTick();
+    input!.dispatchEvent(new Event('change', { bubbles: true }));
+    await nextTick();
+
+    expect(document.querySelector('.acu-v2-toast--warning')).toBeNull();
+    expect(settings.vectorMemoryConfig.recentFixedExcludeExpression).toBe('X/2-1');
+    expect(input!.value).toBe('X/2-1');
+    expect(document.querySelector('[data-acu-plot-preview="recentFixedExclude"]')?.textContent || '').toContain('表达式 X/2-1');
 
     input!.value = '-1';
     input!.dispatchEvent(new Event('input', { bubbles: true }));
@@ -689,9 +713,61 @@ describe('PlotPage', () => {
 
     expect(alertSpy).not.toHaveBeenCalled();
     expect(document.querySelector('.acu-v2-toast--warning')?.textContent || '')
-      .toContain('固定排除必须是非负整数，已重置为默认值 5。');
+      .toContain('固定排除必须是非负整数或含 X 的合法四则运算表达式（如 X-2、X/2-1），已重置为默认值 5。');
     expect(settings.vectorMemoryConfig.recentFixedExcludeCount).toBe(5);
+    expect(settings.vectorMemoryConfig.recentFixedExcludeExpression).toBe('');
     expect(input!.value).toBe('5');
+
+    mount.__resetAcuV2MountForTests();
+  });
+
+  it('剧情推进页渲染动态上下文窗口开关与 N/M/空闲阈值并可保存与联动刷新', async () => {
+    const settings = createSettings();
+    settings.vectorMemoryConfig = {
+      dynamicContextWindowEnabled: false,
+      dynamicContextWindowMaxAiRounds: 15,
+      dynamicContextWindowKeepAiRounds: 5,
+      dynamicContextWindowIdleShrinkMinutes: 120,
+      recentFixedExcludeExpression: 'X-2',
+    };
+
+    const { mount, saveSettings } = await mountPlotPage({ settings });
+    await nextTick();
+
+    const toggle = document.querySelector('[data-acu-plot-field="dynamicContextWindowEnabled"]') as HTMLButtonElement | null;
+    expect(toggle).not.toBeNull();
+    toggle!.click();
+    await nextTick();
+    expect(settings.vectorMemoryConfig.dynamicContextWindowEnabled).toBe(true);
+    expect(saveSettings).toHaveBeenCalled();
+
+    const maxInput = document.querySelector('[data-acu-plot-field="dynamicContextWindowMaxAiRounds"] input') as HTMLInputElement | null;
+    const keepInput = document.querySelector('[data-acu-plot-field="dynamicContextWindowKeepAiRounds"] input') as HTMLInputElement | null;
+    const idleInput = document.querySelector('[data-acu-plot-field="dynamicContextWindowIdleShrinkMinutes"] input') as HTMLInputElement | null;
+    expect(maxInput?.value).toBe('15');
+    expect(keepInput?.value).toBe('5');
+    expect(idleInput?.value).toBe('120');
+
+    maxInput!.value = '30';
+    maxInput!.dispatchEvent(new Event('change', { bubbles: true }));
+    await nextTick();
+    expect(settings.vectorMemoryConfig.dynamicContextWindowMaxAiRounds).toBe(30);
+
+    keepInput!.value = '8';
+    keepInput!.dispatchEvent(new Event('change', { bubbles: true }));
+    await nextTick();
+    expect(settings.vectorMemoryConfig.dynamicContextWindowKeepAiRounds).toBe(8);
+
+    idleInput!.value = '90';
+    idleInput!.dispatchEvent(new Event('change', { bubbles: true }));
+    await nextTick();
+    expect(settings.vectorMemoryConfig.dynamicContextWindowIdleShrinkMinutes).toBe(90);
+
+    expect(document.querySelector('[data-acu-plot-status="dynamicContextWindow"]')?.textContent || '')
+      .toContain('0 / 30 轮 AI');
+    expect(document.querySelector('[data-acu-plot-action="shrinkNow"]')?.textContent || '').toContain('立即收缩');
+    expect(document.querySelector('[data-acu-plot-action="recalculateWindow"]')?.textContent || '').toContain('重算窗口');
+    expect(document.querySelector('[data-acu-plot-action="restoreAll"]')?.textContent || '').toContain('重置窗口');
 
     mount.__resetAcuV2MountForTests();
   });

@@ -48,6 +48,17 @@ export async function saveChatToHost_ACU(): Promise<void> {
 }
 
 /**
+ * 触发聊天 metadata 保存到宿主平台（仅持久化元数据，不触碰聊天消息 UI/is_system）。
+ */
+export async function saveChatMetadataToHost_ACU(): Promise<void> {
+    if (typeof (SillyTavern_API_ACU as any)?.saveMetadata !== 'function') {
+        logWarn_ACU('[ChatGateway] saveMetadata 不可用，跳过保存');
+        return;
+    }
+    await (SillyTavern_API_ACU as any).saveMetadata();
+}
+
+/**
  * 执行必须真实提交到宿主的聊天保存。
  * 仅适用于后续会触发不可逆外置副作用的事务；宿主保存能力缺失时必须失败，不能静默跳过。
  */

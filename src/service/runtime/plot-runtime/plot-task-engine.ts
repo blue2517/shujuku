@@ -23,6 +23,7 @@ import { formatTableDataForLLM_ACU, formatOutlineTableForPlot_ACU, formatSummary
 import { globalMeta_ACU } from '../../../data/repositories/profile-repo';
 import { getCurrentVectorMemoryConfig_ACU } from '../../vector/vector-memory-config';
 import { getLatestSummaryVectorRecallSnapshot_ACU } from '../../vector/summary-vector-recall-cache';
+import { resolveEffectiveRecentExcludeCount_ACU } from '../dynamic-context-window';
 import { getNormalizedPlotMessageRole_ACU, tryRenderPlotTemplateWithEjs_ACU, renderPlotTaskContentWithIsolatedVariables_ACU, extractPlotTagsFromResponse_ACU, getPlotPlaceholderTagNames_ACU, buildPlotTagMapFromText_ACU, replacePlotTagPlaceholders_ACU, buildTaskWorldbookTriggerText_ACU, sortPlotTaskResults_ACU, aggregatePlotTaskTags_ACU, buildPlotSaveContentFromTaskResults_ACU, buildFinalPlotInjectionMessage_ACU } from './plot-tag-utils';
 import { flushPlotPendingSave_ACU, getPlotFromHistory_ACU, savePlotToLatestMessage_ACU } from './plot-history-preset';
 import { abortableDelay } from '../../../shared/abortable-delay';
@@ -228,7 +229,13 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
         || settings_ACU?.summaryVectorIndexModeDefault === true;
       const rawRecallSnapshot = getLatestSummaryVectorRecallSnapshot_ACU(currentChatFileIdentifier_ACU || undefined, isolationKey);
       const recallSnapshot = isCrossfireModeEnabled ? rawRecallSnapshot : null;
-      const rawRecentExcludeCount = Math.max(0, Math.floor(Number((vectorConfig as any)?.recentFixedExcludeCount) || 0));
+      const resolvedRecentExclude = resolveEffectiveRecentExcludeCount_ACU(vectorConfig);
+      const rawRecentExcludeCount = resolvedRecentExclude.count;
+      if (resolvedRecentExclude.mode === 'dynamic') {
+        logDebug_ACU(
+          `[剧情推进] 动态固定排除表达式 ${resolvedRecentExclude.expression}：活跃 AI 轮次=${resolvedRecentExclude.activeAiRounds}，本轮排除最新 ${rawRecentExcludeCount} 条。`,
+        );
+      }
       // 固定排除永远生效，与交火模式是否开启无关；仅当交火模式开启且已触发向量召回（存在 recallSnapshot）时，
       // 初筛结果已排除最新 N 条，避免对召回结果二次排除。
       effectiveRecentExcludeCount = rawRecentExcludeCount;

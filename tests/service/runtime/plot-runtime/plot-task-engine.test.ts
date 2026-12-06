@@ -3055,4 +3055,49 @@ describe('runPlotTasksRuntime_ACU', () => {
     const lastCall = mockBuildFinalPlotInjectionMessage.mock.calls.at(-1);
     expect(lastCall).toHaveLength(4);
   });
+
+  it('当 recentFixedExcludeExpression 为 X-2 时，按当前未隐藏活跃 AI 轮次动态计算固定排除数并传入 $5 与本地直出', async () => {
+    mockGetChatArray.mockReturnValue([
+      { is_user: false, is_system: true, mes: '已隐藏旧楼层 AI' },
+      { is_user: true, is_system: false, mes: 'u1' },
+      { is_user: false, is_system: false, mes: 'a1' },
+      { is_user: true, is_system: false, mes: 'u2' },
+      { is_user: false, is_system: false, mes: 'a2' },
+      { is_user: true, is_system: false, mes: 'u3' },
+      { is_user: false, is_system: false, mes: 'a3' },
+      { is_user: true, is_system: false, mes: 'u4' },
+      { is_user: false, is_system: false, mes: 'a4' },
+      { is_user: true, is_system: false, mes: '当前输入' },
+    ]);
+    mockGetCurrentVectorMemoryConfig.mockReturnValue({
+      summaryIndexPlotInjectColumns: [],
+      recentFixedExcludeCount: 99,
+      recentFixedExcludeExpression: 'X-2',
+      summaryIndexKeywordMinRows: 10,
+    });
+    mockFormatSummaryIndexForPlot.mockReturnValue({ success: true, content: '动态排除2条' });
+
+    const plotSettings = {
+      directRecallWhenBelowThreshold: false,
+      recallCount: 20,
+      tasks: [
+        {
+          id: 'recall-task',
+          name: '记忆召回任务',
+          stage: 1,
+          order: 1,
+          maxRetries: 1,
+          extractTags: 'recall',
+          promptGroup: [{ role: 'user', content: '$5' }],
+        },
+      ],
+    };
+
+    await runPlotTasksRuntime_ACU(plotSettings, '当前输入');
+
+    expect(mockFormatSummaryIndexForPlot).toHaveBeenCalledWith(
+      expect.any(Object),
+      { excludeRecentCount: 2 },
+    );
+  });
 });
