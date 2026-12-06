@@ -899,4 +899,90 @@ describe('openVisualizerSurface_ACU', () => {
     expect((ddlPanel.match(/auto-resize/g) || []).length).toBe(1);
     expect((ddlPanel.match(/max-rows/g) || []).length).toBe(0);
   });
+
+  it('世界书注入配置支持未独立导出表的全局位置身份编辑以及深度身份/非深度切换', async () => {
+    persistAdvancedMode();
+    const state = await import('../../../src/service/runtime/state-manager');
+    state._set_currentJsonTableData_ACU({
+      mate: {
+        type: 'chatSheets',
+        version: 1,
+        globalInjectionConfig: {
+          readableEntryPlacement: { position: 'before_character_definition', depth: 2, order: 99981 },
+          wrapperPlacement: { position: 'before_character_definition', depth: 2, order: 99980 },
+        },
+      },
+      sheet_a: {
+        uid: 'sheet_a',
+        name: '主角信息',
+        orderNo: 0,
+        content: [[null, '姓名'], [null, 'A']],
+        sourceData: { note: '主角信息' },
+        updateConfig: {},
+        exportConfig: { enabled: false, injectIntoWorldbook: true },
+      },
+    });
+    const bridge = await import('../../../src/presentation-v2/surfaces/visualizer/open-visualizer-surface');
+    const mount = await import('../../../src/presentation-v2/bootstrap/mount');
+    const pinia = () => mount.getAcuV2PiniaForBridge();
+
+    await bridge.openVisualizerSurface_ACU({ source: 'external-api' });
+    await new Promise(r => setTimeout(r, 0));
+
+    const configTab = Array.from(document.querySelectorAll<HTMLButtonElement>('button'))
+      .find(button => button.textContent?.includes('结构/参数'));
+    configTab!.click();
+    await Promise.resolve();
+
+    const configPanel = document.querySelector('[data-acu-visualizer-config]') as HTMLElement;
+    expect(configPanel.textContent).toContain('合并条目位置（全局共享）');
+    expect(configPanel.textContent).toContain('包裹条目位置（全局共享）');
+
+    const mergedPlacement = Array.from(configPanel.querySelectorAll<HTMLElement>('.acu-viz-placement'))
+      .find(item => item.textContent?.includes('合并条目位置（全局共享）'))!;
+    const selectTriggers = Array.from(mergedPlacement.querySelectorAll<HTMLButtonElement>('.acu-select__trigger'));
+    expect(selectTriggers).toHaveLength(2);
+    const [posTrigger, roleTrigger] = selectTriggers;
+    const depthInputBefore = mergedPlacement.querySelectorAll<HTMLInputElement>('input[type="number"]')[0];
+
+    // 初始为 before_character_definition：身份和 Depth 处于禁用态
+    expect(roleTrigger.disabled).toBe(true);
+    expect(depthInputBefore.disabled).toBe(true);
+
+    // 切换位置到「指定深度 (@D)」后，身份与 Depth 启用
+    posTrigger.click();
+    await Promise.resolve();
+    const atDepthItem = Array.from(mergedPlacement.querySelectorAll<HTMLLIElement>('.acu-select__item'))
+      .find(item => item.textContent?.includes('指定深度'));
+    atDepthItem!.click();
+    await Promise.resolve();
+
+    const { useVisualizerStore } = await import('../../../src/presentation-v2/stores/visualizer-store');
+    const visualizer = useVisualizerStore(pinia()!);
+    expect(visualizer.tempData?.mate.globalInjectionConfig.readableEntryPlacement.position).toBe('at_depth_as_system');
+    expect(roleTrigger.disabled).toBe(false);
+    expect(mergedPlacement.querySelectorAll<HTMLInputElement>('input[type="number"]')[0].disabled).toBe(false);
+
+    // 切换身份为「用户 (User)」
+    roleTrigger.click();
+    await Promise.resolve();
+    const userItem = Array.from(mergedPlacement.querySelectorAll<HTMLLIElement>('.acu-select__item'))
+      .find(item => item.textContent?.includes('用户 (User)'));
+    userItem!.click();
+    await Promise.resolve();
+    expect(visualizer.tempData?.mate.globalInjectionConfig.readableEntryPlacement.position).toBe('at_depth_as_user');
+
+    // 再切到「作者注释前」，更新为 before_author_note 且禁用身份/Depth
+    posTrigger.click();
+    await Promise.resolve();
+    const beforeAuthorNoteItem = Array.from(mergedPlacement.querySelectorAll<HTMLLIElement>('.acu-select__item'))
+      .find(item => item.textContent?.includes('作者注释前'));
+    beforeAuthorNoteItem!.click();
+    await Promise.resolve();
+    expect(visualizer.tempData?.mate.globalInjectionConfig.readableEntryPlacement.position).toBe('before_author_note');
+    expect(roleTrigger.disabled).toBe(true);
+    expect(mergedPlacement.querySelectorAll<HTMLInputElement>('input[type="number"]')[0].disabled).toBe(true);
+
+    mount.__resetAcuV2MountForTests();
+  });
 });

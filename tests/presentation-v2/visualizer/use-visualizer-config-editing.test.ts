@@ -305,4 +305,40 @@ describe('useVisualizerConfigEditing', () => {
     expect(store.currentSheet.exportConfig.entryType).toBe('keyword');
     expect(store.dirty).toBe(true);
   });
+
+  it('暴露完整的位置选项与身份选项，并支持用户/助手深度及示例/作者注释位置写入', async () => {
+    const store = await loadSheet();
+    const { useVisualizerConfigEditing } = await import('../../../src/presentation-v2/composables/visualizer/useVisualizerConfigEditing');
+    const config = useVisualizerConfigEditing();
+
+    expect(config.placementOptions.map(item => item.value)).toEqual([
+      'at_depth',
+      'before_character_definition',
+      'after_character_definition',
+      'before_example_messages',
+      'after_example_messages',
+      'before_author_note',
+      'after_author_note',
+    ]);
+    expect(config.placementRoleOptions.map(item => item.value)).toEqual([
+      'system',
+      'user',
+      'assistant',
+    ]);
+
+    config.updatePlacement('entryPlacement', 'position', 'at_depth_as_user');
+    config.updatePlacement('entryPlacement', 'depth', 4);
+    config.updatePlacement('extraIndexPlacement', 'position', 'before_author_note');
+    config.updateGlobalPlacement('readableEntryPlacement', 'position', 'at_depth_as_assistant');
+    config.updateGlobalPlacement('wrapperPlacement', 'position', 'after_example_messages');
+
+    expect(store.currentSheet.exportConfig.entryPlacement).toEqual({
+      position: 'at_depth_as_user',
+      depth: 4,
+      order: 10000,
+    });
+    expect(store.currentSheet.exportConfig.extraIndexPlacement.position).toBe('before_author_note');
+    expect(store.tempData?.mate.globalInjectionConfig.readableEntryPlacement.position).toBe('at_depth_as_assistant');
+    expect(store.tempData?.mate.globalInjectionConfig.wrapperPlacement.position).toBe('after_example_messages');
+  });
 });

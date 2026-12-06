@@ -4563,6 +4563,130 @@ $CONTENT
     }
 
     /**
+     * shared/lorebook-position-utils.ts — 世界书条目位置与身份规范化纯工具
+     *
+     * 零外部依赖：供 service 层和 presentation-v2 Vue 组件共同引用，
+     * 不触发架构边界限制，也不受测试中 service/shared utils mock 影响。
+     */
+    const LOREBOOK_POSITION_TYPE_OPTIONS_ACU = [
+        { value: 'at_depth', label: '指定深度 (@D)' },
+        { value: 'before_character_definition', label: '角色定义前' },
+        { value: 'after_character_definition', label: '角色定义后' },
+        { value: 'before_example_messages', label: '示例消息前' },
+        { value: 'after_example_messages', label: '示例消息后' },
+        { value: 'before_author_note', label: '作者注释前' },
+        { value: 'after_author_note', label: '作者注释后' },
+    ];
+    const LOREBOOK_DEPTH_ROLE_OPTIONS_ACU = [
+        { value: 'system', label: '系统 (System)' },
+        { value: 'user', label: '用户 (User)' },
+        { value: 'assistant', label: '助手 (Assistant)' },
+    ];
+    const AT_DEPTH_POSITION_SET = new Set([
+        'at_depth_as_system',
+        'at_depth_as_user',
+        'at_depth_as_assistant',
+    ]);
+    const ROLE_TO_AT_DEPTH_POSITION = {
+        system: 'at_depth_as_system',
+        user: 'at_depth_as_user',
+        assistant: 'at_depth_as_assistant',
+    };
+    function parseValidDepthRole_ACU(role) {
+        const raw = String(role ?? '').trim().toLowerCase();
+        if (raw === 'system' || raw === 'user' || raw === 'assistant') {
+            return raw;
+        }
+        return null;
+    }
+    /**
+     * 判断规范化后的位置是否为 @D 指定深度位置。
+     */
+    function isAtDepthLorebookPosition_ACU(position) {
+        const raw = String(position ?? '').trim().toLowerCase();
+        return AT_DEPTH_POSITION_SET.has(raw);
+    }
+    /**
+     * 规范化 @D 深度位置的消息身份。
+     */
+    function normalizeLorebookDepthRole_ACU(role, fallback = 'system') {
+        return parseValidDepthRole_ACU(role) ?? fallback;
+    }
+    /**
+     * 将 UI 拆分的「位置类型 + 身份」组合为 TavernHelper 规范的 LorebookEntry.position。
+     */
+    function composeLorebookPosition_ACU(positionType, role, fallback = 'at_depth_as_system') {
+        const rawType = String(positionType ?? '').trim().toLowerCase();
+        if (rawType === 'at_depth' || rawType.startsWith('at_depth_as_')) {
+            const validRole = parseValidDepthRole_ACU(role);
+            if (validRole) {
+                return ROLE_TO_AT_DEPTH_POSITION[validRole];
+            }
+            if (AT_DEPTH_POSITION_SET.has(rawType)) {
+                return rawType;
+            }
+            return 'at_depth_as_system';
+        }
+        return normalizeLorebookPosition_ACU(positionType, fallback);
+    }
+    /**
+     * 规范化各种写法/数字枚举/对象写法的世界书位置为 TavernHelper 规范字符串。
+     */
+    function normalizeLorebookPosition_ACU(position, fallback = 'at_depth_as_system') {
+        if (position && typeof position === 'object' && 'type' in position) {
+            return composeLorebookPosition_ACU(position.type, position.role, fallback);
+        }
+        const raw = String(position ?? '').trim().toLowerCase();
+        if (raw === 'at_depth_as_system' || raw === 'system' || raw === 'at_depth' || raw === '4') {
+            return 'at_depth_as_system';
+        }
+        if (raw === 'at_depth_as_user' || raw === 'user') {
+            return 'at_depth_as_user';
+        }
+        if (raw === 'at_depth_as_assistant' || raw === 'assistant') {
+            return 'at_depth_as_assistant';
+        }
+        if (raw === 'before_char' || raw === 'before_character' || raw === 'before_character_definition' || raw === '0') {
+            return 'before_character_definition';
+        }
+        if (raw === 'after_char' || raw === 'after_character' || raw === 'after_character_definition' || raw === '1') {
+            return 'after_character_definition';
+        }
+        if (raw === 'before_author_note' || raw === 'before_an' || raw === 'an_top' || raw === '2') {
+            return 'before_author_note';
+        }
+        if (raw === 'after_author_note' || raw === 'after_an' || raw === 'an_bottom' || raw === '3') {
+            return 'after_author_note';
+        }
+        if (raw === 'before_example_messages' || raw === 'before_example' || raw === 'before_em' || raw === 'em_top' || raw === '5') {
+            return 'before_example_messages';
+        }
+        if (raw === 'after_example_messages' || raw === 'after_example' || raw === 'after_em' || raw === 'em_bottom' || raw === '6') {
+            return 'after_example_messages';
+        }
+        return fallback;
+    }
+    /**
+     * 将规范化后的 LorebookEntry.position 拆分为 UI 使用的「位置类型 + 身份」。
+     */
+    function splitLorebookPosition_ACU(position) {
+        const normalized = normalizeLorebookPosition_ACU(position, 'at_depth_as_system');
+        if (normalized === 'at_depth_as_user') {
+            return { positionType: 'at_depth', role: 'user' };
+        }
+        if (normalized === 'at_depth_as_assistant') {
+            return { positionType: 'at_depth', role: 'assistant' };
+        }
+        if (normalized === 'at_depth_as_system') {
+            return { positionType: 'at_depth', role: 'system' };
+        }
+        return {
+            positionType: normalized,
+            role: 'system',
+        };
+    }
+
+    /**
      * service/worldbook/injection-engine-config.ts — 放置配置常量与默认值
      * 从 injection-engine.ts 拆出
      */
@@ -4570,25 +4694,17 @@ $CONTENT
     const DEFAULT_EXTRA_INDEX_PLACEMENT_ACU = Object.freeze({ position: 'at_depth_as_system', depth: 2, order: 10010 });
     const DEFAULT_FIXED_PLACEMENT_ACU = Object.freeze({ position: 'at_depth_as_system', depth: 2, order: 99990 });
     const DEFAULT_FIXED_INDEX_PLACEMENT_ACU = Object.freeze({ position: 'at_depth_as_system', depth: 2, order: 99991 });
-    function normalizeLorebookPosition_ACU(position, fallback = 'at_depth_as_system') {
-        const raw = String(position ?? '').trim().toLowerCase();
-        if (raw === 'at_depth_as_system' || raw === 'system')
-            return 'at_depth_as_system';
-        // [修复] 返回 API 期望的正确值：before_character_definition / after_character_definition
-        // 而不是内部简写 before_char / after_char
-        if (raw === 'before_char' || raw === 'before_character' || raw === 'before_character_definition' || raw === '0')
-            return 'before_character_definition';
-        if (raw === 'after_char' || raw === 'after_character' || raw === 'after_character_definition' || raw === '1')
-            return 'after_character_definition';
-        return fallback;
-    }
     function normalizePlacementConfig_ACU(rawPlacement, fallbackPlacement) {
         const fallback = fallbackPlacement || DEFAULT_ENTRY_PLACEMENT_ACU;
         const source = (rawPlacement && typeof rawPlacement === 'object') ? rawPlacement : {};
         const depthRaw = parseInt(source.depth, 10);
         const orderRaw = parseInt(source.order, 10);
+        const fallbackPos = normalizeLorebookPosition_ACU(fallback.position, DEFAULT_ENTRY_PLACEMENT_ACU.position);
+        const position = (typeof source.position === 'string' && source.position.trim().toLowerCase() === 'at_depth' && source.role !== undefined)
+            ? composeLorebookPosition_ACU('at_depth', source.role, fallbackPos)
+            : normalizeLorebookPosition_ACU(source.position, fallbackPos);
         return {
-            position: normalizeLorebookPosition_ACU(source.position, fallback.position),
+            position,
             depth: Number.isFinite(depthRaw) ? depthRaw : fallback.depth,
             order: Number.isFinite(orderRaw) ? orderRaw : fallback.order,
         };
@@ -4720,7 +4836,7 @@ $CONTENT
             return entry;
         const p = normalizePlacementConfig_ACU(placement, DEFAULT_ENTRY_PLACEMENT_ACU);
         const out = { ...entry, position: p.position };
-        if (p.position === 'at_depth_as_system') {
+        if (isAtDepthLorebookPosition_ACU(p.position)) {
             out.depth = p.depth;
         }
         else {
@@ -4733,7 +4849,7 @@ $CONTENT
         const ep = normalizeLorebookPosition_ACU(entry?.position, p.position);
         if (ep !== p.position)
             return false;
-        if (p.position === 'at_depth_as_system') {
+        if (isAtDepthLorebookPosition_ACU(p.position)) {
             const d = typeof entry?.depth === 'number' ? entry.depth : parseInt(String(entry?.depth ?? ''), 10);
             return Number.isFinite(d) && d === p.depth;
         }
@@ -71339,10 +71455,15 @@ $CONTENT
         const depth = typeof value === 'number' ? value : parseInt(String(value ?? ''), 10);
         return Number.isFinite(depth) && depth > 0 ? Math.floor(depth) : 1;
     }
-    function normalizeAgentWorldbookRole_ACU(value) {
+    function normalizeAgentWorldbookRole_ACU(value, position) {
         const role = String(value || '').trim().toLowerCase();
         if (role === 'user' || role === 'assistant' || role === 'system')
             return role;
+        const pos = String(position || '').trim().toLowerCase();
+        if (pos === 'at_depth_as_user')
+            return 'user';
+        if (pos === 'at_depth_as_assistant')
+            return 'assistant';
         return 'system';
     }
     function normalizeAgentWorldbookPosition_ACU(value) {
@@ -71547,7 +71668,7 @@ $CONTENT
         const groups = new Map();
         for (const item of positionedGroups.inChat) {
             const depth = normalizeAgentWorldbookDepth_ACU(item.entry?.depth);
-            const role = normalizeAgentWorldbookRole_ACU(item.entry?.role);
+            const role = normalizeAgentWorldbookRole_ACU(item.entry?.role, item.entry?.position);
             if (!groups.has(depth))
                 groups.set(depth, new Map());
             const roleGroups = groups.get(depth);
@@ -71850,13 +71971,27 @@ $CONTENT
                     }
                     return; // 数据库为空时，不再继续创建或更新
                 }
-                // [修复2026-03-29] 全局条目顺序修正：使用 allocConsecutiveOrderBlock_ACU 分配连续的 3 个 order 区块
+                // [修复2026-03-29] 全局条目顺序修正：当可读内容与包裹条目处于同一注入区域与深度时，使用 allocConsecutiveOrderBlock_ACU 分配连续的 3 个 order 区块
                 // 确保顺序始终为：包裹上(baseOrder) → 全局内容(baseOrder+1) → 包裹下(baseOrder+2)
-                // 即使默认 order 值被占用，也能保证三个条目的 order 是连续的
-                const globalWrapperBlockBase = allocConsecutiveOrderBlock_ACU(usedOrders, 3, globalFixedIndexPlacement.order, 1, 99999);
-                const wrapperStartOrder = globalWrapperBlockBase;
-                const globalContentOrder = globalWrapperBlockBase + 1;
-                const wrapperEndOrder = globalWrapperBlockBase + 2;
+                // 当二者处于不同位置或深度时，包裹上下共享 2 槽连续区块，可读内容按自身配置分配独立 order。
+                const isSameGlobalSlot = globalFixedEntryPlacement.position === globalFixedIndexPlacement.position &&
+                    (!isAtDepthLorebookPosition_ACU(globalFixedEntryPlacement.position) ||
+                        globalFixedEntryPlacement.depth === globalFixedIndexPlacement.depth);
+                let wrapperStartOrder;
+                let globalContentOrder;
+                let wrapperEndOrder;
+                if (isSameGlobalSlot) {
+                    const globalWrapperBlockBase = allocConsecutiveOrderBlock_ACU(usedOrders, 3, globalFixedIndexPlacement.order, 1, 99999);
+                    wrapperStartOrder = globalWrapperBlockBase;
+                    globalContentOrder = globalWrapperBlockBase + 1;
+                    wrapperEndOrder = globalWrapperBlockBase + 2;
+                }
+                else {
+                    const globalWrapperBlockBase = allocConsecutiveOrderBlock_ACU(usedOrders, 2, globalFixedIndexPlacement.order, 1, 99999);
+                    wrapperStartOrder = globalWrapperBlockBase;
+                    wrapperEndOrder = globalWrapperBlockBase + 1;
+                    globalContentOrder = allocConsecutiveOrderBlock_ACU(usedOrders, 1, globalFixedEntryPlacement.order, 1, 99999);
+                }
                 if (db2Entry) {
                     const newContent = readableText;
                     const needsUpdate = (db2Entry.content !== newContent) ||
@@ -71864,7 +71999,7 @@ $CONTENT
                         (db2Entry.enabled !== true) ||
                         (db2Entry.prevent_recursion !== true) ||
                         (getEntryOrderNumber_ACU(db2Entry) !== globalContentOrder) ||
-                        !isEntryPlacementMatched_ACU(db2Entry, globalFixedIndexPlacement);
+                        !isEntryPlacementMatched_ACU(db2Entry, globalFixedEntryPlacement);
                     if (needsUpdate) {
                         const updatedDb2Entry = applyPlacementToEntry_ACU({
                             uid: db2Entry.uid,
@@ -71873,7 +72008,7 @@ $CONTENT
                             type: 'constant',
                             order: globalContentOrder,
                             prevent_recursion: true,
-                        }, globalFixedIndexPlacement);
+                        }, globalFixedEntryPlacement);
                         await setLorebookEntries_ACU(primaryLorebookName, [updatedDb2Entry]);
                         logDebug_ACU('Successfully updated the global readable lorebook entry.');
                     }
@@ -71890,7 +72025,7 @@ $CONTENT
                         type: 'constant',
                         order: globalContentOrder,
                         prevent_recursion: true,
-                    }, globalFixedIndexPlacement);
+                    }, globalFixedEntryPlacement);
                     await createLorebookEntries_ACU(primaryLorebookName, [newDb2Entry]);
                     logDebug_ACU('Global readable lorebook entry not found. Created a new one.');
                 }
@@ -72825,6 +72960,18 @@ $CONTENT
         }
         if (position === 'after_character_definition') {
             return { segment: 1, depthRank: 0, order: normalizedOrder };
+        }
+        if (position === 'before_example_messages') {
+            return { segment: 1.2, depthRank: 0, order: normalizedOrder };
+        }
+        if (position === 'after_example_messages') {
+            return { segment: 1.4, depthRank: 0, order: normalizedOrder };
+        }
+        if (position === 'before_author_note') {
+            return { segment: 1.6, depthRank: 0, order: normalizedOrder };
+        }
+        if (position === 'after_author_note') {
+            return { segment: 1.8, depthRank: 0, order: normalizedOrder };
         }
         return { segment: 2, depthRank: -normalizedDepth, order: normalizedOrder };
     }
@@ -126767,7 +126914,7 @@ Expected function or array of functions, received type ${typeof value}.`
 	key: 0,
 	class: "acu-dialog__danger-message"
     };
-    const _hoisted_4$A = {
+    const _hoisted_4$B = {
 	key: 1,
 	class: "acu-dialog__field"
     };
@@ -126831,7 +126978,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				1
 				/* TEXT */
 			)) : createCommentVNode("v-if", true),
-			$setup.renderedDialog.kind === "prompt" ? (openBlock(), createElementBlock("label", _hoisted_4$A, [createBaseVNode(
+			$setup.renderedDialog.kind === "prompt" ? (openBlock(), createElementBlock("label", _hoisted_4$B, [createBaseVNode(
 				"span",
 				null,
 				toDisplayString($setup.renderedDialog.label),
@@ -127405,7 +127552,7 @@ Expected function or array of functions, received type ${typeof value}.`
     };
     const _hoisted_2$P = { class: "acu-toast-viewport__list" };
     const _hoisted_3$H = ["role"];
-    const _hoisted_4$z = {
+    const _hoisted_4$A = {
 	class: "acu-v2-toast__icon",
 	"aria-hidden": "true"
     };
@@ -127427,7 +127574,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				]),
 				role: entry.item.kind === "error" ? "alert" : "status"
 			}, [
-				createBaseVNode("span", _hoisted_4$z, [createBaseVNode(
+				createBaseVNode("span", _hoisted_4$A, [createBaseVNode(
 					"i",
 					{ class: normalizeClass($setup.iconForKind(entry.item.kind)) },
 					null,
@@ -128342,7 +128489,7 @@ Expected function or array of functions, received type ${typeof value}.`
 	key: 1,
 	class: "acu-panel__header-right"
     };
-    const _hoisted_4$y = {
+    const _hoisted_4$z = {
 	key: 0,
 	class: "acu-panel__actions"
     };
@@ -128361,7 +128508,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				toDisplayString($props.title),
 				1
 				/* TEXT */
-			)], true)])) : createCommentVNode("v-if", true), _ctx.$slots.actions || $setup.hasDescription ? (openBlock(), createElementBlock("div", _hoisted_3$E, [_ctx.$slots.actions ? (openBlock(), createElementBlock("div", _hoisted_4$y, [renderSlot(_ctx.$slots, "actions", {}, undefined, true)])) : createCommentVNode("v-if", true), $setup.hasDescription ? (openBlock(), createBlock($setup["AcuIconButton"], {
+			)], true)])) : createCommentVNode("v-if", true), _ctx.$slots.actions || $setup.hasDescription ? (openBlock(), createElementBlock("div", _hoisted_3$E, [_ctx.$slots.actions ? (openBlock(), createElementBlock("div", _hoisted_4$z, [renderSlot(_ctx.$slots, "actions", {}, undefined, true)])) : createCommentVNode("v-if", true), $setup.hasDescription ? (openBlock(), createBlock($setup["AcuIconButton"], {
 				key: 1,
 				class: normalizeClass(["acu-panel__description-button", { "acu-panel__description-button--open": $setup.descriptionOpen }]),
 				icon: "fa-solid fa-circle-info",
@@ -128641,7 +128788,7 @@ Expected function or array of functions, received type ${typeof value}.`
 	key: 0,
 	class: "acu-preset-dd__menu"
     };
-    const _hoisted_4$x = ["onClick"];
+    const _hoisted_4$y = ["onClick"];
     const _hoisted_5$p = { class: "acu-preset-dd__item-name" };
     const _hoisted_6$o = {
 	key: 0,
@@ -128717,7 +128864,7 @@ Expected function or array of functions, received type ${typeof value}.`
 						/* CLASS */
 					)], 10, _hoisted_7$l)) : createCommentVNode("v-if", true),
 					$setup.itemValue(item) === $props.modelValue ? (openBlock(), createElementBlock("i", _hoisted_8$k)) : createCommentVNode("v-if", true)
-				], 10, _hoisted_4$x);
+				], 10, _hoisted_4$y);
 			}),
 			128
 			/* KEYED_FRAGMENT */
@@ -128791,7 +128938,7 @@ Expected function or array of functions, received type ${typeof value}.`
 	class: "acu-select__menu"
     };
     const _hoisted_3$C = ["onClick"];
-    const _hoisted_4$w = {
+    const _hoisted_4$x = {
 	key: 0,
 	class: "acu-select__empty"
     };
@@ -128831,7 +128978,7 @@ Expected function or array of functions, received type ${typeof value}.`
 			}),
 			128
 			/* KEYED_FRAGMENT */
-		)), !$props.options.length ? (openBlock(), createElementBlock("li", _hoisted_4$w, "无可选项")) : createCommentVNode("v-if", true)])) : createCommentVNode("v-if", true)],
+		)), !$props.options.length ? (openBlock(), createElementBlock("li", _hoisted_4$x, "无可选项")) : createCommentVNode("v-if", true)])) : createCommentVNode("v-if", true)],
 		2
 		/* CLASS */
 	);
@@ -129029,7 +129176,7 @@ Expected function or array of functions, received type ${typeof value}.`
     const _hoisted_1$Q = { class: "acu-api-config-panel__select-row" };
     const _hoisted_2$J = { class: "acu-api-config-panel__editor-section" };
     const _hoisted_3$B = { class: "acu-api-config-panel__inline-action" };
-    const _hoisted_4$v = {
+    const _hoisted_4$w = {
 	key: 0,
 	class: "acu-api-config-panel__muted"
     };
@@ -129171,7 +129318,7 @@ Expected function or array of functions, received type ${typeof value}.`
 										/* CACHED */
 									)])]),
 									_: 1
-								}), $setup.store.modelLoadStatus === "loading" ? (openBlock(), createElementBlock("span", _hoisted_4$v, "加载中...")) : $setup.store.modelLoadStatus === "error" ? (openBlock(), createElementBlock(
+								}), $setup.store.modelLoadStatus === "loading" ? (openBlock(), createElementBlock("span", _hoisted_4$w, "加载中...")) : $setup.store.modelLoadStatus === "error" ? (openBlock(), createElementBlock(
 									"span",
 									_hoisted_5$o,
 									toDisplayString($setup.store.modelLoadError),
@@ -132306,7 +132453,7 @@ Expected function or array of functions, received type ${typeof value}.`
 	class: "acu-rule-pair-list acu-rule-pair-list--standalone"
     };
     const _hoisted_3$y = { class: "acu-rule-pair-list__body" };
-    const _hoisted_4$u = {
+    const _hoisted_4$v = {
 	key: 0,
 	class: "acu-rule-pair-list__empty"
     };
@@ -132451,7 +132598,7 @@ Expected function or array of functions, received type ${typeof value}.`
 			128
 			/* KEYED_FRAGMENT */
 		)),
-		!$props.modelValue.length ? (openBlock(), createElementBlock("div", _hoisted_4$u, " 暂无规则，点击下方按钮添加。 ")) : createCommentVNode("v-if", true),
+		!$props.modelValue.length ? (openBlock(), createElementBlock("div", _hoisted_4$v, " 暂无规则，点击下方按钮添加。 ")) : createCommentVNode("v-if", true),
 		createVNode($setup["AcuButton"], {
 			size: "sm",
 			class: "acu-rule-pair-list__add",
@@ -132626,7 +132773,7 @@ Expected function or array of functions, received type ${typeof value}.`
     const _hoisted_1$J = { class: "acu-prompt-segs" };
     const _hoisted_2$C = { class: "acu-prompt-segs__add" };
     const _hoisted_3$w = { class: "acu-prompt-segs__list" };
-    const _hoisted_4$t = { class: "acu-prompt-segs__item-head" };
+    const _hoisted_4$u = { class: "acu-prompt-segs__item-head" };
     const _hoisted_5$n = { class: "acu-prompt-segs__index" };
     const _hoisted_6$m = { class: "acu-prompt-segs__actions" };
     const _hoisted_7$j = {
@@ -132661,7 +132808,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				return openBlock(), createElementBlock("li", {
 					key: index,
 					class: "acu-prompt-segs__item"
-				}, [createBaseVNode("header", _hoisted_4$t, [
+				}, [createBaseVNode("header", _hoisted_4$u, [
 					createBaseVNode(
 						"span",
 						_hoisted_5$n,
@@ -132873,7 +133020,7 @@ Expected function or array of functions, received type ${typeof value}.`
     };
     const _hoisted_2$B = { class: "acu-v2-plot-task-editor__section" };
     const _hoisted_3$v = { class: "acu-v2-plot-task-editor__grid" };
-    const _hoisted_4$s = { class: "acu-v2-plot-task-editor__grid" };
+    const _hoisted_4$t = { class: "acu-v2-plot-task-editor__grid" };
     const _hoisted_5$m = { class: "acu-v2-plot-task-editor__section" };
     const _hoisted_6$l = { class: "acu-v2-plot-task-editor__grid acu-v2-plot-task-editor__grid--wide" };
     const _hoisted_7$i = { class: "acu-v2-plot-task-editor__toggles" };
@@ -132937,7 +133084,7 @@ Expected function or array of functions, received type ${typeof value}.`
 					_: 1
 				})
 			]),
-			createBaseVNode("div", _hoisted_4$s, [
+			createBaseVNode("div", _hoisted_4$t, [
 				createVNode($setup["AcuFormRow"], {
 					label: "标签摘取",
 					hint: "例如 recall,supplement，仅作用于本任务"
@@ -133157,7 +133304,7 @@ Expected function or array of functions, received type ${typeof value}.`
     const _hoisted_1$H = { class: "acu-v2-plot-tasks" };
     const _hoisted_2$A = { class: "acu-v2-plot-tasks__toolbar" };
     const _hoisted_3$u = { class: "acu-v2-plot-tasks__cards" };
-    const _hoisted_4$r = ["onClick"];
+    const _hoisted_4$s = ["onClick"];
     const _hoisted_5$l = { class: "acu-v2-plot-tasks__name" };
     const _hoisted_6$k = {
 	class: "acu-v2-plot-tasks__stage",
@@ -133244,7 +133391,7 @@ Expected function or array of functions, received type ${typeof value}.`
 					/* TEXT */
 				),
 				!task.enabled ? (openBlock(), createElementBlock("span", _hoisted_8$g, "已禁用")) : createCommentVNode("v-if", true)
-			], 10, _hoisted_4$r);
+			], 10, _hoisted_4$s);
 		}),
 		128
 		/* KEYED_FRAGMENT */
@@ -133294,7 +133441,7 @@ Expected function or array of functions, received type ${typeof value}.`
     };
     const _hoisted_2$z = { class: "acu-v2-manage-item__info" };
     const _hoisted_3$t = { class: "acu-v2-manage-item__actions" };
-    const _hoisted_4$q = { class: "acu-v2-form__section" };
+    const _hoisted_4$r = { class: "acu-v2-form__section" };
     const _hoisted_5$k = { class: "acu-v2-form__section" };
     const _hoisted_6$j = { class: "acu-v2-plot-drawer__rules" };
     const _hoisted_7$g = { class: "acu-v2-form__section" };
@@ -133431,7 +133578,7 @@ Expected function or array of functions, received type ${typeof value}.`
 					onSubmit: _cache[16] || (_cache[16] = withModifiers(($event) => _ctx.$emit("save"), ["prevent"]))
 				},
 				[
-					createBaseVNode("fieldset", _hoisted_4$q, [_cache[21] || (_cache[21] = createBaseVNode(
+					createBaseVNode("fieldset", _hoisted_4$r, [_cache[21] || (_cache[21] = createBaseVNode(
 						"legend",
 						null,
 						"基础信息",
@@ -133718,7 +133865,7 @@ Expected function or array of functions, received type ${typeof value}.`
     const _hoisted_1$F = { class: "acu-text__value" };
     const _hoisted_2$y = { class: "acu-text__value" };
     const _hoisted_3$s = { class: "acu-plot-preset-panel__select-row" };
-    const _hoisted_4$p = {
+    const _hoisted_4$q = {
 	key: 1,
 	class: "acu-plot-preset-panel__context-grid"
     };
@@ -133856,7 +134003,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				])]),
 				_: 1
 			})) : createCommentVNode("v-if", true),
-			$props.showContextSettings ? (openBlock(), createElementBlock("div", _hoisted_4$p, [
+			$props.showContextSettings ? (openBlock(), createElementBlock("div", _hoisted_4$q, [
 				createVNode($setup["AcuFormRow"], {
 					label: "AI 上下文",
 					hint: "仅统计 AI 最新 N 个楼层回复，不统计用户输入。"
@@ -133993,7 +134140,7 @@ Expected function or array of functions, received type ${typeof value}.`
 	class: "acu-v2-manage-list"
     };
     const _hoisted_3$r = { class: "acu-v2-manage-item__info" };
-    const _hoisted_4$o = { class: "acu-v2-manage-item__actions" };
+    const _hoisted_4$p = { class: "acu-v2-manage-item__actions" };
     function _sfc_render$E(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createBlock($setup["AcuDrawer"], {
 		"is-open": $props.isOpen,
@@ -134090,7 +134237,7 @@ Expected function or array of functions, received type ${typeof value}.`
 						},
 						1024
 						/* DYNAMIC_SLOTS */
-					)]), createBaseVNode("div", _hoisted_4$o, [meta.kind === "runtime" ? (openBlock(), createElementBlock(
+					)]), createBaseVNode("div", _hoisted_4$p, [meta.kind === "runtime" ? (openBlock(), createElementBlock(
 						Fragment,
 						{ key: 0 },
 						[createCommentVNode(" 只读 runtime 项：仅导出，不渲染 star/rename/edit/delete "), createVNode($setup["AcuIconButton"], {
@@ -136240,7 +136387,7 @@ Expected function or array of functions, received type ${typeof value}.`
     const _hoisted_1$D = { class: "acu-text__value" };
     const _hoisted_2$w = { class: "acu-text__value" };
     const _hoisted_3$q = { class: "acu-table-template-panel__preset-row" };
-    const _hoisted_4$n = { class: "acu-table-template-panel__action-area" };
+    const _hoisted_4$o = { class: "acu-table-template-panel__action-area" };
     function _sfc_render$D(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createBlock($setup["AcuPanel"], {
 		title: $setup.tableCopy.panels.templatePreset.title,
@@ -136391,7 +136538,7 @@ Expected function or array of functions, received type ${typeof value}.`
 					onClick: $setup.management.openManage
 				}, null, 8, ["disabled", "onClick"])
 			]),
-			createBaseVNode("div", _hoisted_4$n, [createVNode($setup["AcuButton"], {
+			createBaseVNode("div", _hoisted_4$o, [createVNode($setup["AcuButton"], {
 				variant: "primary",
 				class: "acu-table-template-panel__visualizer-button",
 				title: "打开可视化表格编辑器",
@@ -136791,7 +136938,7 @@ Expected function or array of functions, received type ${typeof value}.`
     const _hoisted_1$B = ["aria-label"];
     const _hoisted_2$v = { class: "acu-dashboard-storage-mode__head" };
     const _hoisted_3$p = { class: "acu-dashboard-storage-mode__label" };
-    const _hoisted_4$m = { class: "acu-dashboard-storage-mode__desc-main" };
+    const _hoisted_4$n = { class: "acu-dashboard-storage-mode__desc-main" };
     const _hoisted_5$j = { class: "acu-dashboard-storage-mode__cards" };
     const _hoisted_6$i = {
 	class: "acu-dashboard-storage-mode__icon",
@@ -136827,7 +136974,7 @@ Expected function or array of functions, received type ${typeof value}.`
 		])]),
 		createBaseVNode(
 			"p",
-			_hoisted_4$m,
+			_hoisted_4$n,
 			toDisplayString($setup.dashboardCopy.storage.description),
 			1
 			/* TEXT */
@@ -136905,7 +137052,7 @@ Expected function or array of functions, received type ${typeof value}.`
     const _hoisted_1$A = { class: "acu-dashboard-toggle-row" };
     const _hoisted_2$u = { class: "acu-dashboard-toggle-row__head" };
     const _hoisted_3$o = { class: "acu-dashboard-toggle-row__label" };
-    const _hoisted_4$l = {
+    const _hoisted_4$m = {
 	key: 0,
 	class: "acu-dashboard-toggle-row__desc"
     };
@@ -136929,7 +137076,7 @@ Expected function or array of functions, received type ${typeof value}.`
 		"disabled"
 	])]), $props.item.description ? (openBlock(), createElementBlock(
 		"p",
-		_hoisted_4$l,
+		_hoisted_4$m,
 		toDisplayString($props.item.description),
 		1
 		/* TEXT */
@@ -138187,7 +138334,7 @@ Expected function or array of functions, received type ${typeof value}.`
 	class: "acu-v2-dashboard-page__health-icon",
 	"aria-hidden": "true"
     };
-    const _hoisted_4$k = { class: "acu-v2-dashboard-page__health-body" };
+    const _hoisted_4$l = { class: "acu-v2-dashboard-page__health-body" };
     const _hoisted_5$i = { class: "acu-v2-dashboard-page__health-heading" };
     const _hoisted_6$h = { class: "acu-v2-dashboard-page__health-side" };
     const _hoisted_7$e = ["data-acu-toggle-group"];
@@ -138215,7 +138362,7 @@ Expected function or array of functions, received type ${typeof value}.`
 								2
 								/* CLASS */
 							)]),
-							createBaseVNode("div", _hoisted_4$k, [createBaseVNode("div", _hoisted_5$i, [createBaseVNode(
+							createBaseVNode("div", _hoisted_4$l, [createBaseVNode("div", _hoisted_5$i, [createBaseVNode(
 								"strong",
 								null,
 								toDisplayString(item.title),
@@ -138376,7 +138523,7 @@ Expected function or array of functions, received type ${typeof value}.`
 	class: "acu-v2-table-selector__empty"
     };
     const _hoisted_3$m = { class: "acu-v2-table-selector__actions" };
-    const _hoisted_4$j = { class: "acu-v2-table-selector__count" };
+    const _hoisted_4$k = { class: "acu-v2-table-selector__count" };
     const _hoisted_5$h = {
 	key: 0,
 	class: "acu-v2-table-selector__readonly-hint"
@@ -138419,7 +138566,7 @@ Expected function or array of functions, received type ${typeof value}.`
 			}, 8, ["disabled"]),
 			createBaseVNode(
 				"span",
-				_hoisted_4$j,
+				_hoisted_4$k,
 				"已选 " + toDisplayString($props.selectedKeys.length) + " / " + toDisplayString($props.sheetKeys.length),
 				1
 				/* TEXT */
@@ -139098,7 +139245,7 @@ Expected function or array of functions, received type ${typeof value}.`
     const _hoisted_1$x = { class: "acu-v2-form-fill-page" };
     const _hoisted_2$r = ["title"];
     const _hoisted_3$l = { class: "acu-text__value" };
-    const _hoisted_4$i = { class: "acu-text__value acu-v2-form-fill-page__checkpoint-label" };
+    const _hoisted_4$j = { class: "acu-text__value acu-v2-form-fill-page__checkpoint-label" };
     const _hoisted_5$g = { class: "acu-v2-form-fill-page__table-wrap" };
     const _hoisted_6$f = { class: "acu-v2-form-fill-page__status-table" };
     const _hoisted_7$d = { key: 0 };
@@ -139150,7 +139297,7 @@ Expected function or array of functions, received type ${typeof value}.`
 							)),
 							createBaseVNode(
 								"strong",
-								_hoisted_4$i,
+								_hoisted_4$j,
 								toDisplayString($setup.manualUpdate.checkpointFloorsLabel.value),
 								1
 								/* TEXT */
@@ -139669,7 +139816,7 @@ Expected function or array of functions, received type ${typeof value}.`
 	"onClick"
     ];
     const _hoisted_3$k = { class: "acu-v2-wb-source-picker__item-label" };
-    const _hoisted_4$h = {
+    const _hoisted_4$i = {
 	key: 0,
 	class: "acu-v2-wb-source-picker__empty"
     };
@@ -139734,7 +139881,7 @@ Expected function or array of functions, received type ${typeof value}.`
 					/* KEYED_FRAGMENT */
 				)), !$setup.filteredNames.length ? (openBlock(), createElementBlock(
 					"div",
-					_hoisted_4$h,
+					_hoisted_4$i,
 					toDisplayString($props.status === "loading" ? "正在加载世界书..." : "无可选世界书"),
 					1
 					/* TEXT */
@@ -139877,7 +140024,7 @@ Expected function or array of functions, received type ${typeof value}.`
 	class: "acu-v2-wb-entries__status acu-v2-wb-entries__status--error",
 	role: "alert"
     };
-    const _hoisted_4$g = {
+    const _hoisted_4$h = {
 	key: 2,
 	class: "acu-v2-wb-entries__status"
     };
@@ -139912,7 +140059,7 @@ Expected function or array of functions, received type ${typeof value}.`
 		/* TEXT */
 	)) : $props.groups.length === 0 ? (openBlock(), createElementBlock(
 		"div",
-		_hoisted_4$g,
+		_hoisted_4$h,
 		toDisplayString($props.emptyText),
 		1
 		/* TEXT */
@@ -140806,7 +140953,7 @@ Expected function or array of functions, received type ${typeof value}.`
     const _hoisted_1$q = { class: "acu-v2-table-page" };
     const _hoisted_2$m = { class: "acu-v2-table-page__col" };
     const _hoisted_3$i = { class: "acu-v2-table-page__actions" };
-    const _hoisted_4$f = { class: "acu-v2-table-page__col" };
+    const _hoisted_4$g = { class: "acu-v2-table-page__col" };
     const _hoisted_5$e = { class: "acu-v2-table-page__filter" };
     const _hoisted_6$d = { class: "acu-v2-table-page__toggle-row" };
     const _hoisted_7$b = { class: "acu-v2-table-page__toggle-head" };
@@ -140888,7 +141035,7 @@ Expected function or array of functions, received type ${typeof value}.`
 					_: 1
 				})])]),
 				_: 1
-			}, 8, ["title", "description"])]), createBaseVNode("div", _hoisted_4$f, [createVNode($setup["AcuPanel"], {
+			}, 8, ["title", "description"])]), createBaseVNode("div", _hoisted_4$g, [createVNode($setup["AcuPanel"], {
 				id: "table-filter-panel",
 				title: $setup.formFillCopy.panels.filter.title,
 				description: $setup.formFillCopy.panels.filter.description
@@ -141611,7 +141758,7 @@ Expected function or array of functions, received type ${typeof value}.`
     const _hoisted_1$n = { class: "acu-agent-advanced" };
     const _hoisted_2$l = { class: "acu-agent-advanced__section" };
     const _hoisted_3$h = { class: "acu-agent-advanced__section-head" };
-    const _hoisted_4$e = { class: "acu-agent-advanced__section" };
+    const _hoisted_4$f = { class: "acu-agent-advanced__section" };
     const _hoisted_5$d = { class: "acu-agent-advanced__section-head" };
     const _hoisted_6$c = { class: "acu-agent-advanced__grid" };
     const _hoisted_7$a = { class: "acu-agent-advanced__section" };
@@ -141663,7 +141810,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				disabled: !$setup.agentControl.isReady.value,
 				"onUpdate:modelValue": $setup.onExecutionModeChange
 			}, null, 8, ["model-value", "disabled"])]),
-			createBaseVNode("section", _hoisted_4$e, [createBaseVNode("header", _hoisted_5$d, [createBaseVNode("div", null, [createBaseVNode(
+			createBaseVNode("section", _hoisted_4$f, [createBaseVNode("header", _hoisted_5$d, [createBaseVNode("div", null, [createBaseVNode(
 				"h4",
 				null,
 				toDisplayString($setup.plotCopy.agentControl.contextSettings.title),
@@ -141984,7 +142131,7 @@ Expected function or array of functions, received type ${typeof value}.`
     const _hoisted_1$m = { class: "acu-v2-agent-wb-control" };
     const _hoisted_2$k = { class: "acu-v2-agent-wb-control__head" };
     const _hoisted_3$g = { class: "acu-v2-agent-wb-control__title" };
-    const _hoisted_4$d = { class: "acu-v2-agent-wb-control__desc" };
+    const _hoisted_4$e = { class: "acu-v2-agent-wb-control__desc" };
     const _hoisted_5$c = { class: "acu-v2-agent-wb-control__body" };
     const _hoisted_6$b = { class: "acu-v2-agent-wb-control__config-source" };
     const _hoisted_7$9 = { class: "acu-v2-agent-wb-control__api-selects" };
@@ -141999,7 +142146,7 @@ Expected function or array of functions, received type ${typeof value}.`
 			/* TEXT */
 		), createBaseVNode(
 			"p",
-			_hoisted_4$d,
+			_hoisted_4$e,
 			toDisplayString($setup.plotCopy.agentControl.description),
 			1
 			/* TEXT */
@@ -144678,7 +144825,7 @@ Expected function or array of functions, received type ${typeof value}.`
     const _hoisted_1$h = { class: "acu-v2-vector-index-page" };
     const _hoisted_2$g = { class: "acu-v2-vector-index-page__panel-stack" };
     const _hoisted_3$f = { class: "acu-v2-vector-index-page__subconfig" };
-    const _hoisted_4$c = { class: "acu-v2-vector-index-page__checkbox-group" };
+    const _hoisted_4$d = { class: "acu-v2-vector-index-page__checkbox-group" };
     const _hoisted_5$b = { class: "acu-v2-vector-index-page__checkbox-group" };
     const _hoisted_6$a = {
 	key: 0,
@@ -144783,7 +144930,7 @@ Expected function or array of functions, received type ${typeof value}.`
 							label: "被向量化的列（按哪些列搜）",
 							hint: "决定用纪要表哪几列来算向量和相似度。比如勾选「概览 + 纪要」可提高检索命中率；不选则只搜概览。改完请点下方重建索引。"
 						}, {
-							default: withCtx(() => [createBaseVNode("div", _hoisted_4$c, [(openBlock(true), createElementBlock(
+							default: withCtx(() => [createBaseVNode("div", _hoisted_4$d, [(openBlock(true), createElementBlock(
 								Fragment,
 								null,
 								renderList($setup.vector.availableSummaryColumns.value, (col) => {
@@ -147192,7 +147339,7 @@ Expected function or array of functions, received type ${typeof value}.`
     const _hoisted_1$g = { class: "acu-v2-data-mgmt-page" };
     const _hoisted_2$f = { class: "acu-v2-data-mgmt-page__panel-stack" };
     const _hoisted_3$e = { class: "acu-v2-data-mgmt-page__form-stack" };
-    const _hoisted_4$b = {
+    const _hoisted_4$c = {
     	key: 0,
     	class: "acu-v2-data-mgmt-page__history-list"
     };
@@ -147309,7 +147456,7 @@ Expected function or array of functions, received type ${typeof value}.`
     				"body-mode": "if",
     				onToggle: _cache[1] || (_cache[1] = ($event) => $setup.historyExpanded = !$setup.historyExpanded)
     			}, {
-    				default: withCtx(() => [$setup.flow.isolationHistory.value.length ? (openBlock(), createElementBlock("div", _hoisted_4$b, [(openBlock(true), createElementBlock(
+    				default: withCtx(() => [$setup.flow.isolationHistory.value.length ? (openBlock(), createElementBlock("div", _hoisted_4$c, [(openBlock(true), createElementBlock(
     					Fragment,
     					null,
     					renderList($setup.flow.isolationHistory.value, (code) => {
@@ -147991,7 +148138,7 @@ Expected function or array of functions, received type ${typeof value}.`
     	class: "acu-v2-manage-list"
     };
     const _hoisted_3$d = { class: "acu-v2-manage-item__info" };
-    const _hoisted_4$a = { class: "acu-v2-manage-item__actions" };
+    const _hoisted_4$b = { class: "acu-v2-manage-item__actions" };
     function _sfc_render$f(_ctx, _cache, $props, $setup, $data, $options) {
     	return openBlock(), createBlock($setup["AcuDrawer"], {
     		"is-open": $props.isOpen,
@@ -148070,7 +148217,7 @@ Expected function or array of functions, received type ${typeof value}.`
     						},
     						1024
     						/* DYNAMIC_SLOTS */
-    					)]), createBaseVNode("div", _hoisted_4$a, [
+    					)]), createBaseVNode("div", _hoisted_4$b, [
     						createVNode($setup["AcuIconButton"], {
     							icon: "fa-solid fa-upload",
     							title: "导出 JSON",
@@ -149069,7 +149216,7 @@ Expected function or array of functions, received type ${typeof value}.`
     const _hoisted_1$d = { class: "acu-v2-content-replace-page" };
     const _hoisted_2$c = { class: "acu-v2-content-replace-page__number-grid" };
     const _hoisted_3$b = { class: "acu-v2-content-replace-page__choice-list" };
-    const _hoisted_4$9 = { class: "acu-v2-content-replace-page__mini-status" };
+    const _hoisted_4$a = { class: "acu-v2-content-replace-page__mini-status" };
     const _hoisted_5$9 = { class: "acu-v2-content-replace-page__actions" };
     const _hoisted_6$8 = { class: "acu-v2-content-replace-page__status-line" };
     const _hoisted_7$6 = { class: "acu-v2-content-replace-page__badge" };
@@ -149204,7 +149351,7 @@ Expected function or array of functions, received type ${typeof value}.`
 								"onUpdate:modelValue": _cache[8] || (_cache[8] = ($event) => $setup.store.setBoolean("parallelMode", $event))
 							}, null, 8, ["model-value"])
 						]),
-						createBaseVNode("div", _hoisted_4$9, [_cache[18] || (_cache[18] = createBaseVNode(
+						createBaseVNode("div", _hoisted_4$a, [_cache[18] || (_cache[18] = createBaseVNode(
 							"span",
 							null,
 							"最近可重新优化",
@@ -149886,7 +150033,7 @@ Expected function or array of functions, received type ${typeof value}.`
 	"aria-label": "SQL 快捷操作"
     };
     const _hoisted_3$a = { class: "acu-v2-advanced-tools-page__sql-actions" };
-    const _hoisted_4$8 = {
+    const _hoisted_4$9 = {
 	class: "acu-v2-advanced-tools-page__sql-result-section",
 	"aria-label": "SQL 执行结果"
     };
@@ -150057,7 +150204,7 @@ Expected function or array of functions, received type ${typeof value}.`
 						/* TEXT, CLASS */
 					)
 				]),
-				createBaseVNode("section", _hoisted_4$8, [_cache[9] || (_cache[9] = createBaseVNode(
+				createBaseVNode("section", _hoisted_4$9, [_cache[9] || (_cache[9] = createBaseVNode(
 					"h4",
 					{ class: "acu-v2-advanced-tools-page__section-title" },
 					"结果",
@@ -150816,7 +150963,7 @@ Expected function or array of functions, received type ${typeof value}.`
     const _hoisted_1$9 = { class: "acu-v2-sidebar__brand" };
     const _hoisted_2$8 = { class: "acu-v2-sidebar__brand-copy" };
     const _hoisted_3$8 = { class: "acu-v2-sidebar__brand-tag" };
-    const _hoisted_4$7 = {
+    const _hoisted_4$8 = {
 	key: 0,
 	class: "acu-v2-sidebar__group"
     };
@@ -150881,7 +151028,7 @@ Expected function or array of functions, received type ${typeof value}.`
 					return openBlock(), createElementBlock(
 						Fragment,
 						{ key: group.id },
-						[($setup.router.visiblePagesByGroup[group.id] || []).length ? (openBlock(), createElementBlock("div", _hoisted_4$7, [createBaseVNode(
+						[($setup.router.visiblePagesByGroup[group.id] || []).length ? (openBlock(), createElementBlock("div", _hoisted_4$8, [createBaseVNode(
 							"div",
 							_hoisted_5$7,
 							toDisplayString(group.title),
@@ -151440,11 +151587,8 @@ Expected function or array of functions, received type ${typeof value}.`
         const globalConfig = computed(() => visualizer.tempData
             ? getGlobalInjectionConfigFromData_ACU(visualizer.tempData, { ensureWriteBack: true })
             : getGlobalInjectionConfigFromData_ACU({}, { ensureWriteBack: false }));
-        const placementOptions = [
-            { value: 'at_depth_as_system', label: '系统深度' },
-            { value: 'before_character_definition', label: '角色定义前' },
-            { value: 'after_character_definition', label: '角色定义后' },
-        ];
+        const placementOptions = LOREBOOK_POSITION_TYPE_OPTIONS_ACU;
+        const placementRoleOptions = LOREBOOK_DEPTH_ROLE_OPTIONS_ACU;
         const entryTypeOptions = [
             { value: 'constant', label: '常量条目' },
             { value: 'keyword', label: '关键词触发条目' },
@@ -151705,6 +151849,7 @@ Expected function or array of functions, received type ${typeof value}.`
             currentTableApiPreset,
             globalConfig,
             placementOptions,
+            placementRoleOptions,
             entryTypeOptions,
             extraIndexModeOptions,
             renameSheet,
@@ -156253,7 +156398,7 @@ Expected function or array of functions, received type ${typeof value}.`
     const _hoisted_1$8 = { class: "acu-assistant-prompt-drawer__placeholders" };
     const _hoisted_2$7 = { class: "acu-assistant-prompt-drawer__placeholder-group" };
     const _hoisted_3$7 = { class: "acu-assistant-prompt-drawer__placeholder-note" };
-    const _hoisted_4$6 = { class: "acu-assistant-prompt-drawer__placeholder-list" };
+    const _hoisted_4$7 = { class: "acu-assistant-prompt-drawer__placeholder-list" };
     const _hoisted_5$6 = {
 	key: 0,
 	class: "acu-assistant-prompt-drawer__placeholder-group"
@@ -156307,7 +156452,7 @@ Expected function or array of functions, received type ${typeof value}.`
 						-1
 						/* CACHED */
 					))
-				]), createBaseVNode("ul", _hoisted_4$6, [(openBlock(true), createElementBlock(
+				]), createBaseVNode("ul", _hoisted_4$7, [(openBlock(true), createElementBlock(
 					Fragment,
 					null,
 					renderList($setup.dataDocs, (doc) => {
@@ -157254,7 +157399,7 @@ Expected function or array of functions, received type ${typeof value}.`
     };
     const _hoisted_2$6 = { class: "acu-viz-assistant__head" };
     const _hoisted_3$6 = { class: "acu-viz-assistant__controls" };
-    const _hoisted_4$5 = {
+    const _hoisted_4$6 = {
 	ref: "streamRef",
 	class: "acu-viz-assistant__stream"
     };
@@ -157375,7 +157520,7 @@ Expected function or array of functions, received type ${typeof value}.`
 		})]),
 		createBaseVNode(
 			"div",
-			_hoisted_4$5,
+			_hoisted_4$6,
 			[
 				$setup.assistant.isRunning.value ? (openBlock(), createElementBlock("div", _hoisted_5$5, [..._cache[12] || (_cache[12] = [createBaseVNode(
 					"i",
@@ -157727,68 +157872,116 @@ Expected function or array of functions, received type ${typeof value}.`
         __name: 'VisualizerPlacementEditor',
         props: {
             title: {},
+            hint: { default: undefined },
             placement: {},
             options: {},
-            updateField: { type: Function }
+            roleOptions: { default: () => LOREBOOK_DEPTH_ROLE_OPTIONS_ACU },
+            updateField: {}
         },
         setup(__props, { expose: __expose }) {
             __expose();
             const props = __props;
+            const parsedPlacement = computed(() => splitLorebookPosition_ACU(props.placement.position));
+            const positionType = computed(() => parsedPlacement.value.positionType);
+            const isAtDepth = computed(() => positionType.value === 'at_depth');
+            const lastDepthRole = ref(parsedPlacement.value.role);
+            watch(() => props.placement.position, nextPos => {
+                const parsed = splitLorebookPosition_ACU(nextPos);
+                if (parsed.positionType === 'at_depth') {
+                    lastDepthRole.value = parsed.role;
+                }
+            });
+            const depthRole = computed(() => (isAtDepth.value ? parsedPlacement.value.role : lastDepthRole.value));
             function updateField(field, value) {
                 props.updateField(field, value);
             }
-            const __returned__ = { props, updateField, AcuFormRow, AcuInput, AcuSelect };
+            function onPositionTypeChange(value) {
+                updateField('position', composeLorebookPosition_ACU(value, lastDepthRole.value));
+            }
+            function onDepthRoleChange(value) {
+                lastDepthRole.value = normalizeLorebookDepthRole_ACU(value, lastDepthRole.value);
+                updateField('position', composeLorebookPosition_ACU('at_depth', lastDepthRole.value));
+            }
+            const __returned__ = { props, parsedPlacement, positionType, isAtDepth, lastDepthRole, depthRole, updateField, onPositionTypeChange, onDepthRoleChange, AcuFormRow, AcuInput, AcuSelect };
             Object.defineProperty(__returned__, '__isScriptSetup', { enumerable: false, value: true });
             return __returned__;
         }
     });
 
-    injectSfcStyle("\n.acu-viz-placement[data-v-9f850e5c] {\r\n  min-width: 0;\r\n  display: grid;\r\n  gap: 8px;\r\n  padding-top: 10px;\r\n  border-top: 1px solid var(--acu-border-2);\n}\n.acu-viz-placement[data-v-9f850e5c]:first-of-type {\r\n  margin-top: 12px;\n}\n.acu-viz-placement__title[data-v-9f850e5c] {\r\n  margin: 0;\r\n  color: var(--acu-text-1);\r\n  font-size: var(--acu-font-size-body-lg, 13px);\r\n  line-height: 1.35;\n}\n.acu-viz-placement__grid[data-v-9f850e5c] {\r\n  min-width: 0;\r\n  display: grid;\r\n  grid-template-columns: minmax(0, 1fr) minmax(96px, 120px) minmax(96px, 120px);\r\n  gap: 10px;\n}\n.acu-viz-placement__number[data-v-9f850e5c] {\r\n  max-width: 120px;\n}\n@media (max-width: 860px) {\n.acu-viz-placement__grid[data-v-9f850e5c] {\r\n    grid-template-columns: 1fr;\n}\n.acu-viz-placement__number[data-v-9f850e5c] {\r\n    max-width: 100%;\n}\n}\r\n", "src/presentation-v2/surfaces/visualizer/VisualizerPlacementEditor.vue#style-0-9f850e5c");
-    var VisualizerPlacementEditor_vue_vue_type_style_index_0_scoped_9f850e5c_lang = null;
+    injectSfcStyle("\n.acu-viz-placement[data-v-143757f6] {\r\n  min-width: 0;\r\n  display: grid;\r\n  gap: 8px;\r\n  padding-top: 10px;\r\n  border-top: 1px solid var(--acu-border-2);\n}\n.acu-viz-placement[data-v-143757f6]:first-of-type {\r\n  margin-top: 12px;\n}\n.acu-viz-placement__title[data-v-143757f6] {\r\n  margin: 0;\r\n  color: var(--acu-text-1);\r\n  font-size: var(--acu-font-size-body-lg, 13px);\r\n  line-height: 1.35;\n}\n.acu-viz-placement__hint[data-v-143757f6] {\r\n  margin: 0;\r\n  color: var(--acu-text-2);\r\n  font-size: var(--acu-font-size-body, 12px);\r\n  line-height: 1.5;\n}\n.acu-viz-placement__grid[data-v-143757f6] {\r\n  min-width: 0;\r\n  display: grid;\r\n  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr) minmax(88px, 110px) minmax(88px, 110px);\r\n  gap: 10px;\n}\n.acu-viz-placement__number[data-v-143757f6] {\r\n  max-width: 110px;\n}\n@media (max-width: 860px) {\n.acu-viz-placement__grid[data-v-143757f6] {\r\n    grid-template-columns: 1fr;\n}\n.acu-viz-placement__number[data-v-143757f6] {\r\n    max-width: 100%;\n}\n}\r\n", "src/presentation-v2/surfaces/visualizer/VisualizerPlacementEditor.vue#style-0-143757f6");
+    var VisualizerPlacementEditor_vue_vue_type_style_index_0_scoped_143757f6_lang = null;
 
     const _hoisted_1$6 = { class: "acu-viz-placement" };
     const _hoisted_2$5 = { class: "acu-viz-placement__title" };
-    const _hoisted_3$5 = { class: "acu-viz-placement__grid" };
+    const _hoisted_3$5 = {
+	key: 0,
+	class: "acu-viz-placement__hint"
+    };
+    const _hoisted_4$5 = { class: "acu-viz-placement__grid" };
     function _sfc_render$6(_ctx, _cache, $props, $setup, $data, $options) {
-	return openBlock(), createElementBlock("div", _hoisted_1$6, [createBaseVNode(
-		"h3",
-		_hoisted_2$5,
-		toDisplayString($props.title),
-		1
-		/* TEXT */
-	), createBaseVNode("div", _hoisted_3$5, [
-		createVNode($setup["AcuFormRow"], { label: "位置" }, {
-			default: withCtx(() => [createVNode($setup["AcuSelect"], {
-				"model-value": $props.placement.position,
-				options: $props.options,
-				"onUpdate:modelValue": _cache[0] || (_cache[0] = (value) => $setup.updateField("position", value))
-			}, null, 8, ["model-value", "options"])]),
-			_: 1
-		}),
-		createVNode($setup["AcuFormRow"], { label: "Depth" }, {
-			default: withCtx(() => [createVNode($setup["AcuInput"], {
-				class: "acu-viz-placement__number",
-				type: "number",
-				"model-value": $props.placement.depth,
-				step: 1,
-				"onUpdate:modelValue": _cache[1] || (_cache[1] = (value) => $setup.updateField("depth", value))
-			}, null, 8, ["model-value"])]),
-			_: 1
-		}),
-		createVNode($setup["AcuFormRow"], { label: "Order" }, {
-			default: withCtx(() => [createVNode($setup["AcuInput"], {
-				class: "acu-viz-placement__number",
-				type: "number",
-				"model-value": $props.placement.order,
-				min: 1,
-				step: 1,
-				"onUpdate:modelValue": _cache[2] || (_cache[2] = (value) => $setup.updateField("order", value))
-			}, null, 8, ["model-value"])]),
-			_: 1
-		})
-	])]);
+	return openBlock(), createElementBlock("div", _hoisted_1$6, [
+		createBaseVNode(
+			"h3",
+			_hoisted_2$5,
+			toDisplayString($props.title),
+			1
+			/* TEXT */
+		),
+		$props.hint ? (openBlock(), createElementBlock(
+			"p",
+			_hoisted_3$5,
+			toDisplayString($props.hint),
+			1
+			/* TEXT */
+		)) : createCommentVNode("v-if", true),
+		createBaseVNode("div", _hoisted_4$5, [
+			createVNode($setup["AcuFormRow"], { label: "位置" }, {
+				default: withCtx(() => [createVNode($setup["AcuSelect"], {
+					"model-value": $setup.positionType,
+					options: $props.options,
+					"onUpdate:modelValue": $setup.onPositionTypeChange
+				}, null, 8, ["model-value", "options"])]),
+				_: 1
+			}),
+			createVNode($setup["AcuFormRow"], { label: "身份" }, {
+				default: withCtx(() => [createVNode($setup["AcuSelect"], {
+					"model-value": $setup.depthRole,
+					options: $props.roleOptions,
+					disabled: !$setup.isAtDepth,
+					"onUpdate:modelValue": $setup.onDepthRoleChange
+				}, null, 8, [
+					"model-value",
+					"options",
+					"disabled"
+				])]),
+				_: 1
+			}),
+			createVNode($setup["AcuFormRow"], { label: "Depth" }, {
+				default: withCtx(() => [createVNode($setup["AcuInput"], {
+					class: "acu-viz-placement__number",
+					type: "number",
+					"model-value": $props.placement.depth,
+					disabled: !$setup.isAtDepth,
+					step: 1,
+					"onUpdate:modelValue": _cache[0] || (_cache[0] = (value) => $setup.updateField("depth", value))
+				}, null, 8, ["model-value", "disabled"])]),
+				_: 1
+			}),
+			createVNode($setup["AcuFormRow"], { label: "Order" }, {
+				default: withCtx(() => [createVNode($setup["AcuInput"], {
+					class: "acu-viz-placement__number",
+					type: "number",
+					"model-value": $props.placement.order,
+					min: 1,
+					step: 1,
+					"onUpdate:modelValue": _cache[1] || (_cache[1] = (value) => $setup.updateField("order", value))
+				}, null, 8, ["model-value"])]),
+				_: 1
+			})
+		])
+	]);
     }
-    var PlacementEditor = /*#__PURE__*/ _export_sfc(_sfc_main$6, [["render", _sfc_render$6], ["__scopeId", "data-v-9f850e5c"]]);
+    var PlacementEditor = /*#__PURE__*/ _export_sfc(_sfc_main$6, [["render", _sfc_render$6], ["__scopeId", "data-v-143757f6"]]);
 
     const sqlInjectionTemplatePlaceholder = '留空则使用默认表格内容。支持 {[sql "SELECT ..."]} / {[db.表名.where(...).get(...)]}，会原样写入世界书并在发送前展开。';
     var _sfc_main$5 = /*@__PURE__*/ defineComponent({
@@ -157855,6 +158048,9 @@ Expected function or array of functions, received type ${typeof value}.`
                     exportConfig.value.splitByRow === true &&
                     exportConfig.value.entryType === 'keyword';
             });
+            const showGlobalMergedPlacement = computed(() => exportConfig.value.injectIntoWorldbook !== false &&
+                exportConfig.value.enabled !== true &&
+                !config.fixedConfigEnabled.value);
             const filterColumnOptions = computed(() => {
                 return [
                     { label: '(未选择)', value: '' },
@@ -157864,14 +158060,14 @@ Expected function or array of functions, received type ${typeof value}.`
             function validateDDL() {
                 ddlValidation.value = config.validateDDL();
             }
-            const __returned__ = { config, ddlValidation, sqlInjectionTemplatePlaceholder, updateConfig, sourceData, sendRowsSqlTemplatePlaceholder, exportConfig, extraIndexColumns, extraIndexColumnModes, isColumnModeEnabled, specialIndexLabel, isSplitKeywordExport, filterColumnOptions, validateDDL, AcuBadge, AcuButton, AcuCheckbox, AcuFormRow, AcuIconButton, AcuInput, AcuPanel, AcuSelect, AcuTextarea, PlacementEditor };
+            const __returned__ = { config, ddlValidation, sqlInjectionTemplatePlaceholder, updateConfig, sourceData, sendRowsSqlTemplatePlaceholder, exportConfig, extraIndexColumns, extraIndexColumnModes, isColumnModeEnabled, specialIndexLabel, isSplitKeywordExport, showGlobalMergedPlacement, filterColumnOptions, validateDDL, AcuBadge, AcuButton, AcuCheckbox, AcuFormRow, AcuIconButton, AcuInput, AcuPanel, AcuSelect, AcuTextarea, PlacementEditor };
             Object.defineProperty(__returned__, '__isScriptSetup', { enumerable: false, value: true });
             return __returned__;
         }
     });
 
-    injectSfcStyle("\n.acu-viz-config[data-v-ceecc1d9] {\n  min-width: 0;\n  display: grid;\n  gap: 12px;\n}\n.acu-viz-config__grid[data-v-ceecc1d9] {\n  min-width: 0;\n  display: grid;\n  grid-template-columns: repeat(2, minmax(0, 1fr));\n  gap: 10px;\n}\n.acu-viz-config__grid--three[data-v-ceecc1d9] {\n  grid-template-columns: repeat(3, minmax(0, 1fr));\n}\n.acu-viz-config__columns[data-v-ceecc1d9],\n.acu-viz-config__prompts[data-v-ceecc1d9],\n.acu-viz-config__toggles[data-v-ceecc1d9],\n.acu-viz-config__subsection[data-v-ceecc1d9],\n.acu-viz-config__column-modes[data-v-ceecc1d9] {\n  min-width: 0;\n  display: grid;\n  gap: 10px;\n}\n.acu-viz-config__columns[data-v-ceecc1d9] {\n  margin-top: 12px;\n}\n.acu-viz-config__column-operation[data-v-ceecc1d9] {\n  display: flex;\n  justify-content: flex-end;\n  padding-top: 2px;\n}\n.acu-viz-config__column-row[data-v-ceecc1d9] {\n  min-width: 0;\n  display: grid;\n  grid-template-columns: 42px minmax(0, 1fr) auto;\n  align-items: center;\n  gap: 8px;\n  padding: 8px;\n  border: 1px solid var(--acu-border);\n  border-radius: var(--acu-radius-sm);\n  background: var(--acu-bg-0);\n}\n.acu-viz-config__column-index[data-v-ceecc1d9] {\n  color: var(--acu-text-3);\n  font-family: var(--acu-font-mono);\n  font-size: var(--acu-font-size-body, 12px);\n  text-align: right;\n}\n.acu-viz-config__empty[data-v-ceecc1d9],\n.acu-viz-config__hint[data-v-ceecc1d9] {\n  margin: 0;\n  color: var(--acu-text-2);\n  font-size: var(--acu-font-size-body-lg, 13px);\n  line-height: 1.55;\n}\n.acu-viz-config__inline-actions[data-v-ceecc1d9],\n.acu-viz-config__column-mode[data-v-ceecc1d9] {\n  min-width: 0;\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 8px;\n}\n.acu-viz-config__inline-actions[data-v-ceecc1d9] {\n  margin-top: 10px;\n}\n.acu-viz-config__ddl[data-v-ceecc1d9] {\n  font-family: var(--acu-font-mono);\n}\n.acu-viz-config__column-mode[data-v-ceecc1d9] {\n  padding: 8px;\n  border: 1px solid var(--acu-border);\n  border-radius: var(--acu-radius-sm);\n  background: var(--acu-bg-0);\n}\n.acu-viz-config__column-mode[data-v-ceecc1d9] .acu-checkbox {\n  flex: 1 1 220px;\n}\n.acu-viz-config__column-mode[data-v-ceecc1d9] .acu-select {\n  flex: 1 1 260px;\n}\n@media (max-width: 860px) {\n.acu-viz-config__grid[data-v-ceecc1d9],\n  .acu-viz-config__grid--three[data-v-ceecc1d9] {\n    grid-template-columns: 1fr;\n}\n}\n@media (max-width: 767px) {\n.acu-viz-config__column-operation[data-v-ceecc1d9] {\n    justify-content: stretch;\n}\n.acu-viz-config__column-operation[data-v-ceecc1d9] .acu-btn {\n    width: 100%;\n}\n}\n@media (max-width: 520px) {\n.acu-viz-config__column-row[data-v-ceecc1d9] {\n    grid-template-columns: 34px minmax(0, 1fr) auto;\n    padding: 7px;\n}\n}\n", "src/presentation-v2/surfaces/visualizer/VisualizerConfigPanels.vue#style-0-ceecc1d9");
-    var VisualizerConfigPanels_vue_vue_type_style_index_0_scoped_ceecc1d9_lang = null;
+    injectSfcStyle("\n.acu-viz-config[data-v-f9ea0038] {\n  min-width: 0;\n  display: grid;\n  gap: 12px;\n}\n.acu-viz-config__grid[data-v-f9ea0038] {\n  min-width: 0;\n  display: grid;\n  grid-template-columns: repeat(2, minmax(0, 1fr));\n  gap: 10px;\n}\n.acu-viz-config__grid--three[data-v-f9ea0038] {\n  grid-template-columns: repeat(3, minmax(0, 1fr));\n}\n.acu-viz-config__columns[data-v-f9ea0038],\n.acu-viz-config__prompts[data-v-f9ea0038],\n.acu-viz-config__toggles[data-v-f9ea0038],\n.acu-viz-config__subsection[data-v-f9ea0038],\n.acu-viz-config__column-modes[data-v-f9ea0038] {\n  min-width: 0;\n  display: grid;\n  gap: 10px;\n}\n.acu-viz-config__columns[data-v-f9ea0038] {\n  margin-top: 12px;\n}\n.acu-viz-config__column-operation[data-v-f9ea0038] {\n  display: flex;\n  justify-content: flex-end;\n  padding-top: 2px;\n}\n.acu-viz-config__column-row[data-v-f9ea0038] {\n  min-width: 0;\n  display: grid;\n  grid-template-columns: 42px minmax(0, 1fr) auto;\n  align-items: center;\n  gap: 8px;\n  padding: 8px;\n  border: 1px solid var(--acu-border);\n  border-radius: var(--acu-radius-sm);\n  background: var(--acu-bg-0);\n}\n.acu-viz-config__column-index[data-v-f9ea0038] {\n  color: var(--acu-text-3);\n  font-family: var(--acu-font-mono);\n  font-size: var(--acu-font-size-body, 12px);\n  text-align: right;\n}\n.acu-viz-config__empty[data-v-f9ea0038],\n.acu-viz-config__hint[data-v-f9ea0038] {\n  margin: 0;\n  color: var(--acu-text-2);\n  font-size: var(--acu-font-size-body-lg, 13px);\n  line-height: 1.55;\n}\n.acu-viz-config__inline-actions[data-v-f9ea0038],\n.acu-viz-config__column-mode[data-v-f9ea0038] {\n  min-width: 0;\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 8px;\n}\n.acu-viz-config__inline-actions[data-v-f9ea0038] {\n  margin-top: 10px;\n}\n.acu-viz-config__ddl[data-v-f9ea0038] {\n  font-family: var(--acu-font-mono);\n}\n.acu-viz-config__column-mode[data-v-f9ea0038] {\n  padding: 8px;\n  border: 1px solid var(--acu-border);\n  border-radius: var(--acu-radius-sm);\n  background: var(--acu-bg-0);\n}\n.acu-viz-config__column-mode[data-v-f9ea0038] .acu-checkbox {\n  flex: 1 1 220px;\n}\n.acu-viz-config__column-mode[data-v-f9ea0038] .acu-select {\n  flex: 1 1 260px;\n}\n@media (max-width: 860px) {\n.acu-viz-config__grid[data-v-f9ea0038],\n  .acu-viz-config__grid--three[data-v-f9ea0038] {\n    grid-template-columns: 1fr;\n}\n}\n@media (max-width: 767px) {\n.acu-viz-config__column-operation[data-v-f9ea0038] {\n    justify-content: stretch;\n}\n.acu-viz-config__column-operation[data-v-f9ea0038] .acu-btn {\n    width: 100%;\n}\n}\n@media (max-width: 520px) {\n.acu-viz-config__column-row[data-v-f9ea0038] {\n    grid-template-columns: 34px minmax(0, 1fr) auto;\n    padding: 7px;\n}\n}\n", "src/presentation-v2/surfaces/visualizer/VisualizerConfigPanels.vue#style-0-f9ea0038");
+    var VisualizerConfigPanels_vue_vue_type_style_index_0_scoped_f9ea0038_lang = null;
 
     const _hoisted_1$5 = {
 	class: "acu-viz-config",
@@ -158236,10 +158432,12 @@ Expected function or array of functions, received type ${typeof value}.`
 							title: "主条目位置",
 							placement: $setup.config.getPlacement("entryPlacement"),
 							options: $setup.config.placementOptions,
+							"role-options": $setup.config.placementRoleOptions,
 							"update-field": (field, value) => $setup.config.updatePlacement("entryPlacement", field, value)
 						}, null, 8, [
 							"placement",
 							"options",
+							"role-options",
 							"update-field"
 						]),
 						$setup.isSplitKeywordExport ? (openBlock(), createElementBlock("div", _hoisted_13$2, [createVNode($setup["AcuCheckbox"], {
@@ -158387,10 +158585,12 @@ Expected function or array of functions, received type ${typeof value}.`
 									title: "索引条目位置",
 									placement: $setup.config.getPlacement("extraIndexPlacement"),
 									options: $setup.config.placementOptions,
+									"role-options": $setup.config.placementRoleOptions,
 									"update-field": (field, value) => $setup.config.updatePlacement("extraIndexPlacement", field, value)
 								}, null, 8, [
 									"placement",
 									"options",
+									"role-options",
 									"update-field"
 								])
 							],
@@ -158398,6 +158598,36 @@ Expected function or array of functions, received type ${typeof value}.`
 							/* STABLE_FRAGMENT */
 						)) : createCommentVNode("v-if", true)])
 					],
+					64
+					/* STABLE_FRAGMENT */
+				)) : $setup.showGlobalMergedPlacement ? (openBlock(), createElementBlock(
+					Fragment,
+					{ key: 2 },
+					[createVNode($setup["PlacementEditor"], {
+						title: "合并条目位置（全局共享）",
+						hint: "当前表未启用独立导出，会与其他未独立导出的表合并写入全局可读世界书条目；修改此处会与「数据库管理 → 全局注入配置」保持同步。",
+						placement: $setup.config.getGlobalPlacement("readableEntryPlacement"),
+						options: $setup.config.placementOptions,
+						"role-options": $setup.config.placementRoleOptions,
+						"update-field": (field, value) => $setup.config.updateGlobalPlacement("readableEntryPlacement", field, value)
+					}, null, 8, [
+						"placement",
+						"options",
+						"role-options",
+						"update-field"
+					]), createVNode($setup["PlacementEditor"], {
+						title: "包裹条目位置（全局共享）",
+						hint: "控制全局合并条目前后包裹标签（WrapperStart / WrapperEnd）的插入位置与身份；修改此处会与「数据库管理 → 全局注入配置」保持同步。",
+						placement: $setup.config.getGlobalPlacement("wrapperPlacement"),
+						options: $setup.config.placementOptions,
+						"role-options": $setup.config.placementRoleOptions,
+						"update-field": (field, value) => $setup.config.updateGlobalPlacement("wrapperPlacement", field, value)
+					}, null, 8, [
+						"placement",
+						"options",
+						"role-options",
+						"update-field"
+					])],
 					64
 					/* STABLE_FRAGMENT */
 				)) : createCommentVNode("v-if", true)
@@ -158413,20 +158643,24 @@ Expected function or array of functions, received type ${typeof value}.`
 				title: "固定主条目位置",
 				placement: $setup.config.getPlacement("fixedEntryPlacement"),
 				options: $setup.config.placementOptions,
+				"role-options": $setup.config.placementRoleOptions,
 				"update-field": (field, value) => $setup.config.updatePlacement("fixedEntryPlacement", field, value)
 			}, null, 8, [
 				"placement",
 				"options",
+				"role-options",
 				"update-field"
 			]), $setup.config.importantPersonsFixedIndexEnabled.value ? (openBlock(), createBlock($setup["PlacementEditor"], {
 				key: 0,
 				title: "固定索引条目位置",
 				placement: $setup.config.getPlacement("fixedIndexPlacement"),
 				options: $setup.config.placementOptions,
+				"role-options": $setup.config.placementRoleOptions,
 				"update-field": (field, value) => $setup.config.updatePlacement("fixedIndexPlacement", field, value)
 			}, null, 8, [
 				"placement",
 				"options",
+				"role-options",
 				"update-field"
 			])) : createCommentVNode("v-if", true)]),
 			_: 1
@@ -158452,7 +158686,7 @@ Expected function or array of functions, received type ${typeof value}.`
 		})) : createCommentVNode("v-if", true)
 	]);
     }
-    var VisualizerConfigPanels = /*#__PURE__*/ _export_sfc(_sfc_main$5, [["render", _sfc_render$5], ["__scopeId", "data-v-ceecc1d9"]]);
+    var VisualizerConfigPanels = /*#__PURE__*/ _export_sfc(_sfc_main$5, [["render", _sfc_render$5], ["__scopeId", "data-v-f9ea0038"]]);
 
     var _sfc_main$4 = /*@__PURE__*/ defineComponent({
         __name: 'VisualizerGlobalInjectionPanels',
@@ -158465,8 +158699,8 @@ Expected function or array of functions, received type ${typeof value}.`
         }
     });
 
-    injectSfcStyle("\n.acu-viz-global[data-v-66b577c7] {\r\n  min-width: 0;\r\n  display: grid;\r\n  gap: 12px;\n}\r\n\r\n", "src/presentation-v2/surfaces/visualizer/VisualizerGlobalInjectionPanels.vue#style-0-66b577c7");
-    var VisualizerGlobalInjectionPanels_vue_vue_type_style_index_0_scoped_66b577c7_lang = null;
+    injectSfcStyle("\n.acu-viz-global[data-v-41ce1e39] {\r\n  min-width: 0;\r\n  display: grid;\r\n  gap: 12px;\n}\r\n\r\n", "src/presentation-v2/surfaces/visualizer/VisualizerGlobalInjectionPanels.vue#style-0-41ce1e39");
+    var VisualizerGlobalInjectionPanels_vue_vue_type_style_index_0_scoped_41ce1e39_lang = null;
 
     const _hoisted_1$4 = {
 	class: "acu-viz-global",
@@ -158481,25 +158715,29 @@ Expected function or array of functions, received type ${typeof value}.`
 			title: "可读数据条目位置",
 			placement: $setup.config.getGlobalPlacement("readableEntryPlacement"),
 			options: $setup.config.placementOptions,
+			"role-options": $setup.config.placementRoleOptions,
 			"update-field": (field, value) => $setup.config.updateGlobalPlacement("readableEntryPlacement", field, value)
 		}, null, 8, [
 			"placement",
 			"options",
+			"role-options",
 			"update-field"
 		]), createVNode($setup["PlacementEditor"], {
 			title: "包裹条目位置",
 			placement: $setup.config.getGlobalPlacement("wrapperPlacement"),
 			options: $setup.config.placementOptions,
+			"role-options": $setup.config.placementRoleOptions,
 			"update-field": (field, value) => $setup.config.updateGlobalPlacement("wrapperPlacement", field, value)
 		}, null, 8, [
 			"placement",
 			"options",
+			"role-options",
 			"update-field"
 		])]),
 		_: 1
 	})]);
     }
-    var VisualizerGlobalInjectionPanels = /*#__PURE__*/ _export_sfc(_sfc_main$4, [["render", _sfc_render$4], ["__scopeId", "data-v-66b577c7"]]);
+    var VisualizerGlobalInjectionPanels = /*#__PURE__*/ _export_sfc(_sfc_main$4, [["render", _sfc_render$4], ["__scopeId", "data-v-41ce1e39"]]);
 
     var _sfc_main$3 = /*@__PURE__*/ defineComponent({
         __name: 'VisualizerNavigation',

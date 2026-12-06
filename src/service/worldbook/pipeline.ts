@@ -16,6 +16,7 @@ import { normalizeCanonicalTableRows_ACU, repairLegacyAutoMergedRowTails_ACU } f
 import { getWorldbookBodyColumns_ACU } from '../../shared/worldbook-columns';
 import { getSheetColumnProjection_ACU } from '../../shared/ddl-utils';
 import { persistNullRowCleanupShards_ACU, type NullRowCleanupPersistStatus_ACU } from '../table/storage-frame-v2-persist';
+import { isAtDepthLorebookPosition_ACU } from '../../shared/lorebook-position-utils';
 import { allocConsecutiveOrderBlock_ACU, applyPlacementToEntry_ACU, buildDefaultGlobalInjectionConfig_ACU, buildUsedOrderSet_ACU, ensureExportConfigDefaults_ACU, ensureGlobalInjectionConfigDefaults_ACU, getEntryOrderNumber_ACU, getFixedPlacementDefaultsForTable_ACU, getInjectionTargetLorebook_ACU, getIsolationPrefix_ACU, isEntryPlacementMatched_ACU, normalizeLorebookPosition_ACU, normalizePlacementConfig_ACU, updateCustomTableExports_ACU, updateImportantPersonsRelatedEntries_ACU, updateOutlineTableEntry_ACU, updateSummaryTableEntries_ACU } from './injection-engine';
 import { substituteWorldbookMacros_ACU, substituteWorldbookMacrosAsync_ACU } from './macro-resolver';
 export { substituteWorldbookMacros_ACU, substituteWorldbookMacrosAsync_ACU } from './macro-resolver';
@@ -201,13 +202,27 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
                 return; // 数据库为空时，不再继续创建或更新
             }
 
-            // [修复2026-03-29] 全局条目顺序修正：使用 allocConsecutiveOrderBlock_ACU 分配连续的 3 个 order 区块
+            // [修复2026-03-29] 全局条目顺序修正：当可读内容与包裹条目处于同一注入区域与深度时，使用 allocConsecutiveOrderBlock_ACU 分配连续的 3 个 order 区块
             // 确保顺序始终为：包裹上(baseOrder) → 全局内容(baseOrder+1) → 包裹下(baseOrder+2)
-            // 即使默认 order 值被占用，也能保证三个条目的 order 是连续的
-            const globalWrapperBlockBase = allocConsecutiveOrderBlock_ACU(usedOrders, 3, globalFixedIndexPlacement.order, 1, 99999);
-            const wrapperStartOrder = globalWrapperBlockBase;
-            const globalContentOrder = globalWrapperBlockBase + 1;
-            const wrapperEndOrder = globalWrapperBlockBase + 2;
+            // 当二者处于不同位置或深度时，包裹上下共享 2 槽连续区块，可读内容按自身配置分配独立 order。
+            const isSameGlobalSlot =
+                globalFixedEntryPlacement.position === globalFixedIndexPlacement.position &&
+                (!isAtDepthLorebookPosition_ACU(globalFixedEntryPlacement.position) ||
+                    globalFixedEntryPlacement.depth === globalFixedIndexPlacement.depth);
+            let wrapperStartOrder: number;
+            let globalContentOrder: number;
+            let wrapperEndOrder: number;
+            if (isSameGlobalSlot) {
+                const globalWrapperBlockBase = allocConsecutiveOrderBlock_ACU(usedOrders, 3, globalFixedIndexPlacement.order, 1, 99999);
+                wrapperStartOrder = globalWrapperBlockBase;
+                globalContentOrder = globalWrapperBlockBase + 1;
+                wrapperEndOrder = globalWrapperBlockBase + 2;
+            } else {
+                const globalWrapperBlockBase = allocConsecutiveOrderBlock_ACU(usedOrders, 2, globalFixedIndexPlacement.order, 1, 99999);
+                wrapperStartOrder = globalWrapperBlockBase;
+                wrapperEndOrder = globalWrapperBlockBase + 1;
+                globalContentOrder = allocConsecutiveOrderBlock_ACU(usedOrders, 1, globalFixedEntryPlacement.order, 1, 99999);
+            }
             
             if (db2Entry) {
                 const newContent = readableText;
@@ -217,7 +232,7 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
                     (db2Entry.enabled !== true) ||
                     (db2Entry.prevent_recursion !== true) ||
                     (getEntryOrderNumber_ACU(db2Entry) !== globalContentOrder) ||
-                    !isEntryPlacementMatched_ACU(db2Entry, globalFixedIndexPlacement);
+                    !isEntryPlacementMatched_ACU(db2Entry, globalFixedEntryPlacement);
                 if (needsUpdate) {
                     const updatedDb2Entry = applyPlacementToEntry_ACU({
                         uid: db2Entry.uid,
@@ -226,7 +241,7 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
                         type: 'constant',
                         order: globalContentOrder,
                         prevent_recursion: true,
-                    }, globalFixedIndexPlacement);
+                    }, globalFixedEntryPlacement);
                     await gwSetLorebookEntries_ACU(primaryLorebookName, [updatedDb2Entry]);
                     logDebug_ACU('Successfully updated the global readable lorebook entry.');
                 } else {
@@ -241,7 +256,7 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
                     type: 'constant',
                     order: globalContentOrder,
                     prevent_recursion: true,
-                }, globalFixedIndexPlacement);
+                }, globalFixedEntryPlacement);
                 await gwCreateLorebookEntries_ACU(primaryLorebookName, [newDb2Entry]);
                 logDebug_ACU('Global readable lorebook entry not found. Created a new one.');
             }
@@ -1256,6 +1271,18 @@ export   function getWorldbookEntryPlaceholderSortKey_ACU(entry: Record<string, 
       }
       if (position === 'after_character_definition') {
           return { segment: 1, depthRank: 0, order: normalizedOrder };
+      }
+      if (position === 'before_example_messages') {
+          return { segment: 1.2, depthRank: 0, order: normalizedOrder };
+      }
+      if (position === 'after_example_messages') {
+          return { segment: 1.4, depthRank: 0, order: normalizedOrder };
+      }
+      if (position === 'before_author_note') {
+          return { segment: 1.6, depthRank: 0, order: normalizedOrder };
+      }
+      if (position === 'after_author_note') {
+          return { segment: 1.8, depthRank: 0, order: normalizedOrder };
       }
       return { segment: 2, depthRank: -normalizedDepth, order: normalizedOrder };
   }

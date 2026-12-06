@@ -3,28 +3,36 @@
  * 从 injection-engine.ts 拆出
  */
 
+import {
+    composeLorebookPosition_ACU,
+    isAtDepthLorebookPosition_ACU,
+    normalizeLorebookPosition_ACU,
+    splitLorebookPosition_ACU,
+} from '../../shared/lorebook-position-utils';
+
+export {
+    composeLorebookPosition_ACU,
+    isAtDepthLorebookPosition_ACU,
+    normalizeLorebookPosition_ACU,
+    splitLorebookPosition_ACU,
+};
+
 export const DEFAULT_ENTRY_PLACEMENT_ACU = Object.freeze({ position: 'at_depth_as_system', depth: 2, order: 10000 });
 export const DEFAULT_EXTRA_INDEX_PLACEMENT_ACU = Object.freeze({ position: 'at_depth_as_system', depth: 2, order: 10010 });
 const DEFAULT_FIXED_PLACEMENT_ACU = Object.freeze({ position: 'at_depth_as_system', depth: 2, order: 99990 });
 const DEFAULT_FIXED_INDEX_PLACEMENT_ACU = Object.freeze({ position: 'at_depth_as_system', depth: 2, order: 99991 });
-
-export function normalizeLorebookPosition_ACU(position: any, fallback = 'at_depth_as_system') {
-    const raw = String(position ?? '').trim().toLowerCase();
-    if (raw === 'at_depth_as_system' || raw === 'system') return 'at_depth_as_system';
-    // [修复] 返回 API 期望的正确值：before_character_definition / after_character_definition
-    // 而不是内部简写 before_char / after_char
-    if (raw === 'before_char' || raw === 'before_character' || raw === 'before_character_definition' || raw === '0') return 'before_character_definition';
-    if (raw === 'after_char' || raw === 'after_character' || raw === 'after_character_definition' || raw === '1') return 'after_character_definition';
-    return fallback;
-}
 
 export function normalizePlacementConfig_ACU(rawPlacement: any, fallbackPlacement: any) {
     const fallback = fallbackPlacement || DEFAULT_ENTRY_PLACEMENT_ACU;
     const source = (rawPlacement && typeof rawPlacement === 'object') ? rawPlacement : {};
     const depthRaw = parseInt(source.depth, 10);
     const orderRaw = parseInt(source.order, 10);
+    const fallbackPos = normalizeLorebookPosition_ACU(fallback.position, DEFAULT_ENTRY_PLACEMENT_ACU.position);
+    const position = (typeof source.position === 'string' && source.position.trim().toLowerCase() === 'at_depth' && source.role !== undefined)
+        ? composeLorebookPosition_ACU('at_depth', source.role, fallbackPos as any)
+        : normalizeLorebookPosition_ACU(source.position, fallbackPos);
     return {
-        position: normalizeLorebookPosition_ACU(source.position, fallback.position),
+        position,
         depth: Number.isFinite(depthRaw) ? depthRaw : fallback.depth,
         order: Number.isFinite(orderRaw) ? orderRaw : fallback.order,
     };
@@ -163,7 +171,7 @@ export function applyPlacementToEntry_ACU(entry: any, placement: any) {
     if (!entry || typeof entry !== 'object') return entry;
     const p = normalizePlacementConfig_ACU(placement, DEFAULT_ENTRY_PLACEMENT_ACU);
     const out = { ...entry, position: p.position };
-    if (p.position === 'at_depth_as_system') {
+    if (isAtDepthLorebookPosition_ACU(p.position)) {
         out.depth = p.depth;
     } else {
         delete out.depth;
@@ -175,7 +183,7 @@ export function isEntryPlacementMatched_ACU(entry: any, placement: any) {
     const p = normalizePlacementConfig_ACU(placement, DEFAULT_ENTRY_PLACEMENT_ACU);
     const ep = normalizeLorebookPosition_ACU(entry?.position, p.position);
     if (ep !== p.position) return false;
-    if (p.position === 'at_depth_as_system') {
+    if (isAtDepthLorebookPosition_ACU(p.position)) {
         const d = typeof entry?.depth === 'number' ? entry.depth : parseInt(String(entry?.depth ?? ''), 10);
         return Number.isFinite(d) && d === p.depth;
     }

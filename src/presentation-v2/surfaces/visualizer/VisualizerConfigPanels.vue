@@ -274,6 +274,7 @@
           title="主条目位置"
           :placement="config.getPlacement('entryPlacement')"
           :options="config.placementOptions"
+          :role-options="config.placementRoleOptions"
           :update-field="(field, value) => config.updatePlacement('entryPlacement', field, value)"
         />
 
@@ -391,10 +392,30 @@
               title="索引条目位置"
               :placement="config.getPlacement('extraIndexPlacement')"
               :options="config.placementOptions"
+              :role-options="config.placementRoleOptions"
               :update-field="(field, value) => config.updatePlacement('extraIndexPlacement', field, value)"
             />
           </template>
         </div>
+      </template>
+
+      <template v-else-if="showGlobalMergedPlacement">
+        <PlacementEditor
+          title="合并条目位置（全局共享）"
+          hint="当前表未启用独立导出，会与其他未独立导出的表合并写入全局可读世界书条目；修改此处会与「数据库管理 → 全局注入配置」保持同步。"
+          :placement="config.getGlobalPlacement('readableEntryPlacement')"
+          :options="config.placementOptions"
+          :role-options="config.placementRoleOptions"
+          :update-field="(field, value) => config.updateGlobalPlacement('readableEntryPlacement', field, value)"
+        />
+        <PlacementEditor
+          title="包裹条目位置（全局共享）"
+          hint="控制全局合并条目前后包裹标签（WrapperStart / WrapperEnd）的插入位置与身份；修改此处会与「数据库管理 → 全局注入配置」保持同步。"
+          :placement="config.getGlobalPlacement('wrapperPlacement')"
+          :options="config.placementOptions"
+          :role-options="config.placementRoleOptions"
+          :update-field="(field, value) => config.updateGlobalPlacement('wrapperPlacement', field, value)"
+        />
       </template>
     </AcuPanel>
 
@@ -407,6 +428,7 @@
         title="固定主条目位置"
         :placement="config.getPlacement('fixedEntryPlacement')"
         :options="config.placementOptions"
+        :role-options="config.placementRoleOptions"
         :update-field="(field, value) => config.updatePlacement('fixedEntryPlacement', field, value)"
       />
       <PlacementEditor
@@ -414,6 +436,7 @@
         title="固定索引条目位置"
         :placement="config.getPlacement('fixedIndexPlacement')"
         :options="config.placementOptions"
+        :role-options="config.placementRoleOptions"
         :update-field="(field, value) => config.updatePlacement('fixedIndexPlacement', field, value)"
       />
     </AcuPanel>
@@ -527,6 +550,12 @@ const isSplitKeywordExport = computed(() => {
          exportConfig.value.splitByRow === true &&
          exportConfig.value.entryType === 'keyword';
 });
+
+const showGlobalMergedPlacement = computed(() =>
+  exportConfig.value.injectIntoWorldbook !== false &&
+  exportConfig.value.enabled !== true &&
+  !config.fixedConfigEnabled.value,
+);
 
 const filterColumnOptions = computed(() => {
   return [

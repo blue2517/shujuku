@@ -15,6 +15,10 @@ import {
 import { saveSettings_ACU } from '../../../service/settings/settings-service';
 import { isSqliteMode } from '../../../service/table/storage-mode';
 import {
+  LOREBOOK_DEPTH_ROLE_OPTIONS_ACU,
+  LOREBOOK_POSITION_TYPE_OPTIONS_ACU,
+} from '../../../shared/lorebook-position-utils';
+import {
   DEFAULT_ENTRY_PLACEMENT_ACU,
   DEFAULT_EXTRA_INDEX_PLACEMENT_ACU,
   buildDefaultGlobalInjectionConfig_ACU,
@@ -160,11 +164,8 @@ export function useVisualizerConfigEditing() {
       : getGlobalInjectionConfigFromData_ACU({}, { ensureWriteBack: false }),
   );
 
-  const placementOptions = [
-    { value: 'at_depth_as_system', label: '系统深度' },
-    { value: 'before_character_definition', label: '角色定义前' },
-    { value: 'after_character_definition', label: '角色定义后' },
-  ];
+  const placementOptions = LOREBOOK_POSITION_TYPE_OPTIONS_ACU;
+  const placementRoleOptions = LOREBOOK_DEPTH_ROLE_OPTIONS_ACU;
 
   const entryTypeOptions = [
     { value: 'constant', label: '常量条目' },
@@ -426,6 +427,7 @@ export function useVisualizerConfigEditing() {
     currentTableApiPreset,
     globalConfig,
     placementOptions,
+    placementRoleOptions,
     entryTypeOptions,
     extraIndexModeOptions,
     renameSheet,

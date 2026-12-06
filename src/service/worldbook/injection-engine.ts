@@ -15,8 +15,11 @@
 export {
     DEFAULT_ENTRY_PLACEMENT_ACU,
     DEFAULT_EXTRA_INDEX_PLACEMENT_ACU,
+    composeLorebookPosition_ACU,
+    isAtDepthLorebookPosition_ACU,
     normalizeLorebookPosition_ACU,
     normalizePlacementConfig_ACU,
+    splitLorebookPosition_ACU,
     isSummaryTableName_ACU,
     isOutlineTableName_ACU,
     isImportantPersonsTableName_ACU,

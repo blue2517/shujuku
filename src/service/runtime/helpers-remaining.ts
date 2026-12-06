@@ -96,9 +96,12 @@ export {
     return Number.isFinite(depth) && depth > 0 ? Math.floor(depth) : 1;
   }
 
-  function normalizeAgentWorldbookRole_ACU(value: any): AgentWorldbookPromptRole_ACU {
+  function normalizeAgentWorldbookRole_ACU(value: any, position?: any): AgentWorldbookPromptRole_ACU {
     const role = String(value || '').trim().toLowerCase();
     if (role === 'user' || role === 'assistant' || role === 'system') return role;
+    const pos = String(position || '').trim().toLowerCase();
+    if (pos === 'at_depth_as_user') return 'user';
+    if (pos === 'at_depth_as_assistant') return 'assistant';
     return 'system';
   }
 
@@ -295,7 +298,7 @@ export {
     const groups = new Map<number, Map<AgentWorldbookPromptRole_ACU, AgentWorldbookInjectionItem_ACU[]>>();
     for (const item of positionedGroups.inChat) {
       const depth = normalizeAgentWorldbookDepth_ACU(item.entry?.depth);
-      const role = normalizeAgentWorldbookRole_ACU(item.entry?.role);
+      const role = normalizeAgentWorldbookRole_ACU(item.entry?.role, item.entry?.position);
       if (!groups.has(depth)) groups.set(depth, new Map());
       const roleGroups = groups.get(depth)!;
       if (!roleGroups.has(role)) roleGroups.set(role, []);

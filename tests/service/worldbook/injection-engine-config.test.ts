@@ -100,6 +100,17 @@ describe('normalizeLorebookPosition_ACU', () => {
   it('前后空格被 trim', () => {
     expect(normalizeLorebookPosition_ACU('  at_depth_as_system  ')).toBe('at_depth_as_system');
   });
+
+  it('支持用户/助手深度与示例消息/作者注释位置', () => {
+    expect(normalizeLorebookPosition_ACU('at_depth_as_user')).toBe('at_depth_as_user');
+    expect(normalizeLorebookPosition_ACU('at_depth_as_assistant')).toBe('at_depth_as_assistant');
+    expect(normalizeLorebookPosition_ACU('user')).toBe('at_depth_as_user');
+    expect(normalizeLorebookPosition_ACU('assistant')).toBe('at_depth_as_assistant');
+    expect(normalizeLorebookPosition_ACU('before_example_messages')).toBe('before_example_messages');
+    expect(normalizeLorebookPosition_ACU('after_example_messages')).toBe('after_example_messages');
+    expect(normalizeLorebookPosition_ACU('before_author_note')).toBe('before_author_note');
+    expect(normalizeLorebookPosition_ACU('after_author_note')).toBe('after_author_note');
+  });
 });
 
 // ═══ normalizePlacementConfig_ACU ═══
@@ -112,6 +123,18 @@ describe('normalizePlacementConfig_ACU', () => {
     expect(result.position).toBe('before_character_definition');
     expect(result.depth).toBe(5);
     expect(result.order).toBe(100);
+  });
+
+  it('支持 position=at_depth 与 role 组合', () => {
+    const result = normalizePlacementConfig_ACU(
+      { position: 'at_depth', role: 'user', depth: 3, order: 120 },
+      DEFAULT_ENTRY_PLACEMENT_ACU
+    );
+    expect(result).toEqual({
+      position: 'at_depth_as_user',
+      depth: 3,
+      order: 120,
+    });
   });
 
   it('无效 depth 使用 fallback', () => {
@@ -371,6 +394,36 @@ describe('applyPlacementToEntry_ACU', () => {
     expect(result.depth).toBeUndefined();
   });
 
+  it('at_depth_as_user 与 at_depth_as_assistant 保留 depth，示例/作者注释位置删除 depth', () => {
+    const userResult = applyPlacementToEntry_ACU(
+      { uid: 1, content: '测试' },
+      { position: 'at_depth_as_user', depth: 3, order: 100 }
+    );
+    expect(userResult.position).toBe('at_depth_as_user');
+    expect(userResult.depth).toBe(3);
+
+    const assistantResult = applyPlacementToEntry_ACU(
+      { uid: 2, content: '测试' },
+      { position: 'at_depth_as_assistant', depth: 0, order: 100 }
+    );
+    expect(assistantResult.position).toBe('at_depth_as_assistant');
+    expect(assistantResult.depth).toBe(0);
+
+    const authorResult = applyPlacementToEntry_ACU(
+      { uid: 3, content: '测试', depth: 4 },
+      { position: 'before_author_note', depth: 4, order: 100 }
+    );
+    expect(authorResult.position).toBe('before_author_note');
+    expect(authorResult.depth).toBeUndefined();
+
+    const exampleResult = applyPlacementToEntry_ACU(
+      { uid: 4, content: '测试', depth: 4 },
+      { position: 'after_example_messages', depth: 4, order: 100 }
+    );
+    expect(exampleResult.position).toBe('after_example_messages');
+    expect(exampleResult.depth).toBeUndefined();
+  });
+
   it('null entry 原样返回', () => {
     expect(applyPlacementToEntry_ACU(null, {})).toBeNull();
   });
@@ -428,6 +481,21 @@ describe('isEntryPlacementMatched_ACU', () => {
     expect(isEntryPlacementMatched_ACU(
       { position: 'at_depth_as_system', depth: 'abc' },
       { position: 'at_depth_as_system', depth: 2, order: 100 }
+    )).toBe(false);
+  });
+
+  it('区分 at_depth_as_system / at_depth_as_user / at_depth_as_assistant 且校验 depth', () => {
+    expect(isEntryPlacementMatched_ACU(
+      { position: 'at_depth_as_user', depth: 3 },
+      { position: 'at_depth_as_user', depth: 3, order: 100 }
+    )).toBe(true);
+    expect(isEntryPlacementMatched_ACU(
+      { position: 'at_depth_as_system', depth: 3 },
+      { position: 'at_depth_as_user', depth: 3, order: 100 }
+    )).toBe(false);
+    expect(isEntryPlacementMatched_ACU(
+      { position: 'at_depth_as_assistant', depth: 1 },
+      { position: 'at_depth_as_assistant', depth: 2, order: 100 }
     )).toBe(false);
   });
 });

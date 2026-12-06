@@ -4,6 +4,7 @@
  * 世界书数据管线 单元测试
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { normalizeLorebookPosition_ACU as realNormalizeLorebookPosition_ACU } from '../../../src/shared/lorebook-position-utils';
 
 // ═══ hoisted mocks ═══
 const {
@@ -609,6 +610,29 @@ describe('getWorldbookEntryPlaceholderSortKey_ACU', () => {
   it('无 order 时使用 MAX_SAFE_INTEGER', () => {
     const key = getWorldbookEntryPlaceholderSortKey_ACU({ position: 'at_depth_as_system' });
     expect(key.order).toBe(Number.MAX_SAFE_INTEGER);
+  });
+
+  it('示例消息、作者注释与用户/助手深度按预期分段排序', () => {
+    mockNormalizeLorebookPosition.mockImplementation((pos: any) => realNormalizeLorebookPosition_ACU(pos));
+
+    const beforeChar = getWorldbookEntryPlaceholderSortKey_ACU({ position: 'before_character_definition', order: 1 });
+    const afterChar = getWorldbookEntryPlaceholderSortKey_ACU({ position: 'after_character_definition', order: 1 });
+    const beforeEm = getWorldbookEntryPlaceholderSortKey_ACU({ position: 'before_example_messages', order: 1 });
+    const afterEm = getWorldbookEntryPlaceholderSortKey_ACU({ position: 'after_example_messages', order: 1 });
+    const beforeAn = getWorldbookEntryPlaceholderSortKey_ACU({ position: 'before_author_note', order: 1 });
+    const afterAn = getWorldbookEntryPlaceholderSortKey_ACU({ position: 'after_author_note', order: 1 });
+    const depthUser = getWorldbookEntryPlaceholderSortKey_ACU({ position: 'at_depth_as_user', depth: 4, order: 1 });
+    const depthAssistant = getWorldbookEntryPlaceholderSortKey_ACU({ position: 'at_depth_as_assistant', depth: 2, order: 1 });
+
+    expect(beforeChar.segment).toBeLessThan(afterChar.segment);
+    expect(afterChar.segment).toBeLessThan(beforeEm.segment);
+    expect(beforeEm.segment).toBeLessThan(afterEm.segment);
+    expect(afterEm.segment).toBeLessThan(beforeAn.segment);
+    expect(beforeAn.segment).toBeLessThan(afterAn.segment);
+    expect(afterAn.segment).toBeLessThan(depthUser.segment);
+    expect(depthUser.segment).toBe(2);
+    expect(depthAssistant.segment).toBe(2);
+    expect(depthUser.depthRank).toBeLessThan(depthAssistant.depthRank);
   });
 });
 
@@ -1859,6 +1883,45 @@ describe('updateReadableLorebookEntry_ACU', () => {
 
     expect(mockGwDeleteLorebookEntries).toHaveBeenCalledWith('test-lorebook', [201, 202, 203]);
     expect(mockUpdateCustomTableExports).toHaveBeenCalledWith(null, false, null);
+  });
+
+  it('ReadableDataTable 使用 readableEntryPlacement，包裹条目独立使用 wrapperPlacement', async () => {
+    const mergedData = {
+      mate: {
+        type: 'chatSheets',
+        version: 1,
+        globalInjectionConfig: {
+          readableEntryPlacement: { position: 'at_depth_as_user', depth: 3, order: 500 },
+          wrapperPlacement: { position: 'before_character_definition', depth: 2, order: 100 },
+        },
+      },
+      sheet_0: { name: '公开表', content: [['row_id', '名称'], ['1', '可见数据']] },
+    };
+    mockMergeAllIndependentTables.mockResolvedValue(mergedData);
+    mockFormatJsonToReadable.mockReturnValue({
+      readableText: '公开表数据',
+      importantPersonsTable: null,
+      summaryTable: null,
+      outlineTable: null,
+    });
+
+    await updateReadableLorebookEntry_ACU(true, false);
+
+    const createdPayloads = mockGwCreateLorebookEntries.mock.calls.flatMap(call => call[1]);
+    const readableEntry = createdPayloads.find((e: any) => e.comment === 'TavernDB-ACU-ReadableDataTable');
+    const wrapperStart = createdPayloads.find((e: any) => e.comment === 'TavernDB-ACU-WrapperStart');
+    const wrapperEnd = createdPayloads.find((e: any) => e.comment === 'TavernDB-ACU-WrapperEnd');
+
+    expect(readableEntry).toEqual(expect.objectContaining({
+      position: 'at_depth_as_user',
+      depth: 3,
+    }));
+    expect(wrapperStart).toEqual(expect.objectContaining({
+      position: 'before_character_definition',
+    }));
+    expect(wrapperEnd).toEqual(expect.objectContaining({
+      position: 'before_character_definition',
+    }));
   });
 });
 
