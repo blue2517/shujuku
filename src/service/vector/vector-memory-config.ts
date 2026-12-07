@@ -71,6 +71,7 @@ export interface VectorMemoryConfig_ACU {
     dynamicContextWindowMaxAiRounds: number;
     dynamicContextWindowKeepAiRounds: number;
     dynamicContextWindowIdleShrinkMinutes: number;
+    dynamicContextWindowTableSnapshotEnabled: boolean;
     summaryIndexVectorColumns: string[];
     summaryIndexPlotInjectColumns: string[];
     keywordGenerationEnabled: boolean;
@@ -260,6 +261,7 @@ export function normalizeVectorMemoryConfig_ACU(rawConfig: any): VectorMemoryCon
         dynamicContextWindowMaxAiRounds,
         dynamicContextWindowKeepAiRounds,
         dynamicContextWindowIdleShrinkMinutes,
+        dynamicContextWindowTableSnapshotEnabled: (source as any).dynamicContextWindowTableSnapshotEnabled === true,
         summaryIndexVectorColumns: normalizeColumnNameList_ACU((source as any).summaryIndexVectorColumns),
         summaryIndexPlotInjectColumns: normalizeColumnNameList_ACU((source as any).summaryIndexPlotInjectColumns),
         keywordGenerationEnabled: (source as any).keywordGenerationEnabled !== false,
@@ -327,6 +329,12 @@ export function getCurrentVectorMemoryConfig_ACU(): VectorMemoryConfig_ACU {
     settings_ACU.vectorMemoryConfig = globalMeta_ACU.vectorMemoryConfigGlobal;
     saveGlobalMeta_ACU();
     return globalMeta_ACU.vectorMemoryConfigGlobal as VectorMemoryConfig_ACU;
+}
+
+export function isTableSnapshotCacheModeActive_ACU(configInput?: any): boolean {
+    const cfg = configInput ?? getCurrentVectorMemoryConfig_ACU();
+    return cfg?.dynamicContextWindowEnabled === true
+        && cfg?.dynamicContextWindowTableSnapshotEnabled === true;
 }
 
 export function getVectorMemoryNamespace_ACU(chatFileIdentifier?: string | null): string {
@@ -443,6 +451,7 @@ export interface SummaryVectorIndexEffectiveConfig_ACU extends VectorMemoryConfi
     dynamicContextWindowMaxAiRounds: number;
     dynamicContextWindowKeepAiRounds: number;
     dynamicContextWindowIdleShrinkMinutes: number;
+    dynamicContextWindowTableSnapshotEnabled: boolean;
     summaryIndexHybridRetrievalEnabled: boolean;
     summaryIndexBm25CandidateLimit: number;
     summaryIndexRrfK: number;
@@ -520,6 +529,7 @@ export function getEffectiveSummaryVectorIndexConfig_ACU(configInput?: any): Sum
         dynamicContextWindowMaxAiRounds: config.dynamicContextWindowMaxAiRounds,
         dynamicContextWindowKeepAiRounds: config.dynamicContextWindowKeepAiRounds,
         dynamicContextWindowIdleShrinkMinutes: config.dynamicContextWindowIdleShrinkMinutes,
+        dynamicContextWindowTableSnapshotEnabled: config.dynamicContextWindowTableSnapshotEnabled,
         summaryIndexHybridRetrievalEnabled: config.hybridRetrievalEnabled !== false,
         summaryIndexBm25CandidateLimit: bm25CandidateLimit,
         summaryIndexRrfK: rrfK,

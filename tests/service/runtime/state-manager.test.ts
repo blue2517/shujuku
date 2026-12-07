@@ -36,6 +36,9 @@ import {
   planningGuard_ACU,
   markUserSendIntent_ACU,
   isRecentUserSendIntent_ACU,
+  consumeUserGenerationTrigger_ACU,
+  markPlotProcessedOutput_ACU,
+  isPlotProcessedOutput_ACU,
   recordLastUserSend_ACU,
   recordGenerationContext_ACU,
   isQuietLikeGeneration_ACU,
@@ -75,6 +78,8 @@ beforeEach(() => {
   generationGate_ACU.lastUserMessageText = '';
   generationGate_ACU.lastUserMessageAt = 0;
   generationGate_ACU.lastUserSendIntentAt = 0;
+  generationGate_ACU.lastPlotProcessedText = '';
+  generationGate_ACU.lastPlotProcessedAt = 0;
   generationGate_ACU.lastGeneration = null;
   generationGate_ACU.generationSeq = 0;
   generationGate_ACU.activeGenerations = [];
@@ -449,5 +454,35 @@ describe('planningGuard_ACU', () => {
     planningGuard_ACU.ignoreNextGenerationEndedCount = 2;
     expect(planningGuard_ACU.inProgress).toBe(true);
     expect(planningGuard_ACU.ignoreNextGenerationEndedCount).toBe(2);
+  });
+});
+
+// ═══ 防提示词查看器二次剧情规划门控 ═══
+describe('consumeUserGenerationTrigger_ACU / markPlotProcessedOutput_ACU', () => {
+  it('Strategy 2 规划完后 MESSAGE_SENT 写入相同文本时自动打标 _plot_processed 且不再重新武装门控，下一条新输入不受影响', () => {
+    _set_settings_ACU({ plotSettings: { enabled: true } });
+    const plotOutput = '下面是Master的本次输入啦\n<本轮用户输入>\n继续\n</本轮用户输入>';
+    markUserSendIntent_ACU();
+    markPlotProcessedOutput_ACU(plotOutput);
+    consumeUserGenerationTrigger_ACU();
+
+    const chat: any[] = [
+      { is_user: false, mes: 'AI上一轮回复' },
+      { is_user: true, mes: plotOutput },
+    ];
+    mockGetChatArray.mockReturnValue(chat);
+
+    recordLastUserSend_ACU(1);
+    expect(chat[1]._plot_processed).toBe(true);
+    expect(isPlotProcessedOutput_ACU(plotOutput)).toBe(true);
+    expect(shouldProcessPlotForGeneration_ACU('normal', {}, false)).toBe(false);
+
+    // 之后新一轮普通用户输入（哪怕文本简单如 "继续"）不受已规划输出记录阻拦
+    chat.push({ is_user: false, mes: 'AI本轮回复' });
+    chat.push({ is_user: true, mes: '继续' });
+    recordLastUserSend_ACU(3);
+    expect(chat[3]._plot_processed).toBeUndefined();
+    expect(isPlotProcessedOutput_ACU('继续')).toBe(false);
+    expect(shouldProcessPlotForGeneration_ACU('normal', {}, false)).toBe(true);
   });
 });

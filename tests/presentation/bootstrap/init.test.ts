@@ -7,7 +7,7 @@ const m = vi.hoisted(() => ({
   chatMutationHandler: undefined as undefined | ((data: any) => Promise<void>),
   currentChatKey: '',
   api: { chat: [] as any[], chatId: '', eventTypes: { CHAT_CHANGED: 'chat', MESSAGE_DELETED: 'deleted', MESSAGE_SWIPED: 'swiped' }, eventSource: { on: vi.fn(), makeFirst: vi.fn(), makeLast: vi.fn(), emit: vi.fn() } } as any,
-  gate: { lastUserMessageId: 7 as any, lastUserMessageText: 'stale', lastUserMessageAt: 1, lastUserSendIntentAt: 2, lastGeneration: { stale: true } as any, generationSeq: 0, activeGenerations: [] as any[] },
+  gate: { lastUserMessageId: 7 as any, lastUserMessageText: 'stale', lastUserMessageAt: 1, lastUserSendIntentAt: 2, lastPlotProcessedText: 'stale', lastPlotProcessedAt: 3, lastGeneration: { stale: true } as any, generationSeq: 0, activeGenerations: [] as any[] },
   resetTakeover: vi.fn(), dispose: vi.fn(), setData: vi.fn(), setTables: vi.fn(), setMessages: vi.fn(), setTotal: vi.fn(), setChat: vi.fn(),
   setChatMutationTimer: vi.fn(),
   notify: vi.fn(), resetScript: vi.fn(), loadPreset: vi.fn(), loadMessages: vi.fn(), refresh: vi.fn(),
@@ -24,6 +24,7 @@ vi.mock('../../../src/presentation/triggers/settings-ui-sync/settings-ui-connect
 vi.mock('../../../src/service/runtime/helpers-remaining', () => ({ ensureInitialSeedCheckpoint_ACU: vi.fn(), handleChatCompletionReady_ACU: vi.fn(), loadPresetAndCleanCharacterData_ACU: m.loadPreset }));
 vi.mock('../../../src/service/runtime/state-manager', () => ({
   chatMutationDebounceTimer_ACU: null, _set_chatMutationDebounceTimer_ACU: m.setChatMutationTimer, generationGate_ACU: m.gate,
+  consumeUserGenerationTrigger_ACU: vi.fn(), markPlotProcessedOutput_ACU: vi.fn(),
   get currentChatFileIdentifier_ACU() { return m.currentChatKey; }, currentJsonTableData_ACU: null, discardLatestGenerationContext_ACU: vi.fn(), markUserSendIntent_ACU: vi.fn(), isProcessing_Plot_ACU: false, isQuietLikeGeneration_ACU: vi.fn(), isRecentUserSendIntent_ACU: vi.fn(), loopState_ACU: { isLooping: false }, recordGenerationContext_ACU: vi.fn(), recordLastUserSend_ACU: vi.fn(), settings_ACU: { plotSettings: {} }, shouldProcessAutoTableUpdateForGenerationEnded_ACU: vi.fn(), shouldProcessPlotForGeneration_ACU: vi.fn(), shouldProcessSummaryVectorIndexForGeneration_ACU: (...args: any[]) => m.shouldProcessSummary(...args),
   _set_allChatMessages_ACU: m.setMessages, _set_currentChatFileIdentifier_ACU: (value: string) => { m.currentChatKey = value; m.setChat(value); }, _set_currentJsonTableData_ACU: m.setData, _set_independentTableStates_ACU: m.setTables, _set_isProcessing_Plot_ACU: vi.fn(), _set_lastTotalAiMessages_ACU: m.setTotal,
 }));
@@ -45,6 +46,21 @@ vi.mock('../../../src/presentation/components/summary-vector-index-ui', () => ({
 vi.mock('../../../src/service/vector/summary-vector-index-cache-service', () => ({ preloadSummaryVectorIndexCacheForCurrentChat_ACU: (...args: any[]) => m.preload(...args) }));
 vi.mock('../../../src/service/vector/summary-vector-index-flush-queue', () => ({ restoreSummaryVectorIndexFlushQueueForCurrentChat_ACU: (...args: any[]) => m.restoreFlush(...args) }));
 vi.mock('../../../src/service/vector/summary-vector-index-realign-state', () => ({ markSummaryVectorIndexDirtyForRealign_ACU: vi.fn() }));
+vi.mock('../../../src/service/runtime/dynamic-context-window', () => ({
+  applyDynamicContextWindowBeforeGeneration_ACU: vi.fn(),
+  armPromptOnlyDynamicContextWindowMask_ACU: vi.fn(),
+  disarmPromptOnlyDynamicContextWindowMask_ACU: vi.fn(),
+  shouldRunDynamicContextWindowForGeneration_ACU: vi.fn(() => false),
+  touchDynamicContextWindowActivity_ACU: vi.fn(),
+}));
+vi.mock('../../../src/service/runtime/table-snapshot-cache', () => ({
+  applyTableSnapshotToPromptMessages_ACU: vi.fn(),
+  armTableSnapshotPromptPass_ACU: vi.fn(),
+  clearTableSnapshotMemoryState_ACU: vi.fn(),
+  collectIncrementalRecallBeforeGeneration_ACU: vi.fn(),
+  disarmTableSnapshotPromptPass_ACU: vi.fn(),
+  pruneTableSnapshotRecallsForChat_ACU: vi.fn(),
+}));
 
 beforeAll(async () => {
   document.body.innerHTML = '<button id="send_but"></button><textarea id="send_textarea"></textarea>';
@@ -74,7 +90,7 @@ beforeEach(() => {
   m.processBeforeGen.mockResolvedValue({ success: true, skipped: true, reason: 'no_index_state' });
   m.orchestrate.mockResolvedValue({ action: 'passthrough' });
   m.shouldProcessSummary.mockReturnValue(false);
-  Object.assign(m.gate, { lastUserMessageId: 7, lastUserMessageText: 'stale', lastUserMessageAt: 1, lastUserSendIntentAt: 2, lastGeneration: { stale: true }, generationSeq: 3, activeGenerations: [{ seq: 3 }] });
+  Object.assign(m.gate, { lastUserMessageId: 7, lastUserMessageText: 'stale', lastUserMessageAt: 1, lastUserSendIntentAt: 2, lastPlotProcessedText: 'stale', lastPlotProcessedAt: 3, lastGeneration: { stale: true }, generationSeq: 3, activeGenerations: [{ seq: 3 }] });
 });
 
 describe('mainInitialize_ACU CHAT_CHANGED 无活动聊天早退', () => {
@@ -94,7 +110,7 @@ describe('mainInitialize_ACU CHAT_CHANGED 无活动聊天早退', () => {
     expect(m.loadPreset).not.toHaveBeenCalled();
     expect(m.loadMessages).not.toHaveBeenCalled();
     expect(m.refresh).not.toHaveBeenCalled();
-    expect(m.gate).toEqual({ lastUserMessageId: null, lastUserMessageText: '', lastUserMessageAt: 0, lastUserSendIntentAt: 0, lastGeneration: null, generationSeq: 0, activeGenerations: [] });
+    expect(m.gate).toEqual({ lastUserMessageId: null, lastUserMessageText: '', lastUserMessageAt: 0, lastUserSendIntentAt: 0, lastPlotProcessedText: '', lastPlotProcessedAt: 0, lastGeneration: null, generationSeq: 0, activeGenerations: [] });
   });
 
   it('无效聊天名但仍有消息时不误清理运行时', async () => {

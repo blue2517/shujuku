@@ -6,7 +6,7 @@ import { showToastr_ACU } from '../theme/toast';
 import { attemptToLoadCoreApis_ACU } from '../triggers/settings-ui-sync/settings-ui-connect';
 import { ensureInitialSeedCheckpoint_ACU, handleChatCompletionReady_ACU, loadPresetAndCleanCharacterData_ACU } from '../../service/runtime/helpers-remaining';
 import { SillyTavern_API_ACU } from '../../shared/host-api';
-import { currentChatFileIdentifier_ACU, discardLatestGenerationContext_ACU, generationGate_ACU, getCurrentIsolationKey_ACU, markUserSendIntent_ACU, isProcessing_Plot_ACU, isQuietLikeGeneration_ACU, isRecentUserSendIntent_ACU, recordGenerationContext_ACU, recordLastUserSend_ACU, settings_ACU, shouldProcessAutoTableUpdateForGenerationEnded_ACU, shouldProcessPlotForGeneration_ACU, shouldProcessSummaryVectorIndexForGeneration_ACU, _set_allChatMessages_ACU, _set_currentChatFileIdentifier_ACU, _set_currentJsonTableData_ACU, _set_independentTableStates_ACU, _set_isProcessing_Plot_ACU, _set_lastTotalAiMessages_ACU} from '../../service/runtime/state-manager';
+import { consumeUserGenerationTrigger_ACU, currentChatFileIdentifier_ACU, discardLatestGenerationContext_ACU, generationGate_ACU, getCurrentIsolationKey_ACU, markPlotProcessedOutput_ACU, markUserSendIntent_ACU, isProcessing_Plot_ACU, isQuietLikeGeneration_ACU, isRecentUserSendIntent_ACU, recordGenerationContext_ACU, recordLastUserSend_ACU, settings_ACU, shouldProcessAutoTableUpdateForGenerationEnded_ACU, shouldProcessPlotForGeneration_ACU, shouldProcessSummaryVectorIndexForGeneration_ACU, _set_allChatMessages_ACU, _set_currentChatFileIdentifier_ACU, _set_currentJsonTableData_ACU, _set_independentTableStates_ACU, _set_isProcessing_Plot_ACU, _set_lastTotalAiMessages_ACU} from '../../service/runtime/state-manager';
 import { applyTemplateScopeForCurrentChat_ACU, loadSettings_ACU } from '../../service/settings/settings-service';
 import { resetScriptStateForNewChat_ACU } from '../../service/worldbook/injection-engine';
 import { resetPlotAgentWorldbookSessionSnapshot_ACU } from '../../service/agent/agent-worldbook-takeover';
@@ -34,6 +34,14 @@ import {
   shouldRunDynamicContextWindowForGeneration_ACU,
   touchDynamicContextWindowActivity_ACU,
 } from '../../service/runtime/dynamic-context-window';
+import {
+  applyTableSnapshotToPromptMessages_ACU,
+  armTableSnapshotPromptPass_ACU,
+  clearTableSnapshotMemoryState_ACU,
+  collectIncrementalRecallBeforeGeneration_ACU,
+  disarmTableSnapshotPromptPass_ACU,
+  pruneTableSnapshotRecallsForChat_ACU,
+} from '../../service/runtime/table-snapshot-cache';
 
 // [从 state-manager.ts 搬入 presentation 层] 安装发送意图捕捉钩子（DOM 事件绑定）
 async function ensureInitialSeedCheckpointBeforeGeneration_ACU(reason: string, { allowPendingFirstUserMessage = true } = {}) {
@@ -79,6 +87,8 @@ function clearRuntimeForNoActiveChat_ACU(chatFileName: unknown): void {
   generationGate_ACU.lastUserMessageText = '';
   generationGate_ACU.lastUserMessageAt = 0;
   generationGate_ACU.lastUserSendIntentAt = 0;
+  generationGate_ACU.lastPlotProcessedText = '';
+  generationGate_ACU.lastPlotProcessedAt = 0;
   generationGate_ACU.lastGeneration = null;
   generationGate_ACU.generationSeq = 0;
   generationGate_ACU.activeGenerations = [];
@@ -167,6 +177,7 @@ export   function mainInitialize_ACU() {
         SillyTavern_API_ACU.eventSource.on(SillyTavern_API_ACU.eventTypes.CHAT_CHANGED, async (chatFileName: string) => {
           try {
             disarmPromptOnlyDynamicContextWindowMask_ACU('chat_changed');
+            clearTableSnapshotMemoryState_ACU();
           } catch (_) {}
           logDebug_ACU(`ACU CHAT_CHANGED event: ${chatFileName}`);
 
@@ -201,8 +212,8 @@ export   function mainInitialize_ACU() {
               (window as any).TavernHelper.generate = async function (...args: any[]) {
                 const options = args[0] || {};
 
-                // quiet/automatic_trigger 直接透传
-                if (isQuietLikeGeneration_ACU('tavernhelper', { quiet_prompt: options.quiet_prompt }) || options.automatic_trigger) {
+                // quiet/automatic_trigger/dryRun 直接透传
+                if (isQuietLikeGeneration_ACU('tavernhelper', { quiet_prompt: options.quiet_prompt }) || options.automatic_trigger || options.dryRun || options.dry_run) {
                   return (window as any).original_TavernHelper_generate_ACU.apply(this, args);
                 }
 
@@ -235,10 +246,19 @@ export   function mainInitialize_ACU() {
                   }
                 }
 
+                try {
+                  armTableSnapshotPromptPass_ACU({ type: 'tavernhelper', params: options, dryRun: false });
+                } catch (_) {}
+
                 // [重构] 调用 service 层编排函数，传入 UI 规划回调
                 const result = await orchestrateTavernHelperHook_ACU(options, runOptimizationLogicWithUI_ACU);
 
                 switch (result.action) {
+                  case 'aborted': {
+                    options._acu_plot_aborted = true;
+                    disarmTableSnapshotPromptPass_ACU('tavernhelper_plot_aborted');
+                    break;
+                  }
                   case 'planned': {
                     // UI 操作：写回 options
                     if (result.writeBack) {
@@ -251,9 +271,31 @@ export   function mainInitialize_ACU() {
                       }
                     }
                     options._qrf_processed_by_hook = true;
+                    markPlotProcessedOutput_ACU(result.finalMessage || '');
+                    consumeUserGenerationTrigger_ACU();
                     break;
                   }
-                  // 'passthrough', 'skipped', 'aborted' — 不做额外操作，直接透传
+                  // 'passthrough', 'skipped' — 不做额外操作，直接透传
+                }
+
+                if (result.action !== 'aborted') {
+                  try {
+                    const snapshotUserInput = String(
+                      result.finalMessage
+                      || options.user_input
+                      || options.prompt
+                      || getSendTextareaValue_ACU()
+                      || '',
+                    ).trim();
+                    await collectIncrementalRecallBeforeGeneration_ACU({
+                      type: 'tavernhelper',
+                      params: options,
+                      dryRun: false,
+                      userInput: snapshotUserInput,
+                    });
+                  } catch (error) {
+                    logWarn_ACU('[表格快照缓存] TavernHelper.generate 发送前增量召回收集失败，继续原始生成:', error);
+                  }
                 }
 
                 return await (window as any).original_TavernHelper_generate_ACU.apply(this, args);
@@ -383,6 +425,7 @@ export   function mainInitialize_ACU() {
           SillyTavern_API_ACU.eventSource.on(SillyTavern_API_ACU.eventTypes.GENERATION_STOPPED, () => {
             try {
               disarmPromptOnlyDynamicContextWindowMask_ACU('generation_stopped');
+              disarmTableSnapshotPromptPass_ACU('generation_stopped');
               discardLatestGenerationContext_ACU();
             } catch (e) {}
           });
@@ -391,6 +434,7 @@ export   function mainInitialize_ACU() {
             const onGenerationEnded = (message_id: any) => {
                 try {
                   disarmPromptOnlyDynamicContextWindowMask_ACU('generation_ended');
+                  disarmTableSnapshotPromptPass_ACU('generation_ended');
                 } catch (_) {}
                 logDebug_ACU(`ACU GENERATION_ENDED event for message_id: ${message_id}`);
                 // [触发修复] 原子捕获完整意图快照：事件参数只作为锚点，不承诺是 AI 数组下标。
@@ -468,21 +512,44 @@ export   function mainInitialize_ACU() {
             if (shouldEnsureInitialSeed) {
               await ensureInitialSeedCheckpointBeforeGeneration_ACU('generation_after_commands_before_ai', { allowPendingFirstUserMessage: true });
             }
-            if (!shouldProcessSummaryVectorIndex && !shouldProcessPlot) return;
+            const chatForRecall = SillyTavern_API_ACU.chat;
+            const lastUserTextForRecall = (chatForRecall?.length && (chatForRecall as any)[chatForRecall.length - 1]?.is_user)
+              ? String((chatForRecall as any)[chatForRecall.length - 1].mes || '')
+              : String(getSendTextareaValue_ACU() || params?.prompt || '');
             if (shouldProcessSummaryVectorIndex) {
               try {
-                const chatForSummaryIndex = SillyTavern_API_ACU.chat;
-                const lastUserText = (chatForSummaryIndex?.length && (chatForSummaryIndex as any)[chatForSummaryIndex.length - 1]?.is_user)
-                  ? String((chatForSummaryIndex as any)[chatForSummaryIndex.length - 1].mes || '')
-                  : String(getSendTextareaValue_ACU() || params?.prompt || '');
-                const summaryVectorResult = await processSummaryVectorIndexBeforeGenerationWithUI_ACU({ userInput: lastUserText, source: 'generation_after_commands' });
+                const summaryVectorResult = await processSummaryVectorIndexBeforeGenerationWithUI_ACU({ userInput: lastUserTextForRecall, source: 'generation_after_commands' });
                 logDebug_ACU(`[交火模式纪要索引] GENERATION_AFTER_COMMANDS 发送前处理完成：success=${summaryVectorResult.success}, skipped=${summaryVectorResult.skipped === true}, reason=${summaryVectorResult.reason || 'none'}, keywords=${summaryVectorResult.keywordCount ?? 0}, injected=${summaryVectorResult.injectedCount ?? 0}`);
               } catch (error) {
                 logWarn_ACU('[交火模式纪要索引] 发送前注入失败，继续原始生成:', error);
               }
             }
-            if (!shouldProcessPlot) return;
-            if (type === 'regenerate' || isProcessing_Plot_ACU) return;
+            const collectIncrementalRecallAfterPlot = async (finalUserInput?: string) => {
+              if (params?._acu_plot_aborted === true) return;
+              try {
+                await collectIncrementalRecallBeforeGeneration_ACU({
+                  type,
+                  params,
+                  dryRun,
+                  userInput: finalUserInput !== undefined ? finalUserInput : lastUserTextForRecall,
+                });
+              } catch (error) {
+                logWarn_ACU('[表格快照缓存] GENERATION_AFTER_COMMANDS 发送前增量召回收集失败，继续原始生成:', error);
+              }
+            };
+
+            if (!shouldProcessSummaryVectorIndex && !shouldProcessPlot) {
+              await collectIncrementalRecallAfterPlot();
+              return;
+            }
+            if (!shouldProcessPlot) {
+              await collectIncrementalRecallAfterPlot();
+              return;
+            }
+            if (type === 'regenerate' || isProcessing_Plot_ACU) {
+              await collectIncrementalRecallAfterPlot();
+              return;
+            }
 
             // [去重] 若同一文本刚被 TavernHelper.generate 钩子处理过，跳过
             try {
@@ -497,7 +564,10 @@ export   function mainInitialize_ACU() {
             } catch (e) {}
 
             const chat = SillyTavern_API_ACU.chat;
-            if (!chat || chat.length === 0) return;
+            if (!chat || chat.length === 0) {
+              await collectIncrementalRecallAfterPlot();
+              return;
+            }
 
             // ── 策略1：已有用户消息 ──
             const lastMessageIndex = chat.length - 1;
@@ -531,25 +601,36 @@ export   function mainInitialize_ACU() {
                     // 恢复输入框
                     try { setSendTextareaValue_ACU(s1.restoreText || ''); } catch (e) {}
                   }
-                  break;
+                  consumeUserGenerationTrigger_ACU();
+                  return;
 
                 case 'planned':
                   // 写回 params 和消息对象
                   params.prompt = s1.finalMessage;
                   lastMessage.mes = s1.finalMessage;
+                  markPlotProcessedOutput_ACU(s1.finalMessage!);
+                  consumeUserGenerationTrigger_ACU();
                   SillyTavern_API_ACU.eventSource.emit(SillyTavern_API_ACU.eventTypes.MESSAGE_UPDATED, lastMessageIndex);
                   if (getSendTextareaValue_ACU() === s1.originalMessage) setSendTextareaValue_ACU('');
-                  break;
+                  await collectIncrementalRecallAfterPlot(s1.finalMessage);
+                  return;
+
                 // 'skipped' — 不做额外操作
+                default:
+                  consumeUserGenerationTrigger_ACU();
+                  await collectIncrementalRecallAfterPlot(String(lastMessage?.mes || lastUserTextForRecall));
+                  return;
               }
-              return; // 策略1匹配，不再执行策略2
             }
 
             // ── 策略2：输入框文本 ──
             // shouldProcessPlot 是本次 GENERATION_AFTER_COMMANDS 事件开始时捕获的授权。
             // 交火召回可能耗时超过 USER_SEND_TRIGGER_TTL_MS_ACU；这里不能再用 TTL 二次否决，
             // 否则会出现“交火已覆盖纪要索引，但剧情推进被跳过并直接正文生成”的断链。
-            if (!shouldProcessPlot && !isRecentUserSendIntent_ACU()) return;
+            if (!shouldProcessPlot && !isRecentUserSendIntent_ACU()) {
+              await collectIncrementalRecallAfterPlot();
+              return;
+            }
             const textInBox = getSendTextareaValue_ACU();
 
             // [重构] 调用 service 层策略2编排
@@ -571,16 +652,22 @@ export   function mainInitialize_ACU() {
               case 'planned':
                 setSendTextareaValue_ACU(s2.finalMessage!);
                 try { params.prompt = s2.finalMessage; } catch (e) {}
+                markPlotProcessedOutput_ACU(s2.finalMessage!);
+                await collectIncrementalRecallAfterPlot(s2.finalMessage);
+                break;
+
+              default:
+                await collectIncrementalRecallAfterPlot(String(textInBox || lastUserTextForRecall));
                 break;
             }
 
-            // 消费掉本次发送意图
-            generationGate_ACU.lastUserSendIntentAt = 0;
+            // 消费掉本次发送意图和消息触发门控，避免后续点击「提示词查看器」再次触发二次规划
+            consumeUserGenerationTrigger_ACU();
           });
         }
 
         // [动态上下文窗口] 在 GENERATION_AFTER_COMMANDS 末尾临时屏蔽超限旧楼层（仅内存态），
-        // 并在酒馆组装完提示词后立即恢复，确保界面 UI 不隐藏任何楼层。
+        // 并同步激活表格快照缓存的本轮 Prompt 注入门控。
         if (SillyTavern_API_ACU.eventTypes.GENERATION_AFTER_COMMANDS) {
           SillyTavern_API_ACU.eventSource.on(SillyTavern_API_ACU.eventTypes.GENERATION_AFTER_COMMANDS, (type: any, params: any, dryRun: any) => {
             try {
@@ -588,12 +675,16 @@ export   function mainInitialize_ACU() {
             } catch (error) {
               logWarn_ACU('[动态上下文窗口] 挂载提示词屏蔽失败:', error);
             }
+            try {
+              armTableSnapshotPromptPass_ACU({ type, params, dryRun });
+            } catch (error) {
+              logWarn_ACU('[表格快照缓存] 挂载 Prompt 注入门控失败:', error);
+            }
           });
         }
 
         const promptMaskDisarmEvents: Array<[string, string]> = [
           ['GENERATE_BEFORE_COMBINE_PROMPTS', 'generate_before_combine_prompts'],
-          ['CHAT_COMPLETION_PROMPT_READY', 'chat_completion_prompt_ready'],
           ['GENERATE_AFTER_DATA', 'generate_after_data'],
         ];
         promptMaskDisarmEvents.forEach(([eventKey, fallbackName]) => {
@@ -602,15 +693,41 @@ export   function mainInitialize_ACU() {
             SillyTavern_API_ACU.eventSource.on(eventName, () => {
               try {
                 disarmPromptOnlyDynamicContextWindowMask_ACU(fallbackName);
+                if (fallbackName === 'generate_after_data') {
+                  disarmTableSnapshotPromptPass_ACU(fallbackName);
+                }
               } catch (_) {}
             });
           }
         });
+
+        const chatCompletionPromptReadyEvent =
+          (SillyTavern_API_ACU?.eventTypes as any)?.CHAT_COMPLETION_PROMPT_READY || 'chat_completion_prompt_ready';
+        if (chatCompletionPromptReadyEvent && typeof SillyTavern_API_ACU?.eventSource?.on === 'function') {
+          const onChatCompletionPromptReady = (eventData: any) => {
+            try {
+              disarmPromptOnlyDynamicContextWindowMask_ACU('chat_completion_prompt_ready');
+            } catch (_) {}
+            try {
+              applyTableSnapshotToPromptMessages_ACU(eventData);
+            } catch (error) {
+              logWarn_ACU('[表格快照缓存] CHAT_COMPLETION_PROMPT_READY 注入失败，继续原始提示词:', error);
+            }
+          };
+          if (typeof SillyTavern_API_ACU.eventSource.makeLast === 'function') {
+            SillyTavern_API_ACU.eventSource.makeLast(chatCompletionPromptReadyEvent, onChatCompletionPromptReady);
+          } else {
+            SillyTavern_API_ACU.eventSource.on(chatCompletionPromptReadyEvent, onChatCompletionPromptReady);
+          }
+        }
         const chatModificationEvents = ['MESSAGE_DELETED', 'MESSAGE_SWIPED'] as const;
         chatModificationEvents.forEach(evName => {
             if (SillyTavern_API_ACU.eventTypes[evName as keyof typeof SillyTavern_API_ACU.eventTypes]) {
                 SillyTavern_API_ACU.eventSource.on(SillyTavern_API_ACU.eventTypes[evName as keyof typeof SillyTavern_API_ACU.eventTypes], async (data: any) => {
                     logDebug_ACU(`ACU ${evName} event detected. Triggering data reload and merge from chat history.`);
+                    try {
+                      await pruneTableSnapshotRecallsForChat_ACU();
+                    } catch (_) {}
                     scheduleChatMutationRefresh_ACU(evName === 'MESSAGE_DELETED' ? 'chat_modified_deleted' : 'chat_modified_swiped');
                 });
             }

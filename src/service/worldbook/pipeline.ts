@@ -71,6 +71,13 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
         logWarn_ACU('Update readable lorebook aborted: no data available.');
         return;
     }
+
+    // [表格快照缓存] 启用 Epoch 锁存快照与增量召回后，暂停 ACU 自身世界书条目实时写入（仅同步内存数据；外部导入仍照常写入）。
+    const vecCfg = (settings_ACU as any)?.vectorMemoryConfig;
+    if (!isImport && vecCfg?.dynamicContextWindowEnabled === true && vecCfg?.dynamicContextWindowTableSnapshotEnabled === true) {
+        logDebug_ACU('[Worldbook] Table snapshot cache mode active: skipped worldbook entry writes (memory table data synced).');
+        return;
+    }
     
     const { readableText, importantPersonsTable, summaryTable, outlineTable } = formatJsonToReadable_ACU(mergedData);
     const hasNonEmptyVisibleCell_ACU = (table: any) => {

@@ -4,12 +4,13 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-const { mockSettings, mockLoopState, mockIsProcessing, mockSetIsProcessing, mockFlightModeActive } = vi.hoisted(() => ({
+const { mockSettings, mockLoopState, mockIsProcessing, mockSetIsProcessing, mockFlightModeActive, mockIsPlotProcessedOutput } = vi.hoisted(() => ({
   mockSettings: { plotSettings: { enabled: true } } as any,
   mockLoopState: { isLooping: false, isRetrying: false, awaitingReply: false } as any,
   mockIsProcessing: false,
   mockSetIsProcessing: vi.fn(),
   mockFlightModeActive: vi.fn(() => false),
+  mockIsPlotProcessedOutput: vi.fn(() => false),
 }));
 
 vi.mock('../../../src/service/runtime/state-manager', () => ({
@@ -17,6 +18,7 @@ vi.mock('../../../src/service/runtime/state-manager', () => ({
   loopState_ACU: mockLoopState,
   get isProcessing_Plot_ACU() { return mockIsProcessing; },
   _set_isProcessing_Plot_ACU: mockSetIsProcessing,
+  isPlotProcessedOutput_ACU: (...args: any[]) => mockIsPlotProcessedOutput(...args),
 }));
 
 vi.mock('../../../src/service/plot/plot-logic', () => ({
@@ -56,6 +58,7 @@ beforeEach(() => {
   mockLoopState.isRetrying = false;
   mockLoopState.awaitingReply = false;
   mockFlightModeActive.mockReturnValue(false);
+  mockIsPlotProcessedOutput.mockReturnValue(false);
 });
 
 // ═══ shouldProcessTavernHelperHook_ACU ═══
@@ -219,5 +222,19 @@ describe('orchestrateAfterCommandsStrategy2_ACU', () => {
     const runPlanning = vi.fn().mockRejectedValue(new Error('失败'));
     const result = await orchestrateAfterCommandsStrategy2_ACU('继续', runPlanning);
     expect(result.action).toBe('skip');
+  });
+  it('近期已规划输出不会在 Strategy 1 / Strategy 2 / dryRun 中重复包裹', async () => {
+    expect(shouldProcessTavernHelperHook_ACU({ dryRun: true })).toBe(false);
+    expect(shouldProcessTavernHelperHook_ACU({ dry_run: true })).toBe(false);
+
+    mockIsPlotProcessedOutput.mockReturnValue(true);
+    const msg: any = { is_user: true, mes: '<本轮用户输入>\n继续\n</本轮用户输入>' };
+    expect(prepareStrategy1Context_ACU(msg)).toBeNull();
+    expect(msg._plot_processed).toBe(true);
+
+    const runPlanning = vi.fn();
+    const s2 = await orchestrateAfterCommandsStrategy2_ACU(msg.mes, runPlanning);
+    expect(s2.action).toBe('skip');
+    expect(runPlanning).not.toHaveBeenCalled();
   });
 });

@@ -583,6 +583,10 @@ export   function loadSettings_ACU() {
                   vectorConfig.dynamicContextWindowEnabled = (defaultVectorMemoryConfig_ACU as any).dynamicContextWindowEnabled === true;
                   shouldPersistSettingsAfterLoad_ACU = true;
               }
+              if (typeof vectorConfig.dynamicContextWindowTableSnapshotEnabled !== 'boolean') {
+                  vectorConfig.dynamicContextWindowTableSnapshotEnabled = (defaultVectorMemoryConfig_ACU as any).dynamicContextWindowTableSnapshotEnabled === true;
+                  shouldPersistSettingsAfterLoad_ACU = true;
+              }
               fillMissing_ACU('dynamicContextWindowMaxAiRounds', (defaultVectorMemoryConfig_ACU as any).dynamicContextWindowMaxAiRounds ?? 15);
               fillMissing_ACU('dynamicContextWindowKeepAiRounds', (defaultVectorMemoryConfig_ACU as any).dynamicContextWindowKeepAiRounds ?? 5);
               fillMissing_ACU('dynamicContextWindowIdleShrinkMinutes', (defaultVectorMemoryConfig_ACU as any).dynamicContextWindowIdleShrinkMinutes ?? 120);

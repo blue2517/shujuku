@@ -17,7 +17,7 @@ import {
     isWorldbookApiAvailable_ACU,
     setLorebookEntries_ACU,
 } from '../worldbook/worldbook-service';
-import { getEffectiveSummaryVectorIndexConfig_ACU, validateSummaryVectorIndexConfig_ACU } from './vector-memory-config';
+import { getEffectiveSummaryVectorIndexConfig_ACU, isTableSnapshotCacheModeActive_ACU, validateSummaryVectorIndexConfig_ACU } from './vector-memory-config';
 import {
     getLatestSummaryVectorIndexSnapshotState_ACU,
 } from './summary-vector-index-state-service';
@@ -1049,8 +1049,12 @@ export async function processSummaryVectorIndexBeforeGeneration_ACU(
 
     const selectedIndexCodes = selected.map((item) => item.row.indexCode).filter(Boolean);
     if (!dryRun) {
-        const content = buildSummaryIndexOverwriteContent_ACU(selected);
-        await upsertOriginalSummaryIndexEntry_ACU(content);
+        if (!isTableSnapshotCacheModeActive_ACU()) {
+            const content = buildSummaryIndexOverwriteContent_ACU(selected);
+            await upsertOriginalSummaryIndexEntry_ACU(content);
+        } else {
+            logDebug_ACU('[交火模式纪要索引] 表格快照缓存模式已启用，跳过覆盖世界书纪要索引条目，仅更新召回快照。');
+        }
         setLatestSummaryVectorRecallSnapshot_ACU({
             chatKey: recallScopeMeta.chatKey,
             isolationKey: recallScopeMeta.isolationKey,
@@ -1059,7 +1063,7 @@ export async function processSummaryVectorIndexBeforeGeneration_ACU(
             updatedAt: Date.now(),
         });
         logDebug_ACU(
-            `[交火模式纪要索引] 已覆盖原概要索引条目：${selected.length} 条（已固定排除最新 ${recentExcludedRows.length} 条，排序选取 ${selected.length} 条），关键词 ${keywords.length} 个，输出顺序按纪要表原 rowOrder。`,
+            `[交火模式纪要索引] 已处理召回结果：${selected.length} 条（已固定排除最新 ${recentExcludedRows.length} 条，排序选取 ${selected.length} 条），关键词 ${keywords.length} 个，输出顺序按纪要表原 rowOrder。`,
         );
     }
     return recordAndReturn(

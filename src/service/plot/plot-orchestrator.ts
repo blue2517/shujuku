@@ -6,7 +6,7 @@
  * 不负责：写回消息、清空输入框、停止生成等 UI 操作。
  */
 
-import { isProcessing_Plot_ACU, settings_ACU, _set_isProcessing_Plot_ACU } from '../runtime/state-manager';
+import { isPlotProcessedOutput_ACU, isProcessing_Plot_ACU, settings_ACU, _set_isProcessing_Plot_ACU } from '../runtime/state-manager';
 import { markPlotIntercept_ACU } from '../plot/plot-logic';
 import { logDebug_ACU, logError_ACU, hashUserInput_ACU } from '../../shared/utils';
 import { isFlightModeActive_ACU } from '../flight-mode/flight-mode-state';
@@ -39,7 +39,7 @@ export interface PlotOrchestrationResult {
  * 纯业务逻辑
  */
 export function shouldProcessTavernHelperHook_ACU(options: any): boolean {
-    if (!settings_ACU.plotSettings.enabled || isFlightModeActive_ACU() || isProcessing_Plot_ACU || options.should_stream) {
+    if (!settings_ACU.plotSettings.enabled || isFlightModeActive_ACU() || isProcessing_Plot_ACU || options.should_stream || options?.dryRun || options?.dry_run) {
         return false;
     }
     return true;
@@ -88,6 +88,10 @@ export function prepareStrategy1Context_ACU(lastMessage: any): {
 
     const messageToProcess = lastMessage.mes;
     if (!messageToProcess || !messageToProcess.trim()) {
+        return null;
+    }
+    if (isPlotProcessedOutput_ACU(messageToProcess)) {
+        lastMessage._plot_processed = true;
         return null;
     }
 
@@ -304,6 +308,10 @@ export async function orchestrateAfterCommandsStrategy2_ACU(
     }
 
     const originalInputText = String(textInBox);
+    if (isPlotProcessedOutput_ACU(originalInputText)) {
+        logDebug_ACU('[剧情推进] Strategy 2 检测到输入框内容为近期已规划输出，跳过重复注入。');
+        return { action: 'skip' };
+    }
 
     _set_isProcessing_Plot_ACU(true);
     try {

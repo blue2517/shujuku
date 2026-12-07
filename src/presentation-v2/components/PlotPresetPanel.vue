@@ -137,6 +137,30 @@
           />
         </AcuFormRow>
 
+        <AcuFormRow
+          label="表格锁存快照与增量召回（旁路世界书）"
+          hint="开启后暂停 ACU 世界书实时写入，改在提示词组装阶段注入「Epoch 锁存快照（可放 <!-- acu_cache_snapshot --> 锚点，默认首条对话前）+ 按楼层固定增量召回（<!-- acu_recall_start/end -->）」，配合通用防截断脚本可将每轮尾部变更压至极小。"
+        >
+          <AcuToggle
+            :model-value="dynamicWindow.tableSnapshotEnabled.value"
+            :disabled="!dynamicWindow.enabled.value"
+            label="启用表格锁存快照与增量召回（旁路世界书）"
+            data-acu-plot-field="dynamicContextWindowTableSnapshotEnabled"
+            @update:model-value="onToggleTableSnapshot($event)"
+          />
+          <p
+            v-if="dynamicWindow.snapshotStats.value.active"
+            class="acu-plot-preset-panel__dynamic-preview"
+            data-acu-plot-status="tableSnapshotCache"
+          >
+            {{
+              dynamicWindow.snapshotStats.value.initialized
+                ? `快照已锁存（锚点第 ${dynamicWindow.snapshotStats.value.anchorPromptStartIndex} 层，含 ${dynamicWindow.snapshotStats.value.snapshotIncludedRowCount} 条拆分/常驻行，当前区间增量召回 ${dynamicWindow.snapshotStats.value.floorRecallCount} 层）`
+                : '快照模式已激活，将在下次生成前自动生成 Epoch 锁存快照（ACU 世界书已旁路）。'
+            }}
+          </p>
+        </AcuFormRow>
+
         <div class="acu-plot-preset-panel__dynamic-window-params">
           <AcuFormRow label="触发上限 N（AI 轮数）">
             <AcuInput
@@ -368,6 +392,11 @@ async function onImportFile(file: File): Promise<void> {
 
 async function onToggleDynamicWindow(val: boolean): Promise<void> {
   await dynamicWindow.setEnabled(val);
+  recentExclude.refresh();
+}
+
+async function onToggleTableSnapshot(val: boolean): Promise<void> {
+  await dynamicWindow.setTableSnapshotEnabled(val);
   recentExclude.refresh();
 }
 

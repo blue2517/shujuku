@@ -60,6 +60,7 @@ export let tempPlotToSave_ACU: any = null;
 export let pendingFinalGenerationGreenlights_ACU: any[] = [];
 
 export const USER_SEND_TRIGGER_TTL_MS_ACU = 12000;
+export const PLOT_PROCESSED_OUTPUT_TTL_MS_ACU = 15000;
 export const GENERATION_CONTEXT_TTL_MS_ACU = 60000;
 
 export interface GenerationContext_ACU {
@@ -75,6 +76,8 @@ export const generationGate_ACU = {
   lastUserMessageText: '',
   lastUserMessageAt: 0,
   lastUserSendIntentAt: 0,
+  lastPlotProcessedText: '',
+  lastPlotProcessedAt: 0,
   // 保留给旧调用方和诊断；自动填表不能再仅依赖这个可被其他插件覆写的单槽。
   lastGeneration: null as GenerationContext_ACU | null,
   generationSeq: 0,
@@ -90,13 +93,45 @@ export function isRecentUserSendIntent_ACU() {
   return (Date.now() - generationGate_ACU.lastUserSendIntentAt) <= USER_SEND_TRIGGER_TTL_MS_ACU;
 }
 
+export function consumeUserGenerationTrigger_ACU() {
+  generationGate_ACU.lastUserSendIntentAt = 0;
+  generationGate_ACU.lastUserMessageAt = 0;
+  generationGate_ACU.lastUserMessageId = null;
+}
+
+export function markPlotProcessedOutput_ACU(text: string) {
+  const normalized = String(text || '').trim();
+  if (!normalized) return;
+  generationGate_ACU.lastPlotProcessedText = normalized;
+  generationGate_ACU.lastPlotProcessedAt = Date.now();
+}
+
+export function isPlotProcessedOutput_ACU(text: string): boolean {
+  const normalized = String(text || '').trim();
+  if (!normalized || !generationGate_ACU.lastPlotProcessedText || !generationGate_ACU.lastPlotProcessedAt) {
+    return false;
+  }
+  if ((Date.now() - generationGate_ACU.lastPlotProcessedAt) > PLOT_PROCESSED_OUTPUT_TTL_MS_ACU) {
+    return false;
+  }
+  return normalized === generationGate_ACU.lastPlotProcessedText;
+}
+
 export function recordLastUserSend_ACU(messageId: any) {
   try {
     const chat = getChatArray_ACU();
     const msg = (chat && typeof messageId === 'number') ? chat[messageId] : null;
     if (!msg || !msg.is_user) return;
+    const msgText = String(msg.mes || '');
+    if (isPlotProcessedOutput_ACU(msgText)) {
+      msg._plot_processed = true;
+      generationGate_ACU.lastUserMessageId = null;
+      generationGate_ACU.lastUserMessageText = msgText;
+      generationGate_ACU.lastUserMessageAt = 0;
+      return;
+    }
     generationGate_ACU.lastUserMessageId = messageId;
-    generationGate_ACU.lastUserMessageText = String(msg.mes || '');
+    generationGate_ACU.lastUserMessageText = msgText;
     generationGate_ACU.lastUserMessageAt = Date.now();
   } catch (e) {
     // ignore

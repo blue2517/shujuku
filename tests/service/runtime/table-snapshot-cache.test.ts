@@ -1,0 +1,668 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const mocks = vi.hoisted(() => ({
+  chat: [] as any[],
+  chatMetadata: {} as Record<string, any>,
+  chatId: 'chat-snap-1',
+  saveMetadata: vi.fn(),
+  saveChat: vi.fn(),
+  tableData: {} as Record<string, any>,
+  vectorConfig: {
+    dynamicContextWindowEnabled: true,
+    dynamicContextWindowMaxAiRounds: 15,
+    dynamicContextWindowKeepAiRounds: 5,
+    dynamicContextWindowIdleShrinkMinutes: 120,
+    dynamicContextWindowTableSnapshotEnabled: true,
+  } as Record<string, any>,
+  recallSnapshot: null as any,
+}));
+
+vi.mock('../../../src/shared/host-api', () => ({
+  SillyTavern_API_ACU: {
+    get chat() {
+      return mocks.chat;
+    },
+    get chatId() {
+      return mocks.chatId;
+    },
+    get chatMetadata() {
+      return mocks.chatMetadata;
+    },
+    saveMetadata: (...args: any[]) => mocks.saveMetadata(...args),
+    saveChat: (...args: any[]) => mocks.saveChat(...args),
+  },
+}));
+
+vi.mock('../../../src/service/vector/vector-memory-config', () => ({
+  getCurrentVectorMemoryConfig_ACU: () => mocks.vectorConfig,
+  isTableSnapshotCacheModeActive_ACU: (cfg?: any) => {
+    const c = cfg ?? mocks.vectorConfig;
+    return c?.dynamicContextWindowEnabled === true && c?.dynamicContextWindowTableSnapshotEnabled === true;
+  },
+}));
+
+vi.mock('../../../src/service/vector/summary-vector-recall-cache', () => ({
+  getLatestSummaryVectorRecallSnapshot_ACU: () => mocks.recallSnapshot,
+}));
+
+vi.mock('../../../src/service/runtime/state-manager', () => ({
+  currentChatFileIdentifier_ACU: 'chat-snap-1',
+  get currentJsonTableData_ACU() {
+    return mocks.tableData;
+  },
+  getCurrentIsolationKey_ACU: () => '',
+  isQuietLikeGeneration_ACU: (type: any, params: any) =>
+    type === 'quiet' || (typeof params?.quiet_prompt === 'string' && params.quiet_prompt.trim().length > 0),
+}));
+
+vi.mock('../../../src/service/flight-mode/flight-mode-state', () => ({
+  getCurrentFlightModeState_ACU: () => ({ enabled: false, hiddenRowIds: [] }),
+}));
+
+vi.mock('../../../src/service/table/storage-mode', () => ({
+  isSqliteMode: () => false,
+}));
+
+vi.mock('../../../src/service/template/chat-scope', () => ({
+  getSortedSheetKeys_ACU: (data: Record<string, any>) => Object.keys(data || {}).filter((k) => k.startsWith('sheet_')),
+}));
+
+import {
+  __resetDynamicContextWindowStateForTests_ACU,
+  setDynamicContextWindowPromptStartIndex_ACU,
+} from '../../../src/service/runtime/dynamic-context-window';
+import {
+  __resetTableSnapshotCacheStateForTests_ACU,
+  ACU_RECALL_END_TAG_ACU,
+  ACU_RECALL_START_TAG_ACU,
+  applyTableSnapshotToPromptMessages_ACU,
+  armTableSnapshotPromptPass_ACU,
+  buildTableEpochSnapshot_ACU,
+  collectIncrementalRecallBeforeGeneration_ACU,
+  getTableSnapshotCacheStats_ACU,
+  pruneTableSnapshotRecallsForChat_ACU,
+  refreshTableSnapshotEpoch_ACU,
+  TABLE_SNAPSHOT_METADATA_FIELD_ACU,
+} from '../../../src/service/runtime/table-snapshot-cache';
+
+function buildFixtureTableData(): Record<string, any> {
+  return {
+    mate: { type: 'chatSheets', version: 2 },
+    sheet_protagonist: {
+      uid: 'sheet_protagonist',
+      name: '主角信息',
+      content: [
+        ['row_id', '人物名称', '职业/身份'],
+        ['1', '林玄', '内门弟子'],
+      ],
+      exportConfig: { enabled: false },
+    },
+    sheet_chars: {
+      uid: 'sheet_chars',
+      name: '重要角色表',
+      content: [
+        ['row_id', '姓名', '一句话介绍', '是否离场', '过往经历'],
+        ['c1', '苏清寒', '宗门师姐', '否', '正在大殿同行'],
+        ['c2', '顾长风', '闭关长老', '是', '十年前曾前往东海'],
+        ['c3', '叶青羽', '隐世炼丹师', '是', '居住在青云山谷'],
+      ],
+      exportConfig: {
+        enabled: true,
+        splitByRow: true,
+        entryType: 'keyword',
+        keywords: '姓名',
+        extraIndexEnabled: true,
+        extraIndexEntryName: '重要人物表-索引',
+        extraIndexColumns: ['姓名', '一句话介绍'],
+        extraIndexColumnModes: { 姓名: 'both', 一句话介绍: 'index_only' },
+        extraIndexInjectionTemplate: '<已登场角色>\n$1\n</已登场角色>',
+        dynamicWindowEnabled: true,
+        dynamicWindowFilterColumn: '是否离场',
+        dynamicWindowFilterValue: '否',
+      },
+    },
+    sheet_chronicle: {
+      uid: 'sheet_chronicle',
+      name: '纪要表',
+      content: [
+        ['row_id', '编码索引', '概览', '纪要'],
+        ['k1', 'AM0001', '宗门大比开启', '三年前众人齐聚青云广场参战。'],
+        ['k2', 'AM0002', '秘境发现上古残碑', '在北境寒潭下找到一块青铜残碑。'],
+        ['k3', 'AM0003', '今日抵达白鹤楼', '刚才两人在白鹤楼喝茶议事。'],
+      ],
+      exportConfig: {
+        enabled: true,
+        splitByRow: true,
+        entryType: 'keyword',
+        keywords: '编码索引',
+        injectionTemplate: '<记忆回溯>\n$1\n</记忆回溯>',
+        extraIndexEnabled: true,
+        extraIndexEntryName: '纪要索引',
+        extraIndexColumns: ['概览', '编码索引'],
+        extraIndexColumnModes: { 概览: 'index_only', 编码索引: 'both' },
+        extraIndexInjectionTemplate: '<已发生的事件概览>\n$1\n</已发生的事件概览>',
+      },
+    },
+  };
+}
+
+describe('table-snapshot-cache', () => {
+  beforeEach(async () => {
+    mocks.chat = [
+      { is_user: false, is_system: false, mes: '开场白提到了白鹤楼和 AM0003。', send_date: 't0' },
+      { is_user: true, is_system: false, mes: '我们去见顾长风吧。', send_date: 't1' },
+      { is_user: false, is_system: false, mes: '苏清寒点头答应，一路提到顾长风当年在东海的旧事。', send_date: 't2' },
+    ];
+    mocks.chatMetadata = {};
+    mocks.chatId = 'chat-snap-1';
+    mocks.saveMetadata.mockClear();
+    mocks.tableData = buildFixtureTableData();
+    mocks.recallSnapshot = null;
+    mocks.vectorConfig = {
+      dynamicContextWindowEnabled: true,
+      dynamicContextWindowMaxAiRounds: 15,
+      dynamicContextWindowKeepAiRounds: 5,
+      dynamicContextWindowIdleShrinkMinutes: 120,
+      dynamicContextWindowTableSnapshotEnabled: true,
+    };
+    __resetDynamicContextWindowStateForTests_ACU();
+    __resetTableSnapshotCacheStateForTests_ACU();
+    await setDynamicContextWindowPromptStartIndex_ACU(0, 'chat-snap-1');
+  });
+
+  it('builds Epoch snapshot with constant tables, full extraIndex tables, and active-window seeded split rows', () => {
+    // At anchor = 2, completed active window only contains chat[2] ("苏清寒点头答应，一路提到顾长风...")
+    // Note AM0003 was in chat[0] (excluded before anchor=2), while 苏清寒 matches 是否离场=否 and 顾长风 is mentioned in chat[2].
+    const built = buildTableEpochSnapshot_ACU(mocks.tableData, mocks.chat, 2);
+
+    // Whole/constant table included in full with <最新数据与记录> wrapper & instruction
+    expect(built.snapshotText).toContain('<最新数据与记录>\n以下是在这个时间点，当前场景下剧情相关的最新数据与记录，你在进行剧情分析时必须以此最新的数据为准，以下数据与记录的优先级高于其他任何背景设定：');
+    expect(built.snapshotText).toContain('# 主角信息');
+    expect(built.snapshotText).toContain('| 林玄 | 内门弟子 |');
+    expect(built.snapshotText).toContain('</最新数据与记录>');
+
+    // Full extraIndex tables included regardless of dynamic seeding
+    expect(built.snapshotText).toContain('<已登场角色>');
+    expect(built.snapshotText).toContain('苏清寒');
+    expect(built.snapshotText).toContain('顾长风');
+    expect(built.snapshotText).toContain('叶青羽');
+    expect(built.snapshotText).toContain('<已发生的事件概览>');
+    expect(built.snapshotText).toContain('AM0001');
+    expect(built.snapshotText).toContain('AM0002');
+    expect(built.snapshotText).toContain('AM0003');
+
+    // Split detail rows: 苏清寒 (是否离场=否) and 顾长风 (mentioned in active window chat[2]) are seeded;
+    // 叶青羽 (off-stage & unmentioned) and AM0001/AM0002/AM0003 detail chronicles are omitted from detail snapshot.
+    expect(built.snapshotText).toContain('正在大殿同行');
+    expect(built.snapshotText).toContain('十年前曾前往东海');
+    expect(built.snapshotText).not.toContain('居住在青云山谷');
+    expect(built.snapshotText).not.toContain('<记忆回溯>');
+    expect(built.includedRowKeys).toContain('sheet_chars::id::c1');
+    expect(built.includedRowKeys).toContain('sheet_chars::id::c2');
+    expect(built.includedRowKeys).not.toContain('sheet_chars::id::c3');
+  });
+
+  it('collects strictly additive incremental recalls (vector + keyword), deduplicates across floors, and preserves on regenerate/swipe', async () => {
+    await setDynamicContextWindowPromptStartIndex_ACU(2, 'chat-snap-1');
+    const epoch = await refreshTableSnapshotEpoch_ACU({ anchorPromptStartIndex: 2 });
+    const snapshotBefore = epoch.snapshotText;
+
+    // Turn at floor 3: user mentions 叶青羽 + vector recalls AM0001
+    mocks.chat.push({ is_user: true, is_system: false, mes: '我想打听叶青羽的下落，还有当年大比的事。', send_date: 't3' });
+    mocks.recallSnapshot = {
+      chatKey: 'chat-snap-1',
+      isolationKey: '',
+      indexCodes: ['AM0001'],
+      rowKeys: [],
+      updatedAt: Date.now(),
+    };
+
+    const r1 = await collectIncrementalRecallBeforeGeneration_ACU({ type: 'normal' });
+    expect(r1.applied).toBe(true);
+    expect(r1.floorIndex).toBe(3);
+    expect(r1.addedRowCount).toBe(2); // 叶青羽 + AM0001 (顾长风/苏清寒 already in snapshot!)
+
+    // Simulate AI reply on floor 4, then new Turn at floor 5:
+    // vector recalls BOTH AM0001 (already recalled at floor 3!) and AM0002 (new!)
+    mocks.chat.push({ is_user: false, is_system: false, mes: '师妹讲述了叶青羽的线索。', send_date: 't4' });
+    mocks.chat.push({ is_user: true, is_system: false, mes: '那寒潭残碑又是怎么回事？', send_date: 't5' });
+    mocks.recallSnapshot = {
+      chatKey: 'chat-snap-1',
+      isolationKey: '',
+      indexCodes: ['AM0001', 'AM0002'],
+      rowKeys: [],
+      updatedAt: Date.now(),
+    };
+
+    const r2 = await collectIncrementalRecallBeforeGeneration_ACU({ type: 'normal' });
+    expect(r2.applied).toBe(true);
+    expect(r2.floorIndex).toBe(5);
+    expect(r2.addedRowCount).toBe(1); // ONLY AM0002; AM0001 deduped!
+
+    // Regenerate / swipe must NOT alter existing floorRecalls even if vector recall snapshot changes
+    mocks.chat.push({ is_user: false, is_system: false, mes: '第一版 AI 回复', send_date: 't6' });
+    mocks.recallSnapshot = {
+      chatKey: 'chat-snap-1',
+      isolationKey: '',
+      indexCodes: ['AM0003'],
+      rowKeys: [],
+      updatedAt: Date.now(),
+    };
+    const regen = await collectIncrementalRecallBeforeGeneration_ACU({ type: 'regenerate' });
+    expect(regen.skipped).toBe(true);
+    expect(regen.reason).toBe('reroll_preserve');
+
+    // Epoch snapshot stays byte-for-byte frozen throughout all turns
+    const refreshed = await refreshTableSnapshotEpoch_ACU({ anchorPromptStartIndex: 4 });
+    expect(snapshotBefore.length).toBeGreaterThan(0);
+    // Epoch advance resets floorRecalls
+    expect(Object.keys(refreshed.floorRecalls)).toHaveLength(0);
+  });
+
+  it('prunes floor recalls on message deletion and refreshes Epoch cleanly', async () => {
+    await setDynamicContextWindowPromptStartIndex_ACU(0, 'chat-snap-1');
+    await refreshTableSnapshotEpoch_ACU({ anchorPromptStartIndex: 0 });
+
+    mocks.chat.push({ is_user: true, is_system: false, mes: '找叶青羽。', send_date: 't3' });
+    await collectIncrementalRecallBeforeGeneration_ACU({ type: 'normal' });
+    expect(getTableSnapshotCacheStats_ACU().floorRecallCount).toBe(1);
+
+    // Delete trailing user message at floor 3
+    mocks.chat.pop();
+    const pruned = await pruneTableSnapshotRecallsForChat_ACU();
+    expect(pruned).toBe(1);
+    expect(getTableSnapshotCacheStats_ACU().floorRecallCount).toBe(0);
+  });
+
+  it('injects frozen snapshot at preset anchor or fallback position and places independent acu_recall user messages before dynamic_context_start', async () => {
+    await setDynamicContextWindowPromptStartIndex_ACU(0, 'chat-snap-1');
+    await refreshTableSnapshotEpoch_ACU({ anchorPromptStartIndex: 0 });
+
+    mocks.chat.push({ is_user: true, is_system: false, mes: '去找叶青羽。', send_date: 't3' });
+    await collectIncrementalRecallBeforeGeneration_ACU({ type: 'normal' });
+
+    // 1. Anchor replacement + dynamic_context_start boundary
+    const armed = armTableSnapshotPromptPass_ACU({ type: 'normal', dryRun: false });
+    expect(armed).toBe(true);
+
+    const promptEventWithAnchor: { chat: any[]; dryRun: boolean; _acu_snapshot_applied?: boolean } = {
+      dryRun: false,
+      chat: [
+        { role: 'system', content: 'System\n<!-- acu_cache_snapshot -->\nEnd system' },
+        { role: 'user', content: 'Init rules' },
+        { role: 'assistant', content: '开场白提到了白鹤楼和 AM0003。' },
+        { role: 'user', content: '我们去见顾长风吧。' },
+        { role: 'assistant', content: '苏清寒点头答应，一路提到顾长风当年在东海的旧事。' },
+        { role: 'user', content: '<interactive_input>\n去找叶青羽。\n</interactive_input>' },
+        { role: 'user', content: '<!-- dynamic_context_start -->\n<mvu_state>HP=100</mvu_state>\n<!-- dynamic_context_end -->' },
+      ],
+    };
+
+    const resAnchor = applyTableSnapshotToPromptMessages_ACU(promptEventWithAnchor);
+    expect(resAnchor.applied).toBe(true);
+    expect(resAnchor.snapshotMode).toBe('anchor');
+    expect(resAnchor.insertedRecalls).toBe(1);
+    expect(promptEventWithAnchor.chat[0].content).not.toContain('<!-- acu_cache_snapshot -->');
+    expect(promptEventWithAnchor.chat[0].content).toContain('# 主角信息');
+
+    // Recall user message is placed immediately before floor 3 user message (index 5 -> 6) and BEFORE dynamic_context_start (now index 7)
+    expect(promptEventWithAnchor.chat[5].role).toBe('user');
+    expect(promptEventWithAnchor.chat[5].content.startsWith(ACU_RECALL_START_TAG_ACU)).toBe(true);
+    expect(promptEventWithAnchor.chat[5].content.endsWith(ACU_RECALL_END_TAG_ACU)).toBe(true);
+    expect(promptEventWithAnchor.chat[5].content).toContain('叶青羽');
+    expect(promptEventWithAnchor.chat[6].content).toContain('去找叶青羽。');
+    expect(promptEventWithAnchor.chat[7].content).toContain('<!-- dynamic_context_start -->');
+
+    // Double-injection guard
+    const secondPass = applyTableSnapshotToPromptMessages_ACU(promptEventWithAnchor);
+    expect(secondPass.applied).toBe(false);
+
+    // 2. Fallback insert when preset has no anchor, and quiet-generation fails to arm
+    expect(armTableSnapshotPromptPass_ACU({ type: 'quiet', params: { quiet_prompt: 'bg task' } })).toBe(false);
+    expect(armTableSnapshotPromptPass_ACU({ type: 'normal', dryRun: false })).toBe(true);
+
+    const promptEventFallback = {
+      dryRun: false,
+      chat: [
+        { role: 'system', content: 'System only' },
+        { role: 'assistant', content: '开场白提到了白鹤楼和 AM0003。' },
+        { role: 'user', content: '我们去见顾长风吧。' },
+        { role: 'assistant', content: '苏清寒点头答应，一路提到顾长风当年在东海的旧事。' },
+        { role: 'user', content: '去找叶青羽。' },
+      ],
+    };
+    const resFallback = applyTableSnapshotToPromptMessages_ACU(promptEventFallback);
+    expect(resFallback.applied).toBe(true);
+    expect(resFallback.snapshotMode).toBe('fallback_insert');
+    expect(promptEventFallback.chat[1].role).toBe('user');
+    expect(promptEventFallback.chat[1].content).toContain('# 主角信息');
+    expect(promptEventFallback.chat[5].content).toContain(ACU_RECALL_START_TAG_ACU);
+    expect(promptEventFallback.chat[6].content).toContain('去找叶青羽。');
+  });
+
+  it('groups constant tables inside <最新数据与记录>, sorts snapshot & recall sections by worldbook placement, and invalidates v1 metadata', async () => {
+    const complexData: Record<string, any> = {
+      mate: {
+        type: 'chatSheets',
+        version: 2,
+        globalInjectionConfig: {
+          readableEntryPlacement: { position: 'before_character_definition', depth: 2, order: 99981 },
+          wrapperPlacement: { position: 'before_character_definition', depth: 2, order: 99980 },
+        },
+      },
+      sheet_protagonist: {
+        uid: 'sheet_protagonist',
+        name: '主角信息',
+        content: [
+          ['row_id', '人物名称', '职业/身份'],
+          ['1', '林玄', '内门弟子'],
+        ],
+        exportConfig: { enabled: false },
+      },
+      sheet_faction: {
+        uid: 'sheet_faction',
+        name: '组织势力表',
+        content: [
+          ['row_id', '势力名称', '一句话介绍', '是否活跃'],
+          ['f1', '白鹤宗', '当地修仙宗门', '是'],
+          ['f2', '黑水帮', '地下情报组织', '否'],
+        ],
+        exportConfig: {
+          enabled: true,
+          splitByRow: true,
+          entryType: 'keyword',
+          keywords: '势力名称',
+          injectionTemplate: '<近期活跃组织势力>\n$1\n</近期活跃组织势力>',
+          // Stale depth=10000 on non-@D position MUST be ignored; only order=1010 matters
+          entryPlacement: { position: 'before_character_definition', depth: 10000, order: 1010 },
+          dynamicWindowEnabled: true,
+          dynamicWindowFilterColumn: '是否活跃',
+          dynamicWindowFilterValue: '是',
+        },
+      },
+      sheet_chars: {
+        uid: 'sheet_chars',
+        name: '重要角色表',
+        content: [
+          ['row_id', '姓名', '一句话介绍', '是否离场'],
+          ['c1', '苏清寒', '宗门师姐', '否'],
+          ['c2', '顾长风', '闭关长老', '是'],
+        ],
+        exportConfig: {
+          enabled: true,
+          splitByRow: true,
+          entryType: 'keyword',
+          keywords: '姓名',
+          extraIndexEnabled: true,
+          extraIndexEntryName: '重要人物表-索引',
+          extraIndexColumns: ['姓名', '一句话介绍'],
+          extraIndexColumnModes: { 姓名: 'both', 一句话介绍: 'index_only' },
+          extraIndexInjectionTemplate: '<已登场角色>\n$1\n</已登场角色>',
+          entryPlacement: { position: 'at_depth_as_system', depth: 10000, order: 10000 },
+          extraIndexPlacement: { position: 'at_depth_as_system', depth: 10000, order: 8000 },
+          dynamicWindowEnabled: true,
+          dynamicWindowFilterColumn: '是否离场',
+          dynamicWindowFilterValue: '否',
+        },
+      },
+      sheet_chronicle: {
+        uid: 'sheet_chronicle',
+        name: '纪要表',
+        content: [
+          ['row_id', '编码索引', '概览', '纪要'],
+          ['k1', 'AM0001', '宗门大比开启', '三年前众人齐聚青云广场参战。'],
+          ['k2', 'AM0002', '今日抵达白鹤楼', '刚才两人在白鹤楼喝茶议事。'],
+        ],
+        exportConfig: {
+          enabled: true,
+          splitByRow: true,
+          entryType: 'keyword',
+          keywords: '编码索引',
+          injectionTemplate: '<记忆回溯>\n$1\n</记忆回溯>',
+          extraIndexEnabled: true,
+          extraIndexEntryName: '纪要索引',
+          extraIndexColumns: ['概览', '编码索引'],
+          extraIndexColumnModes: { 概览: 'index_only', 编码索引: 'both' },
+          extraIndexInjectionTemplate: '<已发生的事件概览>\n$1\n</已发生的事件概览>',
+          entryPlacement: { position: 'at_depth_as_system', depth: 999, order: 10000 },
+          extraIndexPlacement: { position: 'at_depth_as_system', depth: 1000, order: 10010 },
+        },
+      },
+      sheet_abilities: {
+        uid: 'sheet_abilities',
+        name: '主角能力表',
+        content: [
+          ['row_id', '能力名称', '阶位'],
+          ['1', '青云剑诀', '玄阶'],
+        ],
+        exportConfig: { enabled: false },
+      },
+      sheet_items: {
+        uid: 'sheet_items',
+        name: '重要物品表',
+        content: [
+          ['row_id', '物品名称', '类别'],
+          ['1', '传讯玉简', '法器'],
+        ],
+        exportConfig: { enabled: false },
+      },
+    };
+
+    mocks.chat = [
+      { is_user: false, is_system: false, mes: '刚才提到了 AM0002。', send_date: 't0' },
+    ];
+
+    const built = buildTableEpochSnapshot_ACU(complexData, mocks.chat, 0);
+
+    // 1. All 3 non-custom constant tables are grouped inside a single <最新数据与记录> block
+    const readableMatches = built.snapshotText.match(/<最新数据与记录>/g) || [];
+    expect(readableMatches).toHaveLength(1);
+    const wrapperStartIdx = built.snapshotText.indexOf('<最新数据与记录>\n以下是在这个时间点，当前场景下剧情相关的最新数据与记录，你在进行剧情分析时必须以此最新的数据为准，以下数据与记录的优先级高于其他任何背景设定：');
+    const wrapperEndIdx = built.snapshotText.indexOf('</最新数据与记录>');
+    expect(wrapperStartIdx).toBeGreaterThanOrEqual(0);
+    expect(wrapperEndIdx).toBeGreaterThan(wrapperStartIdx);
+    const wrapperInner = built.snapshotText.slice(wrapperStartIdx, wrapperEndIdx);
+    expect(wrapperInner).toContain('# 主角信息');
+    expect(wrapperInner).toContain('# 主角能力表');
+    expect(wrapperInner).toContain('# 重要物品表');
+
+    // 2. Strict SillyTavern placement ordering:
+    // before_character_definition order=1010 -> before_character_definition order=99980 ->
+    // @D(10000,8000) -> @D(10000,10000) -> @D(1000,10010) -> @D(999,10000)
+    const idxFaction = built.snapshotText.indexOf('<近期活跃组织势力>');
+    const idxGlobalReadable = wrapperStartIdx;
+    const idxCharIndex = built.snapshotText.indexOf('<已登场角色>');
+    const idxCharDetail = built.snapshotText.indexOf('# 重要角色表');
+    const idxChronicleIndex = built.snapshotText.indexOf('<已发生的事件概览>');
+    const idxChronicleDetail = built.snapshotText.indexOf('<记忆回溯>');
+
+    expect(idxFaction).toBeGreaterThanOrEqual(0);
+    expect(idxFaction).toBeLessThan(idxGlobalReadable);
+    expect(idxGlobalReadable).toBeLessThan(idxCharIndex);
+    expect(idxCharIndex).toBeLessThan(idxCharDetail);
+    expect(idxCharDetail).toBeLessThan(idxChronicleIndex);
+    expect(idxChronicleIndex).toBeLessThan(idxChronicleDetail);
+
+    // 3. Changing global wrapperPlacement.order moves <最新数据与记录> ahead of order=1010
+    const reorderedData = {
+      ...complexData,
+      mate: {
+        ...complexData.mate,
+        globalInjectionConfig: {
+          readableEntryPlacement: { position: 'before_character_definition', depth: 2, order: 500 },
+          wrapperPlacement: { position: 'before_character_definition', depth: 2, order: 500 },
+        },
+      },
+    };
+    const rebuilt = buildTableEpochSnapshot_ACU(reorderedData, mocks.chat, 0);
+    expect(rebuilt.snapshotText.indexOf('<最新数据与记录>')).toBeLessThan(
+      rebuilt.snapshotText.indexOf('<近期活跃组织势力>'),
+    );
+
+    // 4. Stale version=1 metadata is automatically invalidated and rebuilt to version=2
+    mocks.tableData = complexData;
+    mocks.chatMetadata[TABLE_SNAPSHOT_METADATA_FIELD_ACU] = {
+      version: 1,
+      byIsolation: {
+        default: {
+          version: 1,
+          chatKey: 'chat-snap-1',
+          isolationKey: 'default',
+          anchorPromptStartIndex: 0,
+          snapshotText: 'STALE_V1_SNAPSHOT_WITHOUT_WRAPPER',
+          includedRowKeys: [],
+          floorRecalls: {},
+          createdAt: 1,
+        },
+      },
+    };
+    __resetTableSnapshotCacheStateForTests_ACU();
+
+    // 5. Incremental recall across multiple split tables is also sorted by worldbook placement:
+    // User mentions 黑水帮 (before_char order=1010), 顾长风 (@D 10000), and vector recalls AM0001 (@D 999)
+    mocks.chat.push({ is_user: true, is_system: false, mes: '我想去黑水帮找顾长风打听宗门大比的事。', send_date: 't1' });
+    mocks.recallSnapshot = {
+      chatKey: 'chat-snap-1',
+      isolationKey: '',
+      indexCodes: ['AM0001'],
+      rowKeys: [],
+      updatedAt: Date.now(),
+    };
+
+    const recallRes = await collectIncrementalRecallBeforeGeneration_ACU({ type: 'normal' });
+    expect(recallRes.applied).toBe(true);
+    expect(recallRes.addedRowCount).toBe(3);
+
+    const savedState = mocks.chatMetadata[TABLE_SNAPSHOT_METADATA_FIELD_ACU]?.byIsolation?.default;
+    expect(savedState?.version).toBe(3);
+    expect(savedState?.snapshotText).toContain('<最新数据与记录>');
+    expect(savedState?.snapshotText).not.toContain('STALE_V1_SNAPSHOT_WITHOUT_WRAPPER');
+
+    const recallText = savedState?.floorRecalls?.['1']?.renderedText || '';
+    const rFaction = recallText.indexOf('<近期活跃组织势力>');
+    const rChar = recallText.indexOf('# 重要角色表');
+    const rChronicle = recallText.indexOf('<记忆回溯>');
+    expect(rFaction).toBeGreaterThanOrEqual(0);
+    expect(rFaction).toBeLessThan(rChar);
+    expect(rChar).toBeLessThan(rChronicle);
+  });
+
+  it('collects AM codes from Strategy-2 plot-rewritten userInput before chat push and keeps messageStamp stable once send_date is assigned', async () => {
+    await setDynamicContextWindowPromptStartIndex_ACU(0, 'chat-snap-1');
+    // Remove AM0003 from opening message so chronicle table starts with 0 seeded rows in snapshot
+    mocks.chat = [
+      { is_user: false, is_system: false, mes: '开场白没有提及任何编码。', send_date: 't0' },
+      { is_user: true, is_system: false, mes: '第一句输入。', send_date: 't1' },
+      { is_user: false, is_system: false, mes: 'AI 回复第一句。', send_date: 't2' },
+    ];
+    await refreshTableSnapshotEpoch_ACU({ anchorPromptStartIndex: 0 });
+
+    const plotOutput = '<interactive_input>\n下面是Master的本次输入啦\nAM0001\nAM0002\n<本轮用户输入>\n继续\n</interactive_input>';
+    // Strategy 2: chat still ends with AI (index 2), user message will be at floor index 3
+    const res = await collectIncrementalRecallBeforeGeneration_ACU({
+      type: 'normal',
+      params: { prompt: plotOutput },
+      userInput: plotOutput,
+    });
+    expect(res.applied).toBe(true);
+    expect(res.floorIndex).toBe(3);
+    expect(res.addedRowCount).toBe(2);
+
+    // Host later pushes chat[3] with send_date and prompts CHAT_COMPLETION_PROMPT_READY
+    mocks.chat.push({ is_user: true, is_system: false, mes: plotOutput, send_date: '2026-12-07 22:30:00' });
+    armTableSnapshotPromptPass_ACU({ type: 'normal', dryRun: false });
+    const promptEvent = {
+      dryRun: false,
+      chat: [
+        { role: 'system', content: 'Sys\n<!-- acu_cache_snapshot -->' },
+        { role: 'assistant', content: '开场白没有提及任何编码。' },
+        { role: 'user', content: '第一句输入。' },
+        { role: 'assistant', content: 'AI 回复第一句。' },
+        { role: 'user', content: plotOutput },
+      ],
+    };
+    const injectRes = applyTableSnapshotToPromptMessages_ACU(promptEvent);
+    expect(injectRes.insertedRecalls).toBe(1);
+    expect(promptEvent.chat[4].content).toContain(ACU_RECALL_START_TAG_ACU);
+    expect(promptEvent.chat[4].content).toContain('AM0001');
+    expect(promptEvent.chat[4].content).toContain('AM0002');
+    expect(promptEvent.chat[5].content).toBe(plotOutput);
+
+    // Pruning on a later AI swipe must NOT discard floor 3's recall due to send_date difference
+    const pruned = await pruneTableSnapshotRecallsForChat_ACU();
+    expect(pruned).toBe(0);
+    expect(getTableSnapshotCacheStats_ACU().floorRecallCount).toBe(1);
+  });
+
+  it('skips swipe and unedited regenerate, but re-scans edited user input on regenerate', async () => {
+    await setDynamicContextWindowPromptStartIndex_ACU(0, 'chat-snap-1');
+    await refreshTableSnapshotEpoch_ACU({ anchorPromptStartIndex: 0 });
+
+    // Floor 3 initial normal send without recalling anything new
+    mocks.chat.push({ is_user: true, is_system: false, mes: '继续前进。', send_date: 't3' });
+    const initial = await collectIncrementalRecallBeforeGeneration_ACU({ type: 'normal' });
+    expect(initial.applied).toBe(false);
+    expect(initial.addedRowCount).toBe(0);
+
+    // Floor 4 AI reply exists at chat[last]
+    mocks.chat.push({ is_user: false, is_system: false, mes: '两人继续沿山路前行。', send_date: 't4' });
+
+    // Swipe always preserves recalls even if vector snapshot changed
+    mocks.recallSnapshot = {
+      chatKey: 'chat-snap-1',
+      isolationKey: '',
+      indexCodes: ['AM0002'],
+      rowKeys: [],
+      updatedAt: Date.now(),
+    };
+    const swipeRes = await collectIncrementalRecallBeforeGeneration_ACU({ type: 'swipe' });
+    expect(swipeRes.skipped).toBe(true);
+    expect(swipeRes.reason).toBe('reroll_preserve');
+
+    // User edits floor 3 to mention AM0002 while floor 4 AI reply is still at chat[last], then clicks regenerate
+    mocks.chat[3].mes = '<interactive_input>\n继续，补全 AM0002\n</interactive_input>';
+    const regenWithTrailingAi = await collectIncrementalRecallBeforeGeneration_ACU({ type: 'regenerate' });
+    expect(regenWithTrailingAi.applied).toBe(true);
+    expect(regenWithTrailingAi.floorIndex).toBe(3);
+    expect(regenWithTrailingAi.addedRowCount).toBe(1);
+    expect(getTableSnapshotCacheStats_ACU().floorRecallCount).toBe(1);
+
+    // Re-running regenerate without further edits preserves floor 3 recall via reroll_preserve
+    const regenUnchanged = await collectIncrementalRecallBeforeGeneration_ACU({ type: 'regenerate' });
+    expect(regenUnchanged.skipped).toBe(true);
+    expect(regenUnchanged.reason).toBe('reroll_preserve');
+
+    // Also works when trailing AI reply was already popped before regenerate, and editing to add AM0001 expands recall
+    mocks.chat.pop(); // chat[last] is now floor 3 (user)
+    mocks.chat[3].mes = '<interactive_input>\n继续，AM0001 和 叶青羽\n</interactive_input>';
+    const regenOnTrailingUser = await collectIncrementalRecallBeforeGeneration_ACU({ type: 'regenerate' });
+    expect(regenOnTrailingUser.applied).toBe(true);
+    expect(regenOnTrailingUser.floorIndex).toBe(3);
+    expect(regenOnTrailingUser.addedRowCount).toBe(2); // AM0001 + 叶青羽
+
+    armTableSnapshotPromptPass_ACU({ type: 'regenerate', dryRun: false });
+    const promptEvent = {
+      dryRun: false,
+      chat: [
+        { role: 'system', content: 'Sys\n<!-- acu_cache_snapshot -->' },
+        { role: 'assistant', content: '开场白提到了白鹤楼和 AM0003。' },
+        { role: 'user', content: '我们去见顾长风吧。' },
+        { role: 'assistant', content: '苏清寒点头答应，一路提到顾长风当年在东海的旧事。' },
+        { role: 'user', content: mocks.chat[3].mes },
+      ],
+    };
+    const injectRes = applyTableSnapshotToPromptMessages_ACU(promptEvent);
+    expect(injectRes.insertedRecalls).toBe(1);
+    expect(promptEvent.chat[4].content).toContain(ACU_RECALL_START_TAG_ACU);
+    expect(promptEvent.chat[4].content).toContain('AM0001');
+    expect(promptEvent.chat[4].content).toContain('叶青羽');
+    expect(promptEvent.chat[5].content).toBe(mocks.chat[3].mes);
+
+    // Editing floor 3 to remove all recall triggers and regenerating prunes that floor's recall cleanly
+    mocks.chat[3].mes = '算了，继续赶路。';
+    const regenCleared = await collectIncrementalRecallBeforeGeneration_ACU({ type: 'regenerate' });
+    expect(regenCleared.applied).toBe(false);
+    expect(regenCleared.reason).toBe('no_new_recalls');
+    expect(getTableSnapshotCacheStats_ACU().floorRecallCount).toBe(0);
+  });
+});

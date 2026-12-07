@@ -11,9 +11,19 @@ import {
   type ActiveContextWindowStats_ACU,
 } from '../../service/runtime/dynamic-context-window';
 import {
+  getTableSnapshotCacheStats_ACU,
+  refreshTableSnapshotEpoch_ACU,
+  type TableSnapshotCacheStats_ACU,
+} from '../../service/runtime/table-snapshot-cache';
+import {
   getCurrentVectorMemoryConfig_ACU,
+  isTableSnapshotCacheModeActive_ACU,
   updateGlobalVectorMemoryConfigFields_ACU,
 } from '../../service/vector/vector-memory-config';
+import {
+  deleteAllGeneratedEntries_ACU,
+  updateReadableLorebookEntry_ACU,
+} from '../../service/worldbook/pipeline';
 import { defaultVectorMemoryConfig_ACU } from '../../shared/defaults';
 import { useToastStore } from '../stores/toast-store';
 
@@ -36,9 +46,18 @@ export function useDynamicContextWindowConfig() {
   const toast = useToastStore();
 
   const enabled = ref<boolean>(false);
+  const tableSnapshotEnabled = ref<boolean>(false);
   const maxAiRounds = ref<number>(getDefaultMaxAiRounds());
   const keepAiRounds = ref<number>(getDefaultKeepAiRounds());
   const idleShrinkMinutes = ref<number>(getDefaultIdleShrinkMinutes());
+  const snapshotStats = ref<TableSnapshotCacheStats_ACU>({
+    active: false,
+    initialized: false,
+    anchorPromptStartIndex: 0,
+    snapshotIncludedRowCount: 0,
+    floorRecallCount: 0,
+    snapshotCharLength: 0,
+  });
   const stats = ref<ActiveContextWindowStats_ACU>({
     completedEndIndex: -1,
     promptStartIndex: 0,
@@ -53,11 +72,13 @@ export function useDynamicContextWindowConfig() {
 
   function refreshStats(): void {
     stats.value = getActiveContextWindowStats_ACU();
+    snapshotStats.value = getTableSnapshotCacheStats_ACU();
   }
 
   function refresh(): void {
     const config = getCurrentVectorMemoryConfig_ACU() as any;
     enabled.value = config?.dynamicContextWindowEnabled === true;
+    tableSnapshotEnabled.value = config?.dynamicContextWindowTableSnapshotEnabled === true;
 
     const rawMax = Number(config?.dynamicContextWindowMaxAiRounds);
     const resolvedMax = Number.isFinite(rawMax) && rawMax >= 2
@@ -94,6 +115,10 @@ export function useDynamicContextWindowConfig() {
     if (next && !prevEnabled) {
       try {
         const initRes = await initializeDynamicContextWindowIfNeeded_ACU();
+        if (tableSnapshotEnabled.value) {
+          await deleteAllGeneratedEntries_ACU();
+          await refreshTableSnapshotEpoch_ACU();
+        }
         refreshStats();
         if (initRes.initialized) {
           toast.success(
@@ -103,6 +128,52 @@ export function useDynamicContextWindowConfig() {
       } catch (error: any) {
         toast.error(`启用时初始化重算窗口失败：${error?.message || String(error)}`);
       }
+    } else if (!next && prevEnabled && tableSnapshotEnabled.value) {
+      try {
+        await updateReadableLorebookEntry_ACU(true);
+      } catch (error: any) {
+        toast.warning(`关闭后恢复世界书条目失败：${error?.message || String(error)}`);
+      }
+      refreshStats();
+    } else {
+      refreshStats();
+    }
+  }
+
+  async function setTableSnapshotEnabled(val: boolean): Promise<void> {
+    const prev = tableSnapshotEnabled.value;
+    const next = val === true;
+    tableSnapshotEnabled.value = next;
+    const result = updateGlobalVectorMemoryConfigFields_ACU({
+      dynamicContextWindowTableSnapshotEnabled: next,
+    });
+    if (!result.ok) {
+      tableSnapshotEnabled.value = prev;
+      toast.error(result.message || '保存失败。');
+      return;
+    }
+
+    if (next && !prev && enabled.value) {
+      try {
+        await deleteAllGeneratedEntries_ACU();
+        const epochState = await refreshTableSnapshotEpoch_ACU();
+        refreshStats();
+        toast.success(
+          `已开启表格锁存快照与增量召回（旁路世界书）：已清除 ACU 世界书条目，并锁存 ${epochState.includedRowKeys.length} 条记录至第 ${epochState.anchorPromptStartIndex} 层锚点。`,
+        );
+      } catch (error: any) {
+        toast.error(`初始化表格锁存快照失败：${error?.message || String(error)}`);
+      }
+    } else if (!next && prev) {
+      try {
+        await updateReadableLorebookEntry_ACU(true);
+        refreshStats();
+        toast.success('已关闭表格锁存快照模式，已恢复 ACU 世界书条目注入。');
+      } catch (error: any) {
+        toast.warning(`恢复 ACU 世界书条目失败：${error?.message || String(error)}`);
+      }
+    } else {
+      refreshStats();
     }
   }
 
@@ -184,6 +255,9 @@ export function useDynamicContextWindowConfig() {
   async function shrinkNow(): Promise<boolean> {
     try {
       const res = await shrinkDynamicContextWindowNow_ACU();
+      if (isTableSnapshotCacheModeActive_ACU()) {
+        await refreshTableSnapshotEpoch_ACU();
+      }
       refreshStats();
       if (res.hiddenCount > 0) {
         toast.success(`提示词窗口已省略前 ${res.hiddenCount} 层历史（不影响界面显示），活跃轮次：${res.activeAiRoundsBefore} → ${res.activeAiRoundsAfter}。`);
@@ -200,6 +274,9 @@ export function useDynamicContextWindowConfig() {
   async function recalculateWindow(): Promise<boolean> {
     try {
       const res = await recalculateDynamicContextWindowAnchor_ACU();
+      if (isTableSnapshotCacheModeActive_ACU()) {
+        await refreshTableSnapshotEpoch_ACU();
+      }
       refreshStats();
       if (res.changed) {
         toast.success(
@@ -220,6 +297,9 @@ export function useDynamicContextWindowConfig() {
   async function restoreAll(): Promise<boolean> {
     try {
       const res = await restoreAllHiddenFloors_ACU();
+      if (isTableSnapshotCacheModeActive_ACU()) {
+        await refreshTableSnapshotEpoch_ACU();
+      }
       refreshStats();
       if (res.restoredCount > 0) {
         toast.success(`已重置提示词窗口，恢复包含全部 ${res.restoredCount} 层历史消息（不影响界面显示）。`);
@@ -235,13 +315,16 @@ export function useDynamicContextWindowConfig() {
 
   return {
     enabled,
+    tableSnapshotEnabled,
     maxAiRounds,
     keepAiRounds,
     idleShrinkMinutes,
     stats,
+    snapshotStats,
     refresh,
     refreshStats,
     setEnabled,
+    setTableSnapshotEnabled,
     commitMaxAiRounds,
     commitKeepAiRounds,
     commitIdleShrinkMinutes,

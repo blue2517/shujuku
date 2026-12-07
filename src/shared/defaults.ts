@@ -222,6 +222,7 @@ export const defaultVectorMemoryConfig_ACU = {
   dynamicContextWindowMaxAiRounds: 15,
   dynamicContextWindowKeepAiRounds: 5,
   dynamicContextWindowIdleShrinkMinutes: 120,
+  dynamicContextWindowTableSnapshotEnabled: false,
   summaryIndexVectorColumns: [] as string[],
   summaryIndexPlotInjectColumns: [] as string[],
   keywordGenerationEnabled: true,
