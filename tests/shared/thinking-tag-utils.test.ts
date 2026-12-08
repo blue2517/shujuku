@@ -68,4 +68,63 @@ describe('stripAngleBracketsInsideThinkingBlocks_ACU', () => {
     expect(result).toContain('<thinking>x -> y 且判断 a < b，提及 tag</thinking>');
     expect(result).toContain('<thinking>未闭合思考块 <UpdateVariable>');
   });
+
+  it('思考块内包含反引号包裹的 `<thinking>...</thinking>` 自引用时不会提前闭合，后续 `<tableEdit>` 也会被完整剥离', () => {
+    const input = [
+      '<thinking>',
+      '- 确保输出格式为 `<thinking>...</thinking>` 后紧跟 `<content><tableEdit>...</tableEdit></content>`。',
+      '</thinking>',
+      '<content>',
+      '<tableEdit>',
+      "UPDATE protagonist_info SET experience = 'ok' WHERE row_id = 1;",
+      '</tableEdit>',
+      '</content>',
+    ].join('\n');
+
+    const result = stripAngleBracketsInsideThinkingBlocks_ACU(input);
+
+    expect(result).toBe([
+      '<thinking>',
+      '- 确保输出格式为 `thinking.../thinking` 后紧跟 `contenttableEdit.../tableEdit/content`。',
+      '</thinking>',
+      '<content>',
+      '<tableEdit>',
+      "UPDATE protagonist_info SET experience = 'ok' WHERE row_id = 1;",
+      '</tableEdit>',
+      '</content>',
+    ].join('\n'));
+  });
+
+  it('支持思考块内不带反引号的嵌套同名思考标签、孤立闭合标签，以及跨多段思考块的行内反引号引用', () => {
+    const nestedBare = [
+      '<thinking>格式为 <thinking>...</thinking> 后跟 <tableEdit>fake</tableEdit></thinking>',
+      '<tableEdit>REAL</tableEdit>',
+    ].join('\n');
+    expect(stripAngleBracketsInsideThinkingBlocks_ACU(nestedBare)).toBe([
+      '<thinking>格式为 thinking.../thinking 后跟 tableEditfake/tableEdit</thinking>',
+      '<tableEdit>REAL</tableEdit>',
+    ].join('\n'));
+
+    const orphanCloseBare = [
+      '<thinking>注意结尾写 </thinking> 后再写 <tableEdit>fake</tableEdit>',
+      '</thinking>',
+      '<tableEdit>REAL</tableEdit>',
+    ].join('\n');
+    expect(stripAngleBracketsInsideThinkingBlocks_ACU(orphanCloseBare)).toBe([
+      '<thinking>注意结尾写 /thinking 后再写 tableEditfake/tableEdit',
+      '</thinking>',
+      '<tableEdit>REAL</tableEdit>',
+    ].join('\n'));
+
+    const multiBlocksWithBacktickUnbalanced = [
+      '<thinking>第一段提到 `<thinking>` 和 `<tableEdit>`</thinking>',
+      '<story><UpdateVariable>保留正文</UpdateVariable></story>',
+      '<thinking>第二段提到 `</thinking>` 和 `<标签触发>`</thinking>',
+    ].join('\n');
+    expect(stripAngleBracketsInsideThinkingBlocks_ACU(multiBlocksWithBacktickUnbalanced)).toBe([
+      '<thinking>第一段提到 `thinking` 和 `tableEdit`</thinking>',
+      '<story><UpdateVariable>保留正文</UpdateVariable></story>',
+      '<thinking>第二段提到 `/thinking` 和 `标签触发`</thinking>',
+    ].join('\n'));
+  });
 });

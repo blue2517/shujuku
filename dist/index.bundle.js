@@ -49748,22 +49748,147 @@ $CONTENT
         return jsonClone(source || []);
     }
 
-    const THINKING_BLOCK_RE_ACU = /(<(think|thinking|thought)(?:\s[^<>]*)?(?<!\/)>)([\s\S]*?)(<\/\2\s*>)/gi;
+    const THINKING_OPEN_TAG_RE_ACU = /<(think|thinking|thought)(?:\s[^<>]*)?(?<!\/)>/gi;
+    /**
+     * 判断 [tokenStart, tokenEnd) 是否位于同一行内的 Markdown 行内代码反引号（`...` / ``...``）之中。
+     * 真实的外层思考块起止标签不会包裹在行内代码里；思考文本里举例的 `<thinking>...</thinking>` / `</thinking>` 经常如此。
+     */
+    function isInsideInlineBackticksOnLine_ACU(text, tokenStart, tokenEnd) {
+        const lineStart = text.lastIndexOf('\n', tokenStart - 1) + 1;
+        const nextNewline = text.indexOf('\n', tokenStart);
+        const lineEnd = nextNewline === -1 ? text.length : nextNewline;
+        if (tokenEnd > lineEnd)
+            return false;
+        let i = lineStart;
+        while (i < lineEnd) {
+            if (text[i] !== '`') {
+                i++;
+                continue;
+            }
+            let tickCount = 0;
+            while (i + tickCount < lineEnd && text[i + tickCount] === '`') {
+                tickCount++;
+            }
+            const openTicksEnd = i + tickCount;
+            let j = openTicksEnd;
+            let closeTicksStart = -1;
+            while (j < lineEnd) {
+                if (text[j] !== '`') {
+                    j++;
+                    continue;
+                }
+                let run = 0;
+                while (j + run < lineEnd && text[j + run] === '`') {
+                    run++;
+                }
+                if (run === tickCount) {
+                    closeTicksStart = j;
+                    break;
+                }
+                j += run;
+            }
+            if (closeTicksStart !== -1) {
+                if (tokenStart >= openTicksEnd && tokenEnd <= closeTicksStart) {
+                    return true;
+                }
+                i = closeTicksStart + tickCount;
+            }
+            else {
+                i = openTicksEnd;
+            }
+        }
+        return false;
+    }
+    function stripAllAngleBrackets_ACU(inner) {
+        let cleaned = inner;
+        while (/<[^<>]*?>/.test(cleaned)) {
+            cleaned = cleaned.replace(/<([^<>]*?)>/g, '$1');
+        }
+        return cleaned;
+    }
+    function collectSameTagBareTokens_ACU(text, tagName, fromIndex) {
+        const tokenRe = new RegExp(`<(?:(${tagName})(?:\\s[^<>]*)?(?<!\\/)|\\/(${tagName})\\s*)>`, 'gi');
+        tokenRe.lastIndex = fromIndex;
+        const tokens = [];
+        let match;
+        while ((match = tokenRe.exec(text)) !== null) {
+            const start = match.index;
+            const end = tokenRe.lastIndex;
+            if (isInsideInlineBackticksOnLine_ACU(text, start, end))
+                continue;
+            tokens.push({
+                type: match[1] ? 'open' : 'close',
+                start,
+                end,
+            });
+        }
+        return tokens;
+    }
     /**
      * 剥离 <think> / <thinking> / <thought> 闭合思考块内部标签的尖括号（保留外层思考标签本身），
      * 防止思考文本中提及的 <UpdateVariable>、<标签触发>、<tableEdit> 等标签在提取或排除规则中发生跨区误匹配。
+     * 支持思考块内部出现同名标签嵌套示例（如 `<thinking>...</thinking>`）或未加反引号的同标签提及，避免提前闭合漏剥后续标签。
      */
     function stripAngleBracketsInsideThinkingBlocks_ACU(text) {
         const source = String(text ?? '');
         if (!source)
             return source;
-        return source.replace(THINKING_BLOCK_RE_ACU, (_full, openTag, _tagName, inner, closeTag) => {
-            let cleanedInner = inner;
-            while (/<[^<>]*?>/.test(cleanedInner)) {
-                cleanedInner = cleanedInner.replace(/<([^<>]*?)>/g, '$1');
+        let result = '';
+        let cursor = 0;
+        THINKING_OPEN_TAG_RE_ACU.lastIndex = 0;
+        while (cursor < source.length) {
+            THINKING_OPEN_TAG_RE_ACU.lastIndex = cursor;
+            const openMatch = THINKING_OPEN_TAG_RE_ACU.exec(source);
+            if (!openMatch) {
+                result += source.slice(cursor);
+                break;
             }
-            return `${openTag}${cleanedInner}${closeTag}`;
-        });
+            const openStart = openMatch.index;
+            const openEnd = THINKING_OPEN_TAG_RE_ACU.lastIndex;
+            if (isInsideInlineBackticksOnLine_ACU(source, openStart, openEnd)) {
+                result += source.slice(cursor, openEnd);
+                cursor = openEnd;
+                continue;
+            }
+            const tagName = openMatch[1].toLowerCase();
+            const tokens = collectSameTagBareTokens_ACU(source, tagName, openEnd);
+            let depth = 1;
+            let matchedClose = null;
+            let fallbackClose = null;
+            let minPositiveDepth = Infinity;
+            for (let i = 0; i < tokens.length; i++) {
+                const token = tokens[i];
+                if (token.type === 'open') {
+                    depth++;
+                }
+                else {
+                    depth--;
+                    if (depth === 0) {
+                        matchedClose = token;
+                        while (i + 1 < tokens.length && tokens[i + 1].type === 'close') {
+                            i++;
+                            matchedClose = tokens[i];
+                        }
+                        break;
+                    }
+                    if (depth > 0 && depth < minPositiveDepth) {
+                        minPositiveDepth = depth;
+                        fallbackClose = token;
+                    }
+                }
+            }
+            const finalClose = matchedClose ?? fallbackClose;
+            if (!finalClose) {
+                result += source.slice(cursor, openEnd);
+                cursor = openEnd;
+                continue;
+            }
+            result += source.slice(cursor, openEnd);
+            result += stripAllAngleBrackets_ACU(source.slice(openEnd, finalClose.start));
+            result += source.slice(finalClose.start, finalClose.end);
+            cursor = finalClose.end;
+        }
+        return result;
     }
 
     /**
@@ -96394,6 +96519,21 @@ $CONTENT
                 return 'auto_standard';
         }
     }
+    function extractTableEditTagInner_ACU(sanitizedAiResponse, useLastPairOnly = (settings_ACU?.tableEditLastPairOnly !== false)) {
+        if (!sanitizedAiResponse)
+            return null;
+        const fullRe = /<tableEdit>([\s\S]*?)<\/tableEdit>/ig;
+        if (useLastPairOnly) {
+            let lastMatch = null;
+            let match;
+            while ((match = fullRe.exec(sanitizedAiResponse)) !== null) {
+                lastMatch = match;
+            }
+            return lastMatch && typeof lastMatch[1] === 'string' ? lastMatch[1].trim() : null;
+        }
+        const firstMatch = fullRe.exec(sanitizedAiResponse);
+        return firstMatch && typeof firstMatch[1] === 'string' ? firstMatch[1].trim() : null;
+    }
     async function collectGroupFillResponse_ACU(job, feedback, abortController = new AbortController(), options = {}) {
         const effectiveAbortController = abortController || new AbortController();
         const isStopped = () => effectiveAbortController.signal.aborted || (options.respectGlobalStop !== false && wasStoppedByUser_ACU);
@@ -96531,10 +96671,11 @@ $CONTENT
                 }
                 else {
                     const sanitizedAiResponse = stripAngleBracketsInsideThinkingBlocks_ACU(aiResponse || '');
-                    if (!sanitizedAiResponse || !sanitizedAiResponse.includes('<tableEdit>') || !sanitizedAiResponse.includes('</tableEdit>')) {
+                    const extractedTableEdit = extractTableEditTagInner_ACU(sanitizedAiResponse);
+                    if (extractedTableEdit === null) {
                         throw new ModelOutputRetryError_ACU('AI响应中未找到完整有效的 <tableEdit> 标签');
                     }
-                    tableEditText = (sanitizedAiResponse.match(/<tableEdit>([\s\S]*?)<\/tableEdit>/i)?.[1] || '').trim();
+                    tableEditText = extractedTableEdit;
                 }
                 if (isSqliteMode() && tableEditText && isSqlContent(tableEditText)) {
                     try {

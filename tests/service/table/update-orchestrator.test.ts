@@ -7257,5 +7257,78 @@ describe('runtime schema 冻结与双权威修复', () => {
     expect(mockPersistTablesToChatMessage).not.toHaveBeenCalled();
     expect(mockEnqueueSummaryVectorIndexFlush).not.toHaveBeenCalled();
   });
+
+  it('collectGroupFillResponse_ACU：思考块含 `<thinking>...</thinking>` 自引用且后跟 `<tableEdit>...</tableEdit>` 时，正确提取真实 SQL 且遵守 tableEditLastPairOnly', async () => {
+    const prevLastPair = mockSettings.tableEditLastPairOnly;
+    const prevStrict = mockSettings.strictJsonTableFillEnabled;
+    const prevRetries = mockSettings.tableMaxRetries;
+    mockSettings.strictJsonTableFillEnabled = false;
+    mockSettings.tableMaxRetries = 1;
+
+    const baseSnapshot = {
+      sheet_0: {
+        name: '主角信息',
+        sourceData: { ddl: 'CREATE TABLE protagonist_info (row_id INTEGER PRIMARY KEY, experience TEXT);' },
+        content: [['row_id', '过往经历'], ['1', '旧经历']],
+      },
+    } as any;
+    const job: any = {
+      groupKey: 'g0',
+      groupId: 0,
+      batchNumber: 1,
+      targetSheetKeys: ['sheet_0'],
+      messagesForContext: [{ is_user: false, mes: 'AI回复' }],
+      saveTargetIndex: 0,
+      updateMode: 'auto_standard',
+      isImportMode: false,
+      requestOptions: null,
+      baseSnapshot,
+    };
+
+    try {
+      mockPrepareAIInput.mockResolvedValue({ tableDataText: 'table', messagesText: 'msg' });
+
+      // 场景 1：真实线上复现——思考块末尾自引用 `<thinking>...</thinking>` + `<content><tableEdit>...</tableEdit></content>`
+      mockSettings.tableEditLastPairOnly = true;
+      mockCallCustomOpenAI.mockResolvedValueOnce([
+        '<thinking>',
+        '- 确保输出格式为 `<thinking>...</thinking>` 后紧跟 `<content><tableEdit>...</tableEdit></content>`。',
+        '</thinking>',
+        '<content>',
+        '<tableEdit>',
+        "UPDATE protagonist_info SET experience = '更新成功' WHERE row_id = 1;",
+        '</tableEdit>',
+        '</content>',
+      ].join('\n'));
+
+      const realCaseRes = await collectGroupFillResponse_ACU(job);
+      expect(realCaseRes.success, realCaseRes.error).toBe(true);
+      expect(realCaseRes.tableEditText).toBe("UPDATE protagonist_info SET experience = '更新成功' WHERE row_id = 1;");
+
+      // 场景 2：正文存在多对 <tableEdit> 标签时，tableEditLastPairOnly=true 必须取最后一对，false 取第一对
+      const multiPairResponse = [
+        '<tableedit>...</tableedit>',
+        '<tableEdit>',
+        "UPDATE protagonist_info SET experience = '最后一对生效' WHERE row_id = 1;",
+        '</tableEdit>',
+      ].join('\n');
+
+      mockSettings.tableEditLastPairOnly = true;
+      mockCallCustomOpenAI.mockResolvedValueOnce(multiPairResponse);
+      const lastPairRes = await collectGroupFillResponse_ACU(job);
+      expect(lastPairRes.success, lastPairRes.error).toBe(true);
+      expect(lastPairRes.tableEditText).toBe("UPDATE protagonist_info SET experience = '最后一对生效' WHERE row_id = 1;");
+
+      mockSettings.tableEditLastPairOnly = false;
+      mockCallCustomOpenAI.mockResolvedValueOnce(multiPairResponse);
+      const firstPairRes = await collectGroupFillResponse_ACU(job);
+      expect(firstPairRes.success, firstPairRes.error).toBe(true);
+      expect(firstPairRes.tableEditText).toBe('...');
+    } finally {
+      mockSettings.tableEditLastPairOnly = prevLastPair;
+      mockSettings.strictJsonTableFillEnabled = prevStrict;
+      mockSettings.tableMaxRetries = prevRetries;
+    }
+  });
 });
 

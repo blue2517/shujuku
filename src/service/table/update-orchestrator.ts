@@ -883,6 +883,24 @@ export function resolveUpdateMode_ACU(mode: string): string {
     }
 }
 
+function extractTableEditTagInner_ACU(
+    sanitizedAiResponse: string,
+    useLastPairOnly = (settings_ACU?.tableEditLastPairOnly !== false),
+): string | null {
+    if (!sanitizedAiResponse) return null;
+    const fullRe = /<tableEdit>([\s\S]*?)<\/tableEdit>/ig;
+    if (useLastPairOnly) {
+        let lastMatch: RegExpExecArray | null = null;
+        let match: RegExpExecArray | null;
+        while ((match = fullRe.exec(sanitizedAiResponse)) !== null) {
+            lastMatch = match;
+        }
+        return lastMatch && typeof lastMatch[1] === 'string' ? lastMatch[1].trim() : null;
+    }
+    const firstMatch = fullRe.exec(sanitizedAiResponse);
+    return firstMatch && typeof firstMatch[1] === 'string' ? firstMatch[1].trim() : null;
+}
+
 export async function collectGroupFillResponse_ACU(
     job: GroupFillJob_ACU,
     feedback?: { lastSqlError?: string | null; lastUnifiedError?: string | null },
@@ -1031,10 +1049,11 @@ export async function collectGroupFillResponse_ACU(
                 tableEditText = (extracted.tableEditText || '').trim();
             } else {
                 const sanitizedAiResponse = stripAngleBracketsInsideThinkingBlocks_ACU(aiResponse || '');
-                if (!sanitizedAiResponse || !sanitizedAiResponse.includes('<tableEdit>') || !sanitizedAiResponse.includes('</tableEdit>')) {
+                const extractedTableEdit = extractTableEditTagInner_ACU(sanitizedAiResponse);
+                if (extractedTableEdit === null) {
                     throw new ModelOutputRetryError_ACU('AI响应中未找到完整有效的 <tableEdit> 标签');
                 }
-                tableEditText = (sanitizedAiResponse.match(/<tableEdit>([\s\S]*?)<\/tableEdit>/i)?.[1] || '').trim();
+                tableEditText = extractedTableEdit;
             }
             if (isSqliteMode() && tableEditText && isSqlContent(tableEditText)) {
                 try {
