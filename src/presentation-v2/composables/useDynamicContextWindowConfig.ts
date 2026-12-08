@@ -12,7 +12,7 @@ import {
 } from '../../service/runtime/dynamic-context-window';
 import {
   getTableSnapshotCacheStats_ACU,
-  refreshTableSnapshotEpoch_ACU,
+  invalidateTableSnapshotEpoch_ACU,
   type TableSnapshotCacheStats_ACU,
 } from '../../service/runtime/table-snapshot-cache';
 import {
@@ -117,7 +117,7 @@ export function useDynamicContextWindowConfig() {
         const initRes = await initializeDynamicContextWindowIfNeeded_ACU();
         if (tableSnapshotEnabled.value) {
           await deleteAllGeneratedEntries_ACU();
-          await refreshTableSnapshotEpoch_ACU();
+          await invalidateTableSnapshotEpoch_ACU();
         }
         refreshStats();
         if (initRes.initialized) {
@@ -156,10 +156,10 @@ export function useDynamicContextWindowConfig() {
     if (next && !prev && enabled.value) {
       try {
         await deleteAllGeneratedEntries_ACU();
-        const epochState = await refreshTableSnapshotEpoch_ACU();
+        await invalidateTableSnapshotEpoch_ACU();
         refreshStats();
         toast.success(
-          `已开启表格锁存快照与增量召回（旁路世界书）：已清除 ACU 世界书条目，并锁存 ${epochState.includedRowKeys.length} 条记录至第 ${epochState.anchorPromptStartIndex} 层锚点。`,
+          `已开启表格锁存快照与增量召回（旁路世界书）：已清除 ACU 世界书条目，将在下次生成组装上下文时结合首轮召回构建并锁存新快照（锚点第 ${snapshotStats.value.anchorPromptStartIndex} 层）。`,
         );
       } catch (error: any) {
         toast.error(`初始化表格锁存快照失败：${error?.message || String(error)}`);
@@ -255,8 +255,8 @@ export function useDynamicContextWindowConfig() {
   async function shrinkNow(): Promise<boolean> {
     try {
       const res = await shrinkDynamicContextWindowNow_ACU();
-      if (isTableSnapshotCacheModeActive_ACU()) {
-        await refreshTableSnapshotEpoch_ACU();
+      if (isTableSnapshotCacheModeActive_ACU() && res.hiddenCount > 0) {
+        await invalidateTableSnapshotEpoch_ACU();
       }
       refreshStats();
       if (res.hiddenCount > 0) {
@@ -274,8 +274,8 @@ export function useDynamicContextWindowConfig() {
   async function recalculateWindow(): Promise<boolean> {
     try {
       const res = await recalculateDynamicContextWindowAnchor_ACU();
-      if (isTableSnapshotCacheModeActive_ACU()) {
-        await refreshTableSnapshotEpoch_ACU();
+      if (isTableSnapshotCacheModeActive_ACU() && res.changed) {
+        await invalidateTableSnapshotEpoch_ACU();
       }
       refreshStats();
       if (res.changed) {
@@ -297,8 +297,8 @@ export function useDynamicContextWindowConfig() {
   async function restoreAll(): Promise<boolean> {
     try {
       const res = await restoreAllHiddenFloors_ACU();
-      if (isTableSnapshotCacheModeActive_ACU()) {
-        await refreshTableSnapshotEpoch_ACU();
+      if (isTableSnapshotCacheModeActive_ACU() && res.restoredCount > 0) {
+        await invalidateTableSnapshotEpoch_ACU();
       }
       refreshStats();
       if (res.restoredCount > 0) {

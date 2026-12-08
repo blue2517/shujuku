@@ -6,7 +6,7 @@ import { showToastr_ACU } from '../theme/toast';
 import { attemptToLoadCoreApis_ACU } from '../triggers/settings-ui-sync/settings-ui-connect';
 import { ensureInitialSeedCheckpoint_ACU, handleChatCompletionReady_ACU, loadPresetAndCleanCharacterData_ACU } from '../../service/runtime/helpers-remaining';
 import { SillyTavern_API_ACU } from '../../shared/host-api';
-import { consumeUserGenerationTrigger_ACU, currentChatFileIdentifier_ACU, discardLatestGenerationContext_ACU, generationGate_ACU, getCurrentIsolationKey_ACU, markPlotProcessedOutput_ACU, markUserSendIntent_ACU, isProcessing_Plot_ACU, isQuietLikeGeneration_ACU, isRecentUserSendIntent_ACU, recordGenerationContext_ACU, recordLastUserSend_ACU, settings_ACU, shouldProcessAutoTableUpdateForGenerationEnded_ACU, shouldProcessPlotForGeneration_ACU, shouldProcessSummaryVectorIndexForGeneration_ACU, _set_allChatMessages_ACU, _set_currentChatFileIdentifier_ACU, _set_currentJsonTableData_ACU, _set_independentTableStates_ACU, _set_isProcessing_Plot_ACU, _set_lastTotalAiMessages_ACU} from '../../service/runtime/state-manager';
+import { consumeUserGenerationTrigger_ACU, currentChatFileIdentifier_ACU, discardLatestGenerationContext_ACU, generationGate_ACU, getCurrentIsolationKey_ACU, hasFreshUserGenerationTrigger_ACU, markPlotProcessedOutput_ACU, markUserSendIntent_ACU, isProcessing_Plot_ACU, isQuietLikeGeneration_ACU, isRecentUserSendIntent_ACU, recordGenerationContext_ACU, recordLastUserSend_ACU, settings_ACU, shouldProcessAutoTableUpdateForGenerationEnded_ACU, shouldProcessPlotForGeneration_ACU, shouldProcessSummaryVectorIndexForGeneration_ACU, _set_allChatMessages_ACU, _set_currentChatFileIdentifier_ACU, _set_currentJsonTableData_ACU, _set_independentTableStates_ACU, _set_isProcessing_Plot_ACU, _set_lastTotalAiMessages_ACU} from '../../service/runtime/state-manager';
 import { applyTemplateScopeForCurrentChat_ACU, loadSettings_ACU } from '../../service/settings/settings-service';
 import { resetScriptStateForNewChat_ACU } from '../../service/worldbook/injection-engine';
 import { resetPlotAgentWorldbookSessionSnapshot_ACU } from '../../service/agent/agent-worldbook-takeover';
@@ -488,8 +488,14 @@ export   function mainInitialize_ACU() {
         // [剧情推进] 拦截用户输入进行剧情规划
         if (SillyTavern_API_ACU.eventTypes.GENERATION_AFTER_COMMANDS) {
           SillyTavern_API_ACU.eventSource.on(SillyTavern_API_ACU.eventTypes.GENERATION_AFTER_COMMANDS, async (type: any, params: any, dryRun: any) => {
-            // 前置过滤（纯 UI/宿主层判断）
-            if (!params?._acu_dynamic_window_processed && shouldRunDynamicContextWindowForGeneration_ACU(type, params, dryRun)) {
+            const hasFreshUserTrigger = hasFreshUserGenerationTrigger_ACU().result;
+            const isExplicitNonSendGeneration = type === 'regenerate' || type === 'swipe' || type === 'continue';
+            // 前置过滤（纯 UI/宿主层判断；无真实发送意图/非续写时跳过自动收缩，避免「提示词查看器」误触发收缩）
+            if (
+              !params?._acu_dynamic_window_processed
+              && (hasFreshUserTrigger || type === 'continue')
+              && shouldRunDynamicContextWindowForGeneration_ACU(type, params, dryRun)
+            ) {
               try {
                 await applyDynamicContextWindowBeforeGeneration_ACU({
                   type,
@@ -504,6 +510,7 @@ export   function mainInitialize_ACU() {
             if (params?._qrf_processed_by_hook) return;
             const shouldProcessSummaryVectorIndex = shouldProcessSummaryVectorIndexForGeneration_ACU(type, params, dryRun);
             const shouldProcessPlot = shouldProcessPlotForGeneration_ACU(type, params, dryRun);
+            const hasRealGenerationTrigger = hasFreshUserTrigger || shouldProcessSummaryVectorIndex || shouldProcessPlot;
             const shouldEnsureInitialSeed = !dryRun
               && type !== 'regenerate'
               && !params?.automatic_trigger
@@ -531,6 +538,7 @@ export   function mainInitialize_ACU() {
                   type,
                   params,
                   dryRun,
+                  hasUserGenerationTrigger: hasRealGenerationTrigger,
                   userInput: finalUserInput !== undefined ? finalUserInput : lastUserTextForRecall,
                 });
               } catch (error) {
@@ -540,10 +548,16 @@ export   function mainInitialize_ACU() {
 
             if (!shouldProcessSummaryVectorIndex && !shouldProcessPlot) {
               await collectIncrementalRecallAfterPlot();
+              if (hasFreshUserTrigger) {
+                consumeUserGenerationTrigger_ACU();
+              }
               return;
             }
             if (!shouldProcessPlot) {
               await collectIncrementalRecallAfterPlot();
+              if (hasFreshUserTrigger || isExplicitNonSendGeneration) {
+                consumeUserGenerationTrigger_ACU();
+              }
               return;
             }
             if (type === 'regenerate' || isProcessing_Plot_ACU) {

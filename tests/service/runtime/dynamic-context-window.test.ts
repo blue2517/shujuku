@@ -248,9 +248,10 @@ describe('recent-exclude-expression & prompt-only dynamic-context-window', () =>
     expect(shrinkRes.reason).toBe('max_floors');
     expect(shrinkRes.activeAiRoundsBefore).toBe(16);
     expect(shrinkRes.activeAiRoundsAfter).toBe(5);
-    expect(shrinkRes.hiddenCount).toBe(21);
-    expect(shrinkRes.promptStartIndex).toBe(21);
-    expect(mocks.chatMetadata.TavernDB_ACU_DynamicWindowPromptStartIndex).toBe(21);
+    expect(shrinkRes.hiddenCount).toBe(22);
+    expect(shrinkRes.promptStartIndex).toBe(22);
+    expect(mocks.chat[shrinkRes.promptStartIndex].is_user).toBe(false);
+    expect(mocks.chatMetadata.TavernDB_ACU_DynamicWindowPromptStartIndex).toBe(22);
     expect(mocks.saveMetadata).toHaveBeenCalledTimes(1);
     expect(mocks.saveChat).not.toHaveBeenCalled();
     // UI 侧所有楼层均未持久化隐藏
@@ -315,8 +316,9 @@ describe('recent-exclude-expression & prompt-only dynamic-context-window', () =>
     });
     expect(timedOut.shouldShrink).toBe(true);
     expect(timedOut.reason).toBe('idle_timeout');
-    expect(timedOut.keepStartIndex).toBe(7);
-    expect(timedOut.newlyExcludedCount).toBe(7);
+    expect(timedOut.keepStartIndex).toBe(8);
+    expect(timedOut.newlyExcludedCount).toBe(8);
+    expect(chat[timedOut.keepStartIndex].is_user).toBe(false);
   });
 
   it('apply 跳过 dryRun/regenerate/swipe/quiet/automatic/防重；arm 为 dryRun/regenerate/swipe 生效但跳过 quiet/automatic/_acu_plot_aborted', async () => {
@@ -377,12 +379,24 @@ describe('recent-exclude-expression & prompt-only dynamic-context-window', () =>
     const shrink = await shrinkDynamicContextWindowNow_ACU();
     expect(shrink.ok).toBe(true);
     expect(shrink.activeAiRoundsAfter).toBe(3);
-    expect(shrink.hiddenCount).toBe(7);
-    expect(getDynamicContextWindowPromptStartIndex_ACU(mocks.chat)).toBe(7);
+    expect(shrink.hiddenCount).toBe(8);
+    expect(getDynamicContextWindowPromptStartIndex_ACU(mocks.chat)).toBe(8);
+    expect(mocks.chat[8].is_user).toBe(false);
     expect(mocks.chat.every((m) => m.is_system === false)).toBe(true);
 
+    // 兼容旧版遗留在用户楼层上的锚点（如索引 7）：手动立即收缩会将其对齐到保留 AI 楼层（索引 8）
+    await setDynamicContextWindowPromptStartIndex_ACU(7);
+    const alignLegacy = await shrinkDynamicContextWindowNow_ACU();
+    expect(alignLegacy).toEqual({
+      ok: true,
+      hiddenCount: 1,
+      activeAiRoundsBefore: 3,
+      activeAiRoundsAfter: 3,
+    });
+    expect(getDynamicContextWindowPromptStartIndex_ACU(mocks.chat)).toBe(8);
+
     const reset = await resetDynamicContextWindowAnchor_ACU();
-    expect(reset).toEqual({ ok: true, restoredCount: 7 });
+    expect(reset).toEqual({ ok: true, restoredCount: 8 });
     expect(getDynamicContextWindowPromptStartIndex_ACU(mocks.chat)).toBe(0);
     expect(await restoreAllHiddenFloors_ACU()).toEqual({ ok: true, restoredCount: 0 });
   });
@@ -419,8 +433,8 @@ describe('recent-exclude-expression & prompt-only dynamic-context-window', () =>
     ).toEqual({
       totalAiRounds: 23,
       targetActiveAiRounds: 12,
-      // 保留最新 12 轮（第 12..23 轮），起点应落入第 12 轮用户输入（索引 22）
-      targetPromptStartIndex: 22,
+      // 保留最新 12 轮（第 12..23 轮），起点直接落入第 12 轮 AI 回复（索引 23）
+      targetPromptStartIndex: 23,
       boundaryStartIndex: 0,
     });
     expect(
@@ -461,16 +475,16 @@ describe('recent-exclude-expression & prompt-only dynamic-context-window', () =>
     expect(recalcRes).toEqual({
       ok: true,
       changed: true,
-      prevPromptStartIndex: 36,
-      promptStartIndex: 22,
+      prevPromptStartIndex: 37,
+      promptStartIndex: 23,
       activeAiRoundsBefore: 5,
       activeAiRoundsAfter: 12,
       totalAiRounds: 23,
     });
-    expect(getDynamicContextWindowPromptStartIndex_ACU(mocks.chat)).toBe(22);
+    expect(getDynamicContextWindowPromptStartIndex_ACU(mocks.chat)).toBe(23);
 
     const fullReset = await resetDynamicContextWindowAnchor_ACU();
-    expect(fullReset).toEqual({ ok: true, restoredCount: 22 });
+    expect(fullReset).toEqual({ ok: true, restoredCount: 23 });
     expect(getActiveContextWindowStats_ACU(mocks.chat).activeAiRounds).toBe(23);
   });
 
@@ -482,7 +496,7 @@ describe('recent-exclude-expression & prompt-only dynamic-context-window', () =>
 
     // 玩家删除了大量旧楼/回档后仅剩 23 轮（46 层 + 1 待发送用户楼层 = 47 层），71 已越界
     mocks.chat = buildRoundsChat(23, { withOpening: false, trailingUser: true });
-    expect(getDynamicContextWindowPromptStartIndex_ACU(mocks.chat)).toBe(22);
+    expect(getDynamicContextWindowPromptStartIndex_ACU(mocks.chat)).toBe(23);
     expect(getActiveContextWindowStats_ACU(mocks.chat).activeAiRounds).toBe(12);
 
     // 删到只剩 10 轮（<= 15）时，重算应回到 0
@@ -501,7 +515,7 @@ describe('recent-exclude-expression & prompt-only dynamic-context-window', () =>
     const initRes = await initializeDynamicContextWindowIfNeeded_ACU({ now: 90_000 });
     expect(initRes).toEqual({
       initialized: true,
-      promptStartIndex: 22,
+      promptStartIndex: 23,
       activeAiRoundsBefore: 23,
       activeAiRoundsAfter: 12,
       totalAiRounds: 23,
@@ -523,8 +537,8 @@ describe('recent-exclude-expression & prompt-only dynamic-context-window', () =>
     expect(preGenRes).toEqual({
       applied: true,
       reason: 'initial_recalc',
-      hiddenCount: 22,
-      promptStartIndex: 22,
+      hiddenCount: 23,
+      promptStartIndex: 23,
       activeAiRoundsBefore: 23,
       activeAiRoundsAfter: 12,
     });

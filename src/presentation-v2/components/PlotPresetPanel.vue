@@ -156,7 +156,7 @@
             {{
               dynamicWindow.snapshotStats.value.initialized
                 ? `快照已锁存（锚点第 ${dynamicWindow.snapshotStats.value.anchorPromptStartIndex} 层，含 ${dynamicWindow.snapshotStats.value.snapshotIncludedRowCount} 条拆分/常驻行，当前区间增量召回 ${dynamicWindow.snapshotStats.value.floorRecallCount} 层）`
-                : '快照模式已激活，将在下次生成前自动生成 Epoch 锁存快照（ACU 世界书已旁路）。'
+                : `快照待构建（锚点第 ${dynamicWindow.snapshotStats.value.anchorPromptStartIndex} 层，将在下次生成组装上下文时结合首轮召回构建并锁存，ACU 世界书已旁路）`
             }}
           </p>
         </AcuFormRow>

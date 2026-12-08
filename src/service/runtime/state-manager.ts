@@ -177,7 +177,7 @@ export function isRecentUserSend_ACU() {
   return (Date.now() - generationGate_ACU.lastUserMessageAt) <= USER_SEND_TRIGGER_TTL_MS_ACU;
 }
 
-function hasFreshUserGenerationTrigger_ACU() {
+export function hasFreshUserGenerationTrigger_ACU() {
   const chat = getChatArray_ACU();
   const id = generationGate_ACU.lastUserMessageId;
   const msg = (chat && typeof id === 'number') ? chat[id] : null;

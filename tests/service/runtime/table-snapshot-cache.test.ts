@@ -80,6 +80,7 @@ import {
   buildTableEpochSnapshot_ACU,
   collectIncrementalRecallBeforeGeneration_ACU,
   getTableSnapshotCacheStats_ACU,
+  invalidateTableSnapshotEpoch_ACU,
   pruneTableSnapshotRecallsForChat_ACU,
   refreshTableSnapshotEpoch_ACU,
   TABLE_SNAPSHOT_METADATA_FIELD_ACU,
@@ -499,7 +500,8 @@ describe('table-snapshot-cache', () => {
       rebuilt.snapshotText.indexOf('<近期活跃组织势力>'),
     );
 
-    // 4. Stale version=1 metadata is automatically invalidated and rebuilt to version=2
+    // 4. Stale version=1 metadata is automatically invalidated and rebuilt into version=3 on the first turn of the new Epoch,
+    // folding first-turn user/vector recalls directly into the latched Epoch snapshot instead of floorRecalls.
     mocks.tableData = complexData;
     mocks.chatMetadata[TABLE_SNAPSHOT_METADATA_FIELD_ACU] = {
       version: 1,
@@ -518,9 +520,23 @@ describe('table-snapshot-cache', () => {
     };
     __resetTableSnapshotCacheStateForTests_ACU();
 
-    // 5. Incremental recall across multiple split tables is also sorted by worldbook placement:
+    mocks.chat.push({ is_user: true, is_system: false, mes: '开局先推进一段剧情。', send_date: 't1' });
+    const latchRes = await collectIncrementalRecallBeforeGeneration_ACU({ type: 'normal' });
+    expect(latchRes.applied).toBe(false);
+    expect(latchRes.reason).toBe('epoch_snapshot_latched');
+    expect(latchRes.snapshotLatched).toBe(true);
+    expect(latchRes.addedRowCount).toBe(0);
+
+    const latchedState = mocks.chatMetadata[TABLE_SNAPSHOT_METADATA_FIELD_ACU]?.byIsolation?.default;
+    expect(latchedState?.version).toBe(3);
+    expect(latchedState?.snapshotText).toContain('<最新数据与记录>');
+    expect(latchedState?.snapshotText).not.toContain('STALE_V1_SNAPSHOT_WITHOUT_WRAPPER');
+    expect(Object.keys(latchedState?.floorRecalls || {})).toHaveLength(0);
+
+    // 5. On a subsequent turn of the same Epoch, incremental recall across multiple split tables is sorted by worldbook placement:
     // User mentions 黑水帮 (before_char order=1010), 顾长风 (@D 10000), and vector recalls AM0001 (@D 999)
-    mocks.chat.push({ is_user: true, is_system: false, mes: '我想去黑水帮找顾长风打听宗门大比的事。', send_date: 't1' });
+    mocks.chat.push({ is_user: false, is_system: false, mes: '第一轮剧情推进完毕。', send_date: 't2' });
+    mocks.chat.push({ is_user: true, is_system: false, mes: '我想去黑水帮找顾长风打听宗门大比的事。', send_date: 't3' });
     mocks.recallSnapshot = {
       chatKey: 'chat-snap-1',
       isolationKey: '',
@@ -531,14 +547,11 @@ describe('table-snapshot-cache', () => {
 
     const recallRes = await collectIncrementalRecallBeforeGeneration_ACU({ type: 'normal' });
     expect(recallRes.applied).toBe(true);
+    expect(recallRes.floorIndex).toBe(3);
     expect(recallRes.addedRowCount).toBe(3);
 
     const savedState = mocks.chatMetadata[TABLE_SNAPSHOT_METADATA_FIELD_ACU]?.byIsolation?.default;
-    expect(savedState?.version).toBe(3);
-    expect(savedState?.snapshotText).toContain('<最新数据与记录>');
-    expect(savedState?.snapshotText).not.toContain('STALE_V1_SNAPSHOT_WITHOUT_WRAPPER');
-
-    const recallText = savedState?.floorRecalls?.['1']?.renderedText || '';
+    const recallText = savedState?.floorRecalls?.['3']?.renderedText || '';
     const rFaction = recallText.indexOf('<近期活跃组织势力>');
     const rChar = recallText.indexOf('# 重要角色表');
     const rChronicle = recallText.indexOf('<记忆回溯>');
@@ -664,5 +677,164 @@ describe('table-snapshot-cache', () => {
     expect(regenCleared.applied).toBe(false);
     expect(regenCleared.reason).toBe('no_new_recalls');
     expect(getTableSnapshotCacheStats_ACU().floorRecallCount).toBe(0);
+  });
+
+  it('defers Epoch snapshot latching until the first generation request after shrink and folds first-turn recalls into the snapshot', async () => {
+    // 1. Existing Epoch at anchor=0 is invalidated (simulating manual "立即收缩" to anchor=2)
+    await setDynamicContextWindowPromptStartIndex_ACU(0, 'chat-snap-1');
+    await refreshTableSnapshotEpoch_ACU({ anchorPromptStartIndex: 0 });
+    expect(getTableSnapshotCacheStats_ACU().initialized).toBe(true);
+
+    await setDynamicContextWindowPromptStartIndex_ACU(2, 'chat-snap-1');
+    const invalidated = await invalidateTableSnapshotEpoch_ACU();
+    expect(invalidated).toBe(true);
+    expect(getTableSnapshotCacheStats_ACU()).toMatchObject({
+      active: true,
+      initialized: false,
+      anchorPromptStartIndex: 2,
+      snapshotIncludedRowCount: 0,
+      floorRecallCount: 0,
+    });
+
+    // 2. First turn after shrink: retained active window (chat[2]) has NO AM codes,
+    // but smaller X/2 exclusion now recalls AM0001 (in plot-rewritten userInput) + AM0002 (via vector snapshot).
+    const firstTurnInput = '<interactive_input>\n继续前进\n<recall>\nAM0001\n</recall>\n</interactive_input>';
+    mocks.chat.push({ is_user: true, is_system: false, mes: firstTurnInput, send_date: 't3' });
+    mocks.recallSnapshot = {
+      chatKey: 'chat-snap-1',
+      isolationKey: '',
+      indexCodes: ['AM0001', 'AM0002'],
+      rowKeys: [],
+      updatedAt: Date.now(),
+    };
+
+    const firstRes = await collectIncrementalRecallBeforeGeneration_ACU({ type: 'normal', userInput: firstTurnInput });
+    expect(firstRes.applied).toBe(false);
+    expect(firstRes.reason).toBe('epoch_snapshot_latched');
+    expect(firstRes.snapshotLatched).toBe(true);
+    expect(firstRes.addedRowCount).toBe(0);
+
+    // Snapshot is now initialized with AM0001 & AM0002 baked in, and 0 floor recalls!
+    const statsAfterFirst = getTableSnapshotCacheStats_ACU();
+    expect(statsAfterFirst.initialized).toBe(true);
+    expect(statsAfterFirst.anchorPromptStartIndex).toBe(2);
+    expect(statsAfterFirst.floorRecallCount).toBe(0);
+
+    const savedAfterFirst = mocks.chatMetadata[TABLE_SNAPSHOT_METADATA_FIELD_ACU]?.byIsolation?.default;
+    expect(savedAfterFirst?.snapshotText).toContain('三年前众人齐聚青云广场参战');
+    expect(savedAfterFirst?.snapshotText).toContain('在北境寒潭下找到一块青铜残碑');
+    expect(savedAfterFirst?.includedRowKeys).toContain('sheet_chronicle::id::k1');
+    expect(savedAfterFirst?.includedRowKeys).toContain('sheet_chronicle::id::k2');
+    const frozenSnapshotText = savedAfterFirst?.snapshotText;
+
+    // Prompt injection on first turn injects snapshot with AM0001/AM0002 and 0 acu_recall messages
+    armTableSnapshotPromptPass_ACU({ type: 'normal', dryRun: false });
+    const firstPrompt = {
+      dryRun: false,
+      chat: [
+        { role: 'system', content: 'Sys\n<!-- acu_cache_snapshot -->' },
+        { role: 'assistant', content: '苏清寒点头答应，一路提到顾长风当年在东海的旧事。' },
+        { role: 'user', content: firstTurnInput },
+      ],
+    };
+    const injectFirst = applyTableSnapshotToPromptMessages_ACU(firstPrompt);
+    expect(injectFirst.applied).toBe(true);
+    expect(injectFirst.insertedRecalls).toBe(0);
+    expect(firstPrompt.chat[0].content).toContain('三年前众人齐聚青云广场参战');
+    expect(firstPrompt.chat[0].content).toContain('在北境寒潭下找到一块青铜残碑');
+
+    // 3. Second turn of the SAME Epoch: repeating AM0001/AM0002 is deduped against the latched snapshot,
+    // while new entity 叶青羽 + AM0003 go into floorRecalls without mutating snapshotText.
+    mocks.chat.push({ is_user: false, is_system: false, mes: 'AI 第一轮回复。', send_date: 't4' });
+    mocks.chat.push({ is_user: true, is_system: false, mes: '再问问叶青羽和 AM0001、AM0003。', send_date: 't5' });
+    mocks.recallSnapshot = {
+      chatKey: 'chat-snap-1',
+      isolationKey: '',
+      indexCodes: ['AM0001', 'AM0002', 'AM0003'],
+      rowKeys: [],
+      updatedAt: Date.now(),
+    };
+
+    const secondRes = await collectIncrementalRecallBeforeGeneration_ACU({ type: 'normal' });
+    expect(secondRes.applied).toBe(true);
+    expect(secondRes.floorIndex).toBe(5);
+    expect(secondRes.addedRowCount).toBe(2); // ONLY 叶青羽 + AM0003
+    const savedAfterSecond = mocks.chatMetadata[TABLE_SNAPSHOT_METADATA_FIELD_ACU]?.byIsolation?.default;
+    expect(savedAfterSecond?.snapshotText).toBe(frozenSnapshotText);
+
+    // 4. Automatic anchor change (without explicit invalidate) also reports pending and latches on next turn
+    await setDynamicContextWindowPromptStartIndex_ACU(4, 'chat-snap-1');
+    expect(getTableSnapshotCacheStats_ACU().initialized).toBe(false);
+    expect(getTableSnapshotCacheStats_ACU().anchorPromptStartIndex).toBe(4);
+
+    mocks.chat.push({ is_user: false, is_system: false, mes: 'AI 第二轮回复。', send_date: 't6' });
+    mocks.chat.push({ is_user: true, is_system: false, mes: '新区间第一句，提到 AM0002。', send_date: 't7' });
+    mocks.recallSnapshot = {
+      chatKey: 'chat-snap-1',
+      isolationKey: '',
+      indexCodes: ['AM0002'],
+      rowKeys: [],
+      updatedAt: Date.now(),
+    };
+    const autoEpochRes = await collectIncrementalRecallBeforeGeneration_ACU({ type: 'normal' });
+    expect(autoEpochRes.applied).toBe(false);
+    expect(autoEpochRes.reason).toBe('epoch_snapshot_latched');
+    expect(autoEpochRes.snapshotLatched).toBe(true);
+    expect(getTableSnapshotCacheStats_ACU()).toMatchObject({
+      initialized: true,
+      anchorPromptStartIndex: 4,
+      floorRecallCount: 0,
+    });
+    expect(mocks.chatMetadata[TABLE_SNAPSHOT_METADATA_FIELD_ACU]?.byIsolation?.default?.snapshotText).toContain('在北境寒潭下找到一块青铜残碑');
+  });
+
+  it('does not consume the pending Epoch latch when Prompt Viewer inspects prompts (with or without dryRun=true)', async () => {
+    await setDynamicContextWindowPromptStartIndex_ACU(2, 'chat-snap-1');
+    await invalidateTableSnapshotEpoch_ACU();
+    expect(getTableSnapshotCacheStats_ACU().initialized).toBe(false);
+
+    // Case A: Prompt Viewer calls GENERATION_AFTER_COMMANDS without dryRun=true, but hasUserGenerationTrigger=false
+    const previewCollectNoTrigger = await collectIncrementalRecallBeforeGeneration_ACU({
+      type: 'normal',
+      dryRun: false,
+      hasUserGenerationTrigger: false,
+    });
+    expect(previewCollectNoTrigger.skipped).toBe(true);
+    expect(previewCollectNoTrigger.reason).toBe('no_user_trigger');
+    expect(getTableSnapshotCacheStats_ACU().initialized).toBe(false);
+
+    // Case B: Prompt Viewer fires CHAT_COMPLETION_PROMPT_READY even with eventData.dryRun omitted/false after arming
+    armTableSnapshotPromptPass_ACU({ type: 'normal', dryRun: false });
+    const inspectorPrompt = {
+      dryRun: false,
+      chat: [
+        { role: 'system', content: 'Sys\n<!-- acu_cache_snapshot -->' },
+        { role: 'assistant', content: '苏清寒点头答应，一路提到顾长风当年在东海的旧事。' },
+      ],
+    };
+    const previewInject = applyTableSnapshotToPromptMessages_ACU(inspectorPrompt);
+    expect(previewInject.applied).toBe(true);
+    expect(inspectorPrompt.chat[0].content).toContain('# 主角信息');
+    // MUST still be uninitialized in both memory and chatMetadata!
+    expect(getTableSnapshotCacheStats_ACU().initialized).toBe(false);
+    expect(mocks.chatMetadata[TABLE_SNAPSHOT_METADATA_FIELD_ACU]?.byIsolation?.default).toBeUndefined();
+
+    // Case C: Real first user turn afterwards still latches the Epoch with its first-turn recalls
+    const realUserInput = '<interactive_input>\n继续\n<recall>\nAM0001\n</recall>\n</interactive_input>';
+    mocks.chat.push({ is_user: true, is_system: false, mes: realUserInput, send_date: 't3' });
+    const realRes = await collectIncrementalRecallBeforeGeneration_ACU({
+      type: 'normal',
+      dryRun: false,
+      hasUserGenerationTrigger: true,
+      userInput: realUserInput,
+    });
+    expect(realRes.snapshotLatched).toBe(true);
+    expect(realRes.reason).toBe('epoch_snapshot_latched');
+    expect(getTableSnapshotCacheStats_ACU()).toMatchObject({
+      initialized: true,
+      anchorPromptStartIndex: 2,
+      floorRecallCount: 0,
+    });
+    expect(mocks.chatMetadata[TABLE_SNAPSHOT_METADATA_FIELD_ACU]?.byIsolation?.default?.snapshotText).toContain('三年前众人齐聚青云广场参战');
   });
 });

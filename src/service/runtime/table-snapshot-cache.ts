@@ -73,7 +73,7 @@ export interface TableSnapshotCacheStats_ACU {
 }
 
 const epochStateByScope_ACU = new Map<string, TableSnapshotEpochState_ACU>();
-let activePromptPass_ACU: { timerId: ReturnType<typeof setTimeout> | null } | null = null;
+let activePromptPass_ACU: { timerId: ReturnType<typeof setTimeout> | null; dryRun: boolean } | null = null;
 
 function getResolvedChatKey_ACU(chatKey?: string): string {
     if (typeof chatKey === 'string' && chatKey.trim()) {
@@ -131,7 +131,10 @@ export function armTableSnapshotPromptPass_ACU(options?: {
     if (typeof (timerId as any)?.unref === 'function') {
         (timerId as any).unref();
     }
-    activePromptPass_ACU = { timerId };
+    activePromptPass_ACU = {
+        timerId,
+        dryRun: options?.dryRun === true || options?.params?.dryRun === true || options?.params?.dry_run === true,
+    };
     return true;
 }
 
@@ -210,6 +213,44 @@ async function persistEpochState_ACU(state: TableSnapshotEpochState_ACU): Promis
             logWarn_ACU('[表格快照缓存] 保存 chatMetadata 失败，已保留内存状态:', error);
         }
     }
+}
+
+export async function invalidateTableSnapshotEpoch_ACU(options?: {
+    chatKey?: string;
+    isolationKey?: string;
+}): Promise<boolean> {
+    const chatKey = getResolvedChatKey_ACU(options?.chatKey);
+    const isolationKey = getResolvedIsolationKey_ACU(options?.isolationKey);
+    const scopeKey = makeScopeKey_ACU(chatKey, isolationKey);
+    const removedMemory = epochStateByScope_ACU.delete(scopeKey);
+
+    let removedMetadata = false;
+    const metadata = (SillyTavern_API_ACU as any)?.chatMetadata;
+    if (metadata && typeof metadata === 'object' && !Array.isArray(metadata)) {
+        const existingBag = metadata[TABLE_SNAPSHOT_METADATA_FIELD_ACU];
+        if (existingBag && typeof existingBag === 'object' && existingBag.byIsolation && typeof existingBag.byIsolation === 'object') {
+            if (Object.prototype.hasOwnProperty.call(existingBag.byIsolation, isolationKey)) {
+                const nextByIsolation = { ...existingBag.byIsolation };
+                delete nextByIsolation[isolationKey];
+                metadata[TABLE_SNAPSHOT_METADATA_FIELD_ACU] = {
+                    ...existingBag,
+                    version: TABLE_SNAPSHOT_STATE_VERSION_ACU,
+                    byIsolation: nextByIsolation,
+                };
+                removedMetadata = true;
+                try {
+                    await saveChatMetadataToHost_ACU();
+                } catch (error) {
+                    logWarn_ACU('[表格快照缓存] 清理 chatMetadata 快照失败，已清理内存状态:', error);
+                }
+            }
+        }
+    }
+
+    if (removedMemory || removedMetadata) {
+        logDebug_ACU(`[表格快照缓存] 已作废旧 Epoch 锁存快照，将在下次生成组装上下文时重建 (chat=${chatKey}, isolation=${isolationKey})`);
+    }
+    return removedMemory || removedMetadata;
 }
 
 function escapeCell_ACU(v: any): string {
@@ -570,10 +611,24 @@ function getProjectedData_ACU(mergedData: Record<string, any> | null | undefined
     return mergedData;
 }
 
-function buildActiveWindowCompletedScanText_ACU(chat: any[], anchorPromptStartIndex: number): string {
+export interface BuildTableEpochSnapshotSeedOptions_ACU {
+    completedEndIndex?: number;
+    extraScanText?: string;
+    vectorIndexCodes?: Iterable<string>;
+    vectorRowKeys?: Iterable<string>;
+}
+
+function buildActiveWindowCompletedScanText_ACU(
+    chat: any[],
+    anchorPromptStartIndex: number,
+    completedEndIndex?: number,
+): string {
     if (!Array.isArray(chat) || chat.length === 0) return '';
     const start = Math.max(0, Math.floor(anchorPromptStartIndex));
-    const end = chat[chat.length - 1]?.is_user === true ? chat.length - 2 : chat.length - 1;
+    const defaultEnd = chat[chat.length - 1]?.is_user === true ? chat.length - 2 : chat.length - 1;
+    const end = completedEndIndex !== undefined
+        ? Math.min(chat.length - 1, Math.floor(completedEndIndex))
+        : defaultEnd;
     if (end < start) return '';
     const parts: string[] = [];
     for (let i = start; i <= end; i += 1) {
@@ -591,13 +646,27 @@ export function buildTableEpochSnapshot_ACU(
     mergedData: Record<string, any> | null | undefined,
     chat: any[],
     anchorPromptStartIndex: number,
+    seedOptions?: BuildTableEpochSnapshotSeedOptions_ACU,
 ): { snapshotText: string; includedRowKeys: string[] } {
     const projected = getProjectedData_ACU(mergedData);
     if (!projected) {
         return { snapshotText: '', includedRowKeys: [] };
     }
 
-    const activeWindowScanLower = buildActiveWindowCompletedScanText_ACU(chat, anchorPromptStartIndex);
+    const baseWindowScanLower = buildActiveWindowCompletedScanText_ACU(
+        chat,
+        anchorPromptStartIndex,
+        seedOptions?.completedEndIndex,
+    );
+    const extraScanLower = String(seedOptions?.extraScanText || '').trim().toLowerCase();
+    const activeWindowScanLower = [baseWindowScanLower, extraScanLower].filter(Boolean).join('\n');
+    const vectorIndexCodes = new Set(
+        Array.from(seedOptions?.vectorIndexCodes || []).map((c) => String(c || '').trim()).filter(Boolean),
+    );
+    const vectorRowKeys = new Set(
+        Array.from(seedOptions?.vectorRowKeys || []).map((k) => String(k || '').trim()).filter(Boolean),
+    );
+
     const sheetKeys = getSortedSheetKeys_ACU(projected);
     const globalReadableParts: string[] = [];
     let firstReadableSheetIndex = -1;
@@ -613,6 +682,7 @@ export function buildTableEpochSnapshot_ACU(
             ? String(config.dynamicWindowFilterValue ?? '').trim()
             : '';
         const filterCol = filterColName ? visibleColumns.find((c) => c.header === filterColName) : undefined;
+        const isSummaryOrChronicle = plan.tableName === '纪要表' || plan.tableName === '总结表';
 
         const seededRows: ParsedSplitRow_ACU[] = [];
         for (const r of parsedRows) {
@@ -621,7 +691,12 @@ export function buildTableEpochSnapshot_ACU(
             );
             const keywordMatched = activeWindowScanLower.length > 0
                 && r.keywords.some((kw) => kw.length > 0 && activeWindowScanLower.includes(kw.toLowerCase()));
-            if (inSceneMatched || keywordMatched) {
+            const vectorMatched = isSummaryOrChronicle && (
+                (r.indexCode && vectorIndexCodes.has(r.indexCode))
+                || vectorRowKeys.has(r.rowKey)
+                || (String(r.rawRow[0] ?? '').trim() !== '' && vectorRowKeys.has(String(r.rawRow[0]).trim()))
+            );
+            if (inSceneMatched || keywordMatched || vectorMatched) {
                 seededRows.push(r);
                 includedRowKeys.add(r.rowKey);
             }
@@ -831,6 +906,10 @@ export async function refreshTableSnapshotEpoch_ACU(options?: {
     chatKey?: string;
     isolationKey?: string;
     anchorPromptStartIndex?: number;
+    completedEndIndex?: number;
+    extraScanText?: string;
+    vectorIndexCodes?: Iterable<string>;
+    vectorRowKeys?: Iterable<string>;
 }): Promise<TableSnapshotEpochState_ACU> {
     const chat = Array.isArray(options?.chatInput) ? options!.chatInput : getChatArray_ACU();
     const chatKey = getResolvedChatKey_ACU(options?.chatKey);
@@ -840,7 +919,12 @@ export async function refreshTableSnapshotEpoch_ACU(options?: {
         : getDynamicContextWindowPromptStartIndex_ACU(chat, chatKey);
     const mergedData = options?.mergedData !== undefined ? options.mergedData : currentJsonTableData_ACU;
 
-    const built = buildTableEpochSnapshot_ACU(mergedData, chat, anchorPromptStartIndex);
+    const built = buildTableEpochSnapshot_ACU(mergedData, chat, anchorPromptStartIndex, {
+        completedEndIndex: options?.completedEndIndex,
+        extraScanText: options?.extraScanText,
+        vectorIndexCodes: options?.vectorIndexCodes,
+        vectorRowKeys: options?.vectorRowKeys,
+    });
     const state: TableSnapshotEpochState_ACU = {
         version: TABLE_SNAPSHOT_STATE_VERSION_ACU,
         chatKey,
@@ -867,16 +951,17 @@ export async function collectIncrementalRecallBeforeGeneration_ACU(options?: {
     type?: any;
     params?: any;
     dryRun?: any;
+    hasUserGenerationTrigger?: boolean;
     userInput?: string;
     chatInput?: any[];
     mergedData?: Record<string, any> | null;
     chatKey?: string;
     isolationKey?: string;
-}): Promise<{ applied: boolean; skipped?: boolean; reason?: string; floorIndex?: number; addedRowCount: number }> {
+}): Promise<{ applied: boolean; skipped?: boolean; reason?: string; floorIndex?: number; addedRowCount: number; snapshotLatched?: boolean }> {
     if (!isTableSnapshotCacheModeActive_ACU()) {
         return { applied: false, skipped: true, reason: 'mode_disabled', addedRowCount: 0 };
     }
-    if (options?.dryRun) {
+    if (options?.dryRun || options?.params?.dryRun === true || options?.params?.dry_run === true) {
         return { applied: false, skipped: true, reason: 'dry_run', addedRowCount: 0 };
     }
     if (options?.params?._acu_plot_aborted === true) {
@@ -884,6 +969,14 @@ export async function collectIncrementalRecallBeforeGeneration_ACU(options?: {
     }
     if (isQuietLikeGeneration_ACU(options?.type, options?.params) || options?.params?.automatic_trigger) {
         return { applied: false, skipped: true, reason: 'quiet_or_auto', addedRowCount: 0 };
+    }
+    if (
+        options?.hasUserGenerationTrigger === false
+        && options?.type !== 'regenerate'
+        && options?.type !== 'swipe'
+        && options?.type !== 'continue'
+    ) {
+        return { applied: false, skipped: true, reason: 'no_user_trigger', addedRowCount: 0 };
     }
 
     const chat = Array.isArray(options?.chatInput) ? options!.chatInput : getChatArray_ACU();
@@ -893,18 +986,22 @@ export async function collectIncrementalRecallBeforeGeneration_ACU(options?: {
     const mergedData = options?.mergedData !== undefined ? options.mergedData : currentJsonTableData_ACU;
 
     let epochState = loadEpochStateFromMetadata_ACU(chatKey, isolationKey);
-    if (!epochState || epochState.anchorPromptStartIndex !== currentAnchor) {
-        epochState = await refreshTableSnapshotEpoch_ACU({
-            mergedData,
-            chatInput: chat,
-            chatKey,
-            isolationKey,
-            anchorPromptStartIndex: currentAnchor,
-        });
-    }
+    const isNewEpoch = !epochState || epochState.anchorPromptStartIndex !== currentAnchor;
 
     const isRegenerate = options?.type === 'regenerate';
     if (options?.type === 'swipe') {
+        if (isNewEpoch) {
+            const swipeEnd = chat.length > 0 && !chat[chat.length - 1]?.is_user ? chat.length - 2 : chat.length - 1;
+            await refreshTableSnapshotEpoch_ACU({
+                mergedData,
+                chatInput: chat,
+                chatKey,
+                isolationKey,
+                anchorPromptStartIndex: currentAnchor,
+                completedEndIndex: swipeEnd,
+            });
+            return { applied: false, skipped: true, reason: 'reroll_preserve', addedRowCount: 0, snapshotLatched: true };
+        }
         return { applied: false, skipped: true, reason: 'reroll_preserve', addedRowCount: 0 };
     }
 
@@ -922,6 +1019,18 @@ export async function collectIncrementalRecallBeforeGeneration_ACU(options?: {
             }
         }
         if (lastUserIdx < 0) {
+            if (isNewEpoch) {
+                const regenEnd = chat.length > 0 && !chat[chat.length - 1]?.is_user ? chat.length - 2 : chat.length - 1;
+                await refreshTableSnapshotEpoch_ACU({
+                    mergedData,
+                    chatInput: chat,
+                    chatKey,
+                    isolationKey,
+                    anchorPromptStartIndex: currentAnchor,
+                    completedEndIndex: regenEnd,
+                });
+                return { applied: false, skipped: true, reason: 'reroll_preserve', addedRowCount: 0, snapshotLatched: true };
+            }
             return { applied: false, skipped: true, reason: 'reroll_preserve', addedRowCount: 0 };
         }
         targetFloorIndex = lastUserIdx;
@@ -935,6 +1044,34 @@ export async function collectIncrementalRecallBeforeGeneration_ACU(options?: {
         userInputText = hasTrailingUserMsg
             ? String(lastMsg.mes || options?.userInput || '')
             : String(options?.userInput || options?.params?.prompt || '');
+    }
+
+    // 新 Epoch 首次组装请求时，把保留窗口历史 + 首轮用户输入 + 首轮向量召回结果一次性纳入锁存快照，
+    // 避免首轮召回（例如压缩后因排除数变小而新命中的纪要）落入本轮增量召回。
+    if (isNewEpoch) {
+        const vectorRecallSnapshot = isRegenerate ? null : getLatestSummaryVectorRecallSnapshot_ACU(chatKey, isolationKey);
+        await refreshTableSnapshotEpoch_ACU({
+            mergedData,
+            chatInput: chat,
+            chatKey,
+            isolationKey,
+            anchorPromptStartIndex: currentAnchor,
+            completedEndIndex: targetFloorIndex - 1,
+            extraScanText: userInputText,
+            vectorIndexCodes: vectorRecallSnapshot?.indexCodes,
+            vectorRowKeys: vectorRecallSnapshot?.rowKeys,
+        });
+        return {
+            applied: false,
+            reason: 'epoch_snapshot_latched',
+            floorIndex: targetFloorIndex,
+            addedRowCount: 0,
+            snapshotLatched: true,
+        };
+    }
+
+    if (!epochState) {
+        return { applied: false, reason: 'no_epoch_state', floorIndex: targetFloorIndex, addedRowCount: 0 };
     }
 
     const messageStamp = buildMessageStamp_ACU(targetMsg, userInputText);
@@ -1091,11 +1228,9 @@ export async function pruneTableSnapshotRecallsForChat_ACU(options?: {
 
     const currentAnchor = getDynamicContextWindowPromptStartIndex_ACU(chat, chatKey);
     if (epochState.anchorPromptStartIndex !== currentAnchor) {
-        await refreshTableSnapshotEpoch_ACU({
-            chatInput: chat,
+        await invalidateTableSnapshotEpoch_ACU({
             chatKey,
             isolationKey,
-            anchorPromptStartIndex: currentAnchor,
         });
         return Object.keys(epochState.floorRecalls).length;
     }
@@ -1181,8 +1316,8 @@ export function applyTableSnapshotToPromptMessages_ACU(
         isolationKey?: string;
     },
 ): { applied: boolean; reason: string; insertedRecalls: number; snapshotMode: 'anchor' | 'fallback_insert' | 'none' } {
-    const isDryRun = eventData?.dryRun === true;
     const isArmed = Boolean(activePromptPass_ACU);
+    const isDryRun = eventData?.dryRun === true || activePromptPass_ACU?.dryRun === true;
     if (!isDryRun) {
         disarmTableSnapshotPromptPass_ACU('prompt_ready');
     }
@@ -1215,6 +1350,8 @@ export function applyTableSnapshotToPromptMessages_ACU(
     if (!epochState || epochState.anchorPromptStartIndex !== currentAnchor) {
         const mergedData = options?.mergedData !== undefined ? options.mergedData : currentJsonTableData_ACU;
         const built = buildTableEpochSnapshot_ACU(mergedData, chat, currentAnchor);
+        // 仅用于本次 Prompt 渲染/提示词查看器预览，绝不写入 epochStateByScope_ACU 或 chatMetadata，
+        // 避免提示词查看器（即便未传 dryRun=true）提前消耗新 Epoch 首轮真实发送的锁存机会。
         epochState = {
             version: TABLE_SNAPSHOT_STATE_VERSION_ACU,
             chatKey,
@@ -1225,9 +1362,6 @@ export function applyTableSnapshotToPromptMessages_ACU(
             floorRecalls: {},
             createdAt: Date.now(),
         };
-        if (!isDryRun) {
-            epochStateByScope_ACU.set(makeScopeKey_ACU(chatKey, isolationKey), epochState);
-        }
     }
 
     // 找到 dynamic_context_start 的起始边界：所有活跃对话楼层和召回消息都严格位于它之前
@@ -1374,12 +1508,13 @@ export function getTableSnapshotCacheStats_ACU(options?: {
     const active = isTableSnapshotCacheModeActive_ACU(config);
     const chatKey = getResolvedChatKey_ACU(options?.chatKey);
     const isolationKey = getResolvedIsolationKey_ACU(options?.isolationKey);
+    const currentAnchor = getDynamicContextWindowPromptStartIndex_ACU(undefined, chatKey);
     const epochState = loadEpochStateFromMetadata_ACU(chatKey, isolationKey);
-    if (!epochState) {
+    if (!epochState || epochState.anchorPromptStartIndex !== currentAnchor) {
         return {
             active,
             initialized: false,
-            anchorPromptStartIndex: getDynamicContextWindowPromptStartIndex_ACU(undefined, chatKey),
+            anchorPromptStartIndex: currentAnchor,
             snapshotIncludedRowCount: 0,
             floorRecallCount: 0,
             snapshotCharLength: 0,

@@ -130,20 +130,13 @@ export function hasStoredDynamicContextWindowAnchor_ACU(chatKey?: string): boole
     return false;
 }
 
-function findKeepStartIndexForAiFloor_ACU(chat: any[], aiIndex: number, lowerBound: number): number {
-    let keepStartIndex = aiIndex;
-    for (let j = aiIndex - 1; j >= lowerBound; j -= 1) {
-        const prev = chat[j];
-        if (!prev || isMessageUserManuallyHidden_ACU(chat, j, prev)) {
-            break;
-        }
-        if (prev.is_user === true) {
-            keepStartIndex = j;
-            continue;
-        }
-        break;
-    }
-    return keepStartIndex;
+/**
+ * 收缩/重算后的窗口起点直接落在最老一条保留的 AI 回复楼层上，
+ * 避免在其前方残留下无上文 AI 配对的孤立用户输入（与第 0 楼开场白保持一致的 AI 起步结构，
+ * 防止工具化防截断脚本把孤立用户输入并入 scope="init" 的 get_context 返回值中）。
+ */
+function findKeepStartIndexForAiFloor_ACU(_chat: any[], aiIndex: number, lowerBound: number): number {
+    return Math.max(lowerBound, aiIndex);
 }
 
 /**
@@ -424,7 +417,12 @@ export function computeDynamicContextWindowShrinkPlan_ACU(
         excludeTrailingUserMessage: options.excludeTrailingUserMessage,
     });
 
-    const manualTriggered = options.force === true && stats.activeAiRounds > keepAiRounds;
+    const hasLeadingNonAiBeforeFirstKept =
+        stats.promptStartIndex > 0
+        && stats.activeAiRounds === keepAiRounds
+        && stats.activeAiIndices.length === keepAiRounds
+        && stats.activeAiIndices[0] > stats.promptStartIndex;
+    const manualTriggered = options.force === true && (stats.activeAiRounds > keepAiRounds || hasLeadingNonAiBeforeFirstKept);
     const exceededMax = stats.activeAiRounds > maxAiRounds;
     const elapsedMs = lastTouchAt > 0 ? Math.max(0, now - lastTouchAt) : 0;
     const idleTriggered =
@@ -435,7 +433,11 @@ export function computeDynamicContextWindowShrinkPlan_ACU(
         && elapsedMs >= idleShrinkMinutes * 60_000
         && stats.activeAiRounds > keepAiRounds;
 
-    if ((!manualTriggered && !exceededMax && !idleTriggered) || stats.activeAiIndices.length <= keepAiRounds) {
+    if (
+        (!manualTriggered && !exceededMax && !idleTriggered)
+        || stats.activeAiIndices.length < keepAiRounds
+        || (!hasLeadingNonAiBeforeFirstKept && stats.activeAiIndices.length <= keepAiRounds)
+    ) {
         return {
             shouldShrink: false,
             reason: 'none',

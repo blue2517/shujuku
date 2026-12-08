@@ -77317,20 +77317,13 @@ $CONTENT
         }
         return false;
     }
-    function findKeepStartIndexForAiFloor_ACU(chat, aiIndex, lowerBound) {
-        let keepStartIndex = aiIndex;
-        for (let j = aiIndex - 1; j >= lowerBound; j -= 1) {
-            const prev = chat[j];
-            if (!prev || isMessageUserManuallyHidden_ACU(chat, j, prev)) {
-                break;
-            }
-            if (prev.is_user === true) {
-                keepStartIndex = j;
-                continue;
-            }
-            break;
-        }
-        return keepStartIndex;
+    /**
+     * 收缩/重算后的窗口起点直接落在最老一条保留的 AI 回复楼层上，
+     * 避免在其前方残留下无上文 AI 配对的孤立用户输入（与第 0 楼开场白保持一致的 AI 起步结构，
+     * 防止工具化防截断脚本把孤立用户输入并入 scope="init" 的 get_context 返回值中）。
+     */
+    function findKeepStartIndexForAiFloor_ACU(_chat, aiIndex, lowerBound) {
+        return Math.max(lowerBound, aiIndex);
     }
     /**
      * 纯函数：按照「满 N 截回 M」的正常运行锯齿周期，从当前总 AI 轮数反推此时理应活跃的轮数与起点锚点。
@@ -77554,7 +77547,11 @@ $CONTENT
         const stats = getActiveContextWindowStats_ACU(safeChat, {
             excludeTrailingUserMessage: options.excludeTrailingUserMessage,
         });
-        const manualTriggered = options.force === true && stats.activeAiRounds > keepAiRounds;
+        const hasLeadingNonAiBeforeFirstKept = stats.promptStartIndex > 0
+            && stats.activeAiRounds === keepAiRounds
+            && stats.activeAiIndices.length === keepAiRounds
+            && stats.activeAiIndices[0] > stats.promptStartIndex;
+        const manualTriggered = options.force === true && (stats.activeAiRounds > keepAiRounds || hasLeadingNonAiBeforeFirstKept);
         const exceededMax = stats.activeAiRounds > maxAiRounds;
         const elapsedMs = lastTouchAt > 0 ? Math.max(0, now - lastTouchAt) : 0;
         const idleTriggered = !manualTriggered
@@ -77563,7 +77560,9 @@ $CONTENT
             && lastTouchAt > 0
             && elapsedMs >= idleShrinkMinutes * 60000
             && stats.activeAiRounds > keepAiRounds;
-        if ((!manualTriggered && !exceededMax && !idleTriggered) || stats.activeAiIndices.length <= keepAiRounds) {
+        if ((!manualTriggered && !exceededMax && !idleTriggered)
+            || stats.activeAiIndices.length < keepAiRounds
+            || (!hasLeadingNonAiBeforeFirstKept && stats.activeAiIndices.length <= keepAiRounds)) {
             return {
                 shouldShrink: false,
                 reason: 'none',
@@ -105292,7 +105291,10 @@ $CONTENT
         if (typeof timerId?.unref === 'function') {
             timerId.unref();
         }
-        activePromptPass_ACU = { timerId };
+        activePromptPass_ACU = {
+            timerId,
+            dryRun: options?.dryRun === true || options?.params?.dryRun === true || options?.params?.dry_run === true,
+        };
         return true;
     }
     function disarmTableSnapshotPromptPass_ACU(reason = 'unknown') {
@@ -105364,6 +105366,39 @@ $CONTENT
                 logWarn_ACU('[表格快照缓存] 保存 chatMetadata 失败，已保留内存状态:', error);
             }
         }
+    }
+    async function invalidateTableSnapshotEpoch_ACU(options) {
+        const chatKey = getResolvedChatKey_ACU(options?.chatKey);
+        const isolationKey = getResolvedIsolationKey_ACU(options?.isolationKey);
+        const scopeKey = makeScopeKey_ACU(chatKey, isolationKey);
+        const removedMemory = epochStateByScope_ACU.delete(scopeKey);
+        let removedMetadata = false;
+        const metadata = SillyTavern_API_ACU?.chatMetadata;
+        if (metadata && typeof metadata === 'object' && !Array.isArray(metadata)) {
+            const existingBag = metadata[TABLE_SNAPSHOT_METADATA_FIELD_ACU];
+            if (existingBag && typeof existingBag === 'object' && existingBag.byIsolation && typeof existingBag.byIsolation === 'object') {
+                if (Object.prototype.hasOwnProperty.call(existingBag.byIsolation, isolationKey)) {
+                    const nextByIsolation = { ...existingBag.byIsolation };
+                    delete nextByIsolation[isolationKey];
+                    metadata[TABLE_SNAPSHOT_METADATA_FIELD_ACU] = {
+                        ...existingBag,
+                        version: TABLE_SNAPSHOT_STATE_VERSION_ACU,
+                        byIsolation: nextByIsolation,
+                    };
+                    removedMetadata = true;
+                    try {
+                        await saveChatMetadataToHost_ACU();
+                    }
+                    catch (error) {
+                        logWarn_ACU('[表格快照缓存] 清理 chatMetadata 快照失败，已清理内存状态:', error);
+                    }
+                }
+            }
+        }
+        if (removedMemory || removedMetadata) {
+            logDebug_ACU(`[表格快照缓存] 已作废旧 Epoch 锁存快照，将在下次生成组装上下文时重建 (chat=${chatKey}, isolation=${isolationKey})`);
+        }
+        return removedMemory || removedMetadata;
     }
     function escapeCell_ACU(v) {
         return v === null || v === undefined ? '' : String(v);
@@ -105633,11 +105668,14 @@ $CONTENT
         }
         return mergedData;
     }
-    function buildActiveWindowCompletedScanText_ACU(chat, anchorPromptStartIndex) {
+    function buildActiveWindowCompletedScanText_ACU(chat, anchorPromptStartIndex, completedEndIndex) {
         if (!Array.isArray(chat) || chat.length === 0)
             return '';
         const start = Math.max(0, Math.floor(anchorPromptStartIndex));
-        const end = chat[chat.length - 1]?.is_user === true ? chat.length - 2 : chat.length - 1;
+        const defaultEnd = chat[chat.length - 1]?.is_user === true ? chat.length - 2 : chat.length - 1;
+        const end = completedEndIndex !== undefined
+            ? Math.min(chat.length - 1, Math.floor(completedEndIndex))
+            : defaultEnd;
         if (end < start)
             return '';
         const parts = [];
@@ -105652,12 +105690,16 @@ $CONTENT
         }
         return parts.join('\n').toLowerCase();
     }
-    function buildTableEpochSnapshot_ACU(mergedData, chat, anchorPromptStartIndex) {
+    function buildTableEpochSnapshot_ACU(mergedData, chat, anchorPromptStartIndex, seedOptions) {
         const projected = getProjectedData_ACU(mergedData);
         if (!projected) {
             return { snapshotText: '', includedRowKeys: [] };
         }
-        const activeWindowScanLower = buildActiveWindowCompletedScanText_ACU(chat, anchorPromptStartIndex);
+        const baseWindowScanLower = buildActiveWindowCompletedScanText_ACU(chat, anchorPromptStartIndex, seedOptions?.completedEndIndex);
+        const extraScanLower = String(seedOptions?.extraScanText || '').trim().toLowerCase();
+        const activeWindowScanLower = [baseWindowScanLower, extraScanLower].filter(Boolean).join('\n');
+        const vectorIndexCodes = new Set(Array.from(seedOptions?.vectorIndexCodes || []).map((c) => String(c || '').trim()).filter(Boolean));
+        const vectorRowKeys = new Set(Array.from(seedOptions?.vectorRowKeys || []).map((k) => String(k || '').trim()).filter(Boolean));
         const sheetKeys = getSortedSheetKeys_ACU(projected);
         const globalReadableParts = [];
         let firstReadableSheetIndex = -1;
@@ -105672,12 +105714,16 @@ $CONTENT
                 ? String(config.dynamicWindowFilterValue ?? '').trim()
                 : '';
             const filterCol = filterColName ? visibleColumns.find((c) => c.header === filterColName) : undefined;
+            const isSummaryOrChronicle = plan.tableName === '纪要表' || plan.tableName === '总结表';
             const seededRows = [];
             for (const r of parsedRows) {
                 const inSceneMatched = Boolean(filterCol && filterVal !== '' && String(r.rawRow[filterCol.sourceIndex] ?? '').trim() === filterVal);
                 const keywordMatched = activeWindowScanLower.length > 0
                     && r.keywords.some((kw) => kw.length > 0 && activeWindowScanLower.includes(kw.toLowerCase()));
-                if (inSceneMatched || keywordMatched) {
+                const vectorMatched = isSummaryOrChronicle && ((r.indexCode && vectorIndexCodes.has(r.indexCode))
+                    || vectorRowKeys.has(r.rowKey)
+                    || (String(r.rawRow[0] ?? '').trim() !== '' && vectorRowKeys.has(String(r.rawRow[0]).trim())));
+                if (inSceneMatched || keywordMatched || vectorMatched) {
                     seededRows.push(r);
                     includedRowKeys.add(r.rowKey);
                 }
@@ -105861,7 +105907,12 @@ $CONTENT
             ? Math.max(0, Math.floor(Number(options.anchorPromptStartIndex) || 0))
             : getDynamicContextWindowPromptStartIndex_ACU(chat, chatKey);
         const mergedData = options?.mergedData !== undefined ? options.mergedData : currentJsonTableData_ACU;
-        const built = buildTableEpochSnapshot_ACU(mergedData, chat, anchorPromptStartIndex);
+        const built = buildTableEpochSnapshot_ACU(mergedData, chat, anchorPromptStartIndex, {
+            completedEndIndex: options?.completedEndIndex,
+            extraScanText: options?.extraScanText,
+            vectorIndexCodes: options?.vectorIndexCodes,
+            vectorRowKeys: options?.vectorRowKeys,
+        });
         const state = {
             version: TABLE_SNAPSHOT_STATE_VERSION_ACU,
             chatKey,
@@ -105884,7 +105935,7 @@ $CONTENT
         if (!isTableSnapshotCacheModeActive_ACU()) {
             return { applied: false, skipped: true, reason: 'mode_disabled', addedRowCount: 0 };
         }
-        if (options?.dryRun) {
+        if (options?.dryRun || options?.params?.dryRun === true || options?.params?.dry_run === true) {
             return { applied: false, skipped: true, reason: 'dry_run', addedRowCount: 0 };
         }
         if (options?.params?._acu_plot_aborted === true) {
@@ -105893,23 +105944,33 @@ $CONTENT
         if (isQuietLikeGeneration_ACU(options?.type, options?.params) || options?.params?.automatic_trigger) {
             return { applied: false, skipped: true, reason: 'quiet_or_auto', addedRowCount: 0 };
         }
+        if (options?.hasUserGenerationTrigger === false
+            && options?.type !== 'regenerate'
+            && options?.type !== 'swipe'
+            && options?.type !== 'continue') {
+            return { applied: false, skipped: true, reason: 'no_user_trigger', addedRowCount: 0 };
+        }
         const chat = Array.isArray(options?.chatInput) ? options.chatInput : getChatArray_ACU();
         const chatKey = getResolvedChatKey_ACU(options?.chatKey);
         const isolationKey = getResolvedIsolationKey_ACU(options?.isolationKey);
         const currentAnchor = getDynamicContextWindowPromptStartIndex_ACU(chat, chatKey);
         const mergedData = options?.mergedData !== undefined ? options.mergedData : currentJsonTableData_ACU;
         let epochState = loadEpochStateFromMetadata_ACU(chatKey, isolationKey);
-        if (!epochState || epochState.anchorPromptStartIndex !== currentAnchor) {
-            epochState = await refreshTableSnapshotEpoch_ACU({
-                mergedData,
-                chatInput: chat,
-                chatKey,
-                isolationKey,
-                anchorPromptStartIndex: currentAnchor,
-            });
-        }
+        const isNewEpoch = !epochState || epochState.anchorPromptStartIndex !== currentAnchor;
         const isRegenerate = options?.type === 'regenerate';
         if (options?.type === 'swipe') {
+            if (isNewEpoch) {
+                const swipeEnd = chat.length > 0 && !chat[chat.length - 1]?.is_user ? chat.length - 2 : chat.length - 1;
+                await refreshTableSnapshotEpoch_ACU({
+                    mergedData,
+                    chatInput: chat,
+                    chatKey,
+                    isolationKey,
+                    anchorPromptStartIndex: currentAnchor,
+                    completedEndIndex: swipeEnd,
+                });
+                return { applied: false, skipped: true, reason: 'reroll_preserve', addedRowCount: 0, snapshotLatched: true };
+            }
             return { applied: false, skipped: true, reason: 'reroll_preserve', addedRowCount: 0 };
         }
         let targetFloorIndex = chat.length;
@@ -105925,6 +105986,18 @@ $CONTENT
                 }
             }
             if (lastUserIdx < 0) {
+                if (isNewEpoch) {
+                    const regenEnd = chat.length > 0 && !chat[chat.length - 1]?.is_user ? chat.length - 2 : chat.length - 1;
+                    await refreshTableSnapshotEpoch_ACU({
+                        mergedData,
+                        chatInput: chat,
+                        chatKey,
+                        isolationKey,
+                        anchorPromptStartIndex: currentAnchor,
+                        completedEndIndex: regenEnd,
+                    });
+                    return { applied: false, skipped: true, reason: 'reroll_preserve', addedRowCount: 0, snapshotLatched: true };
+                }
                 return { applied: false, skipped: true, reason: 'reroll_preserve', addedRowCount: 0 };
             }
             targetFloorIndex = lastUserIdx;
@@ -105939,6 +106012,32 @@ $CONTENT
             userInputText = hasTrailingUserMsg
                 ? String(lastMsg.mes || options?.userInput || '')
                 : String(options?.userInput || options?.params?.prompt || '');
+        }
+        // 新 Epoch 首次组装请求时，把保留窗口历史 + 首轮用户输入 + 首轮向量召回结果一次性纳入锁存快照，
+        // 避免首轮召回（例如压缩后因排除数变小而新命中的纪要）落入本轮增量召回。
+        if (isNewEpoch) {
+            const vectorRecallSnapshot = isRegenerate ? null : getLatestSummaryVectorRecallSnapshot_ACU(chatKey, isolationKey);
+            await refreshTableSnapshotEpoch_ACU({
+                mergedData,
+                chatInput: chat,
+                chatKey,
+                isolationKey,
+                anchorPromptStartIndex: currentAnchor,
+                completedEndIndex: targetFloorIndex - 1,
+                extraScanText: userInputText,
+                vectorIndexCodes: vectorRecallSnapshot?.indexCodes,
+                vectorRowKeys: vectorRecallSnapshot?.rowKeys,
+            });
+            return {
+                applied: false,
+                reason: 'epoch_snapshot_latched',
+                floorIndex: targetFloorIndex,
+                addedRowCount: 0,
+                snapshotLatched: true,
+            };
+        }
+        if (!epochState) {
+            return { applied: false, reason: 'no_epoch_state', floorIndex: targetFloorIndex, addedRowCount: 0 };
         }
         const messageStamp = buildMessageStamp_ACU(targetMsg, userInputText);
         // 清理被窗口截断或删楼淘汰的召回记录
@@ -106074,11 +106173,9 @@ $CONTENT
             return 0;
         const currentAnchor = getDynamicContextWindowPromptStartIndex_ACU(chat, chatKey);
         if (epochState.anchorPromptStartIndex !== currentAnchor) {
-            await refreshTableSnapshotEpoch_ACU({
-                chatInput: chat,
+            await invalidateTableSnapshotEpoch_ACU({
                 chatKey,
                 isolationKey,
-                anchorPromptStartIndex: currentAnchor,
             });
             return Object.keys(epochState.floorRecalls).length;
         }
@@ -106158,8 +106255,8 @@ $CONTENT
         return false;
     }
     function applyTableSnapshotToPromptMessages_ACU(eventData, options) {
-        const isDryRun = eventData?.dryRun === true;
         const isArmed = Boolean(activePromptPass_ACU);
+        const isDryRun = eventData?.dryRun === true || activePromptPass_ACU?.dryRun === true;
         if (!isDryRun) {
             disarmTableSnapshotPromptPass_ACU('prompt_ready');
         }
@@ -106188,6 +106285,8 @@ $CONTENT
         if (!epochState || epochState.anchorPromptStartIndex !== currentAnchor) {
             const mergedData = options?.mergedData !== undefined ? options.mergedData : currentJsonTableData_ACU;
             const built = buildTableEpochSnapshot_ACU(mergedData, chat, currentAnchor);
+            // 仅用于本次 Prompt 渲染/提示词查看器预览，绝不写入 epochStateByScope_ACU 或 chatMetadata，
+            // 避免提示词查看器（即便未传 dryRun=true）提前消耗新 Epoch 首轮真实发送的锁存机会。
             epochState = {
                 version: TABLE_SNAPSHOT_STATE_VERSION_ACU,
                 chatKey,
@@ -106198,9 +106297,6 @@ $CONTENT
                 floorRecalls: {},
                 createdAt: Date.now(),
             };
-            if (!isDryRun) {
-                epochStateByScope_ACU.set(makeScopeKey_ACU(chatKey, isolationKey), epochState);
-            }
         }
         // 找到 dynamic_context_start 的起始边界：所有活跃对话楼层和召回消息都严格位于它之前
         let dynamicTailStartIdx = promptMessages.length;
@@ -106332,12 +106428,13 @@ $CONTENT
         const active = isTableSnapshotCacheModeActive_ACU(config);
         const chatKey = getResolvedChatKey_ACU(options?.chatKey);
         const isolationKey = getResolvedIsolationKey_ACU(options?.isolationKey);
+        const currentAnchor = getDynamicContextWindowPromptStartIndex_ACU(undefined, chatKey);
         const epochState = loadEpochStateFromMetadata_ACU(chatKey, isolationKey);
-        if (!epochState) {
+        if (!epochState || epochState.anchorPromptStartIndex !== currentAnchor) {
             return {
                 active,
                 initialized: false,
-                anchorPromptStartIndex: getDynamicContextWindowPromptStartIndex_ACU(undefined, chatKey),
+                anchorPromptStartIndex: currentAnchor,
                 snapshotIncludedRowCount: 0,
                 floorRecallCount: 0,
                 snapshotCharLength: 0,
@@ -106773,8 +106870,12 @@ $CONTENT
                 // [剧情推进] 拦截用户输入进行剧情规划
                 if (SillyTavern_API_ACU.eventTypes.GENERATION_AFTER_COMMANDS) {
                     SillyTavern_API_ACU.eventSource.on(SillyTavern_API_ACU.eventTypes.GENERATION_AFTER_COMMANDS, async (type, params, dryRun) => {
-                        // 前置过滤（纯 UI/宿主层判断）
-                        if (!params?._acu_dynamic_window_processed && shouldRunDynamicContextWindowForGeneration_ACU(type, params, dryRun)) {
+                        const hasFreshUserTrigger = hasFreshUserGenerationTrigger_ACU().result;
+                        const isExplicitNonSendGeneration = type === 'regenerate' || type === 'swipe' || type === 'continue';
+                        // 前置过滤（纯 UI/宿主层判断；无真实发送意图/非续写时跳过自动收缩，避免「提示词查看器」误触发收缩）
+                        if (!params?._acu_dynamic_window_processed
+                            && (hasFreshUserTrigger || type === 'continue')
+                            && shouldRunDynamicContextWindowForGeneration_ACU(type, params, dryRun)) {
                             try {
                                 await applyDynamicContextWindowBeforeGeneration_ACU({
                                     type,
@@ -106791,6 +106892,7 @@ $CONTENT
                             return;
                         const shouldProcessSummaryVectorIndex = shouldProcessSummaryVectorIndexForGeneration_ACU(type, params, dryRun);
                         const shouldProcessPlot = shouldProcessPlotForGeneration_ACU(type, params, dryRun);
+                        const hasRealGenerationTrigger = hasFreshUserTrigger || shouldProcessSummaryVectorIndex || shouldProcessPlot;
                         const shouldEnsureInitialSeed = !dryRun
                             && type !== 'regenerate'
                             && !params?.automatic_trigger
@@ -106820,6 +106922,7 @@ $CONTENT
                                     type,
                                     params,
                                     dryRun,
+                                    hasUserGenerationTrigger: hasRealGenerationTrigger,
                                     userInput: finalUserInput !== undefined ? finalUserInput : lastUserTextForRecall,
                                 });
                             }
@@ -106829,10 +106932,16 @@ $CONTENT
                         };
                         if (!shouldProcessSummaryVectorIndex && !shouldProcessPlot) {
                             await collectIncrementalRecallAfterPlot();
+                            if (hasFreshUserTrigger) {
+                                consumeUserGenerationTrigger_ACU();
+                            }
                             return;
                         }
                         if (!shouldProcessPlot) {
                             await collectIncrementalRecallAfterPlot();
+                            if (hasFreshUserTrigger || isExplicitNonSendGeneration) {
+                                consumeUserGenerationTrigger_ACU();
+                            }
                             return;
                         }
                         if (type === 'regenerate' || isProcessing_Plot_ACU) {
@@ -133887,7 +133996,7 @@ Expected function or array of functions, received type ${typeof value}.`
                     const initRes = await initializeDynamicContextWindowIfNeeded_ACU();
                     if (tableSnapshotEnabled.value) {
                         await deleteAllGeneratedEntries_ACU$1();
-                        await refreshTableSnapshotEpoch_ACU();
+                        await invalidateTableSnapshotEpoch_ACU();
                     }
                     refreshStats();
                     if (initRes.initialized) {
@@ -133926,9 +134035,9 @@ Expected function or array of functions, received type ${typeof value}.`
             if (next && !prev && enabled.value) {
                 try {
                     await deleteAllGeneratedEntries_ACU$1();
-                    const epochState = await refreshTableSnapshotEpoch_ACU();
+                    await invalidateTableSnapshotEpoch_ACU();
                     refreshStats();
-                    toast.success(`已开启表格锁存快照与增量召回（旁路世界书）：已清除 ACU 世界书条目，并锁存 ${epochState.includedRowKeys.length} 条记录至第 ${epochState.anchorPromptStartIndex} 层锚点。`);
+                    toast.success(`已开启表格锁存快照与增量召回（旁路世界书）：已清除 ACU 世界书条目，将在下次生成组装上下文时结合首轮召回构建并锁存新快照（锚点第 ${snapshotStats.value.anchorPromptStartIndex} 层）。`);
                 }
                 catch (error) {
                     toast.error(`初始化表格锁存快照失败：${error?.message || String(error)}`);
@@ -134026,8 +134135,8 @@ Expected function or array of functions, received type ${typeof value}.`
         async function shrinkNow() {
             try {
                 const res = await shrinkDynamicContextWindowNow_ACU();
-                if (isTableSnapshotCacheModeActive_ACU()) {
-                    await refreshTableSnapshotEpoch_ACU();
+                if (isTableSnapshotCacheModeActive_ACU() && res.hiddenCount > 0) {
+                    await invalidateTableSnapshotEpoch_ACU();
                 }
                 refreshStats();
                 if (res.hiddenCount > 0) {
@@ -134046,8 +134155,8 @@ Expected function or array of functions, received type ${typeof value}.`
         async function recalculateWindow() {
             try {
                 const res = await recalculateDynamicContextWindowAnchor_ACU();
-                if (isTableSnapshotCacheModeActive_ACU()) {
-                    await refreshTableSnapshotEpoch_ACU();
+                if (isTableSnapshotCacheModeActive_ACU() && res.changed) {
+                    await invalidateTableSnapshotEpoch_ACU();
                 }
                 refreshStats();
                 if (res.changed) {
@@ -134066,8 +134175,8 @@ Expected function or array of functions, received type ${typeof value}.`
         async function restoreAll() {
             try {
                 const res = await restoreAllHiddenFloors_ACU();
-                if (isTableSnapshotCacheModeActive_ACU()) {
-                    await refreshTableSnapshotEpoch_ACU();
+                if (isTableSnapshotCacheModeActive_ACU() && res.restoredCount > 0) {
+                    await invalidateTableSnapshotEpoch_ACU();
                 }
                 refreshStats();
                 if (res.restoredCount > 0) {
@@ -136631,8 +136740,8 @@ Expected function or array of functions, received type ${typeof value}.`
         }
     });
 
-    injectSfcStyle("\n.acu-plot-preset-panel__status-line[data-v-43636743] {\r\n  margin: 0 0 10px;\r\n  font-size: var(--acu-font-size-body, 12px);\r\n  line-height: var(--acu-line-height-body, 1.45);\n}\n.acu-plot-preset-panel__select-row[data-v-43636743] {\r\n  display: grid;\r\n  grid-template-columns: minmax(0, 1fr) repeat(3, max-content);\r\n  gap: 6px;\r\n  align-items: stretch;\r\n  margin-bottom: 12px;\r\n  min-width: 0;\n}\n.acu-plot-preset-panel__context-grid[data-v-43636743] {\r\n  display: grid;\r\n  grid-template-columns: repeat(2, minmax(0, 1fr));\r\n  gap: 12px;\r\n  margin-top: 12px;\n}\n.acu-plot-preset-panel__context-full[data-v-43636743] {\r\n  grid-column: 1 / -1;\n}\n.acu-plot-preset-panel__dynamic-preview[data-v-43636743] {\r\n  margin: 6px 0 0;\r\n  font-size: var(--acu-font-size-caption, 11px);\r\n  color: var(--acu-accent, var(--acu-text-2));\r\n  line-height: 1.4;\n}\n.acu-plot-preset-panel__dynamic-window-card[data-v-43636743] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 10px;\r\n  padding: 12px;\r\n  border-radius: var(--acu-radius-md, 8px);\r\n  background: var(--acu-bg-1, rgba(255, 255, 255, 0.03));\r\n  border: 1px solid var(--acu-border-1, rgba(255, 255, 255, 0.08));\n}\n.acu-plot-preset-panel__dynamic-window-params[data-v-43636743] {\r\n  display: grid;\r\n  grid-template-columns: repeat(3, minmax(0, 1fr));\r\n  gap: 10px;\n}\n.acu-plot-preset-panel__dynamic-window-footer[data-v-43636743] {\r\n  display: flex;\r\n  flex-wrap: wrap;\r\n  align-items: center;\r\n  justify-content: space-between;\r\n  gap: 8px;\n}\n.acu-plot-preset-panel__dynamic-window-status[data-v-43636743] {\r\n  font-size: var(--acu-font-size-caption, 11px);\r\n  color: var(--acu-text-2);\n}\n.acu-plot-preset-panel__dynamic-window-actions[data-v-43636743] {\r\n  display: inline-flex;\r\n  flex-wrap: wrap;\r\n  gap: 6px;\n}\n@media (max-width: 640px) {\n.acu-plot-preset-panel__context-grid[data-v-43636743] {\r\n    grid-template-columns: 1fr;\n}\n.acu-plot-preset-panel__dynamic-window-params[data-v-43636743] {\r\n    grid-template-columns: 1fr;\n}\n}\r\n", "src/presentation-v2/components/PlotPresetPanel.vue#style-0-43636743");
-    var PlotPresetPanel_vue_vue_type_style_index_0_scoped_43636743_lang = null;
+    injectSfcStyle("\n.acu-plot-preset-panel__status-line[data-v-b4847347] {\r\n  margin: 0 0 10px;\r\n  font-size: var(--acu-font-size-body, 12px);\r\n  line-height: var(--acu-line-height-body, 1.45);\n}\n.acu-plot-preset-panel__select-row[data-v-b4847347] {\r\n  display: grid;\r\n  grid-template-columns: minmax(0, 1fr) repeat(3, max-content);\r\n  gap: 6px;\r\n  align-items: stretch;\r\n  margin-bottom: 12px;\r\n  min-width: 0;\n}\n.acu-plot-preset-panel__context-grid[data-v-b4847347] {\r\n  display: grid;\r\n  grid-template-columns: repeat(2, minmax(0, 1fr));\r\n  gap: 12px;\r\n  margin-top: 12px;\n}\n.acu-plot-preset-panel__context-full[data-v-b4847347] {\r\n  grid-column: 1 / -1;\n}\n.acu-plot-preset-panel__dynamic-preview[data-v-b4847347] {\r\n  margin: 6px 0 0;\r\n  font-size: var(--acu-font-size-caption, 11px);\r\n  color: var(--acu-accent, var(--acu-text-2));\r\n  line-height: 1.4;\n}\n.acu-plot-preset-panel__dynamic-window-card[data-v-b4847347] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 10px;\r\n  padding: 12px;\r\n  border-radius: var(--acu-radius-md, 8px);\r\n  background: var(--acu-bg-1, rgba(255, 255, 255, 0.03));\r\n  border: 1px solid var(--acu-border-1, rgba(255, 255, 255, 0.08));\n}\n.acu-plot-preset-panel__dynamic-window-params[data-v-b4847347] {\r\n  display: grid;\r\n  grid-template-columns: repeat(3, minmax(0, 1fr));\r\n  gap: 10px;\n}\n.acu-plot-preset-panel__dynamic-window-footer[data-v-b4847347] {\r\n  display: flex;\r\n  flex-wrap: wrap;\r\n  align-items: center;\r\n  justify-content: space-between;\r\n  gap: 8px;\n}\n.acu-plot-preset-panel__dynamic-window-status[data-v-b4847347] {\r\n  font-size: var(--acu-font-size-caption, 11px);\r\n  color: var(--acu-text-2);\n}\n.acu-plot-preset-panel__dynamic-window-actions[data-v-b4847347] {\r\n  display: inline-flex;\r\n  flex-wrap: wrap;\r\n  gap: 6px;\n}\n@media (max-width: 640px) {\n.acu-plot-preset-panel__context-grid[data-v-b4847347] {\r\n    grid-template-columns: 1fr;\n}\n.acu-plot-preset-panel__dynamic-window-params[data-v-b4847347] {\r\n    grid-template-columns: 1fr;\n}\n}\r\n", "src/presentation-v2/components/PlotPresetPanel.vue#style-0-b4847347");
+    var PlotPresetPanel_vue_vue_type_style_index_0_scoped_b4847347_lang = null;
 
     const _hoisted_1$F = { class: "acu-text__value" };
     const _hoisted_2$y = { class: "acu-text__value" };
@@ -136871,7 +136980,7 @@ Expected function or array of functions, received type ${typeof value}.`
 						}, null, 8, ["model-value", "disabled"]), $setup.dynamicWindow.snapshotStats.value.active ? (openBlock(), createElementBlock(
 							"p",
 							_hoisted_7$g,
-							toDisplayString($setup.dynamicWindow.snapshotStats.value.initialized ? `快照已锁存（锚点第 ${$setup.dynamicWindow.snapshotStats.value.anchorPromptStartIndex} 层，含 ${$setup.dynamicWindow.snapshotStats.value.snapshotIncludedRowCount} 条拆分/常驻行，当前区间增量召回 ${$setup.dynamicWindow.snapshotStats.value.floorRecallCount} 层）` : "快照模式已激活，将在下次生成前自动生成 Epoch 锁存快照（ACU 世界书已旁路）。"),
+							toDisplayString($setup.dynamicWindow.snapshotStats.value.initialized ? `快照已锁存（锚点第 ${$setup.dynamicWindow.snapshotStats.value.anchorPromptStartIndex} 层，含 ${$setup.dynamicWindow.snapshotStats.value.snapshotIncludedRowCount} 条拆分/常驻行，当前区间增量召回 ${$setup.dynamicWindow.snapshotStats.value.floorRecallCount} 层）` : `快照待构建（锚点第 ${$setup.dynamicWindow.snapshotStats.value.anchorPromptStartIndex} 层，将在下次生成组装上下文时结合首轮召回构建并锁存，ACU 世界书已旁路）`),
 							1
 							/* TEXT */
 						)) : createCommentVNode("v-if", true)]),
@@ -137020,7 +137129,7 @@ Expected function or array of functions, received type ${typeof value}.`
 		_: 1
 	}, 8, ["title", "description"]);
     }
-    var PlotPresetPanel = /*#__PURE__*/ _export_sfc(_sfc_main$F, [["render", _sfc_render$F], ["__scopeId", "data-v-43636743"]]);
+    var PlotPresetPanel = /*#__PURE__*/ _export_sfc(_sfc_main$F, [["render", _sfc_render$F], ["__scopeId", "data-v-b4847347"]]);
 
     var _sfc_main$E = /*@__PURE__*/ defineComponent({
         __name: 'TablePresetDrawer',
