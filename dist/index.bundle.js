@@ -105415,7 +105415,7 @@ $CONTENT
     const ACU_RECALL_START_TAG_ACU = '<!-- acu_recall_start -->';
     const ACU_RECALL_END_TAG_ACU = '<!-- acu_recall_end -->';
     const ACU_RECALL_MARKER_RE_ACU = /<!--\s*acu_recall_(?:start|end)\s*-->/i;
-    const TABLE_SNAPSHOT_STATE_VERSION_ACU = 3;
+    const TABLE_SNAPSHOT_STATE_VERSION_ACU = 4;
     const DYNAMIC_CONTEXT_START_RE_ACU = /<!--\s*dynamic_context_start\s*-->/i;
     const PROMPT_PASS_FAILSAFE_TIMEOUT_MS_ACU = 10000;
     const READABLE_WRAPPER_START_ACU = '<最新数据与记录>\n以下是在这个时间点，当前场景下剧情相关的最新数据与记录，你在进行剧情分析时必须以此最新的数据为准，以下数据与记录的优先级高于其他任何背景设定：';
@@ -105516,6 +105516,7 @@ $CONTENT
                 : 0,
             snapshotText: typeof raw.snapshotText === 'string' ? raw.snapshotText : '',
             includedRowKeys: Array.isArray(raw.includedRowKeys) ? raw.includedRowKeys.map(String) : [],
+            recallableRowKeys: Array.isArray(raw.recallableRowKeys) ? raw.recallableRowKeys.map(String) : [],
             floorRecalls: raw.floorRecalls && typeof raw.floorRecalls === 'object' ? { ...raw.floorRecalls } : {},
             createdAt: Number.isFinite(Number(raw.createdAt)) ? Number(raw.createdAt) : Date.now(),
         };
@@ -105872,7 +105873,7 @@ $CONTENT
     function buildTableEpochSnapshot_ACU(mergedData, chat, anchorPromptStartIndex, seedOptions) {
         const projected = getProjectedData_ACU(mergedData);
         if (!projected) {
-            return { snapshotText: '', includedRowKeys: [] };
+            return { snapshotText: '', includedRowKeys: [], recallableRowKeys: [] };
         }
         const baseWindowScanLower = buildActiveWindowCompletedScanText_ACU(chat, anchorPromptStartIndex, seedOptions?.completedEndIndex);
         const extraScanLower = String(seedOptions?.extraScanText || '').trim().toLowerCase();
@@ -105884,6 +105885,7 @@ $CONTENT
         let firstReadableSheetIndex = -1;
         const positionedSections = [];
         const includedRowKeys = new Set();
+        const recallableRowKeys = new Set();
         const collectSeededSplitRows = (plan) => {
             const { config, parsedRows, visibleColumns } = plan;
             const filterColName = config.dynamicWindowEnabled === true
@@ -105905,6 +105907,9 @@ $CONTENT
                 if (inSceneMatched || keywordMatched || vectorMatched) {
                     seededRows.push(r);
                     includedRowKeys.add(r.rowKey);
+                }
+                else {
+                    recallableRowKeys.add(r.rowKey);
                 }
             }
             return seededRows;
@@ -106076,6 +106081,7 @@ $CONTENT
         return {
             snapshotText: positionedSections.map((s) => s.content).join('\n\n').trim(),
             includedRowKeys: [...includedRowKeys],
+            recallableRowKeys: [...recallableRowKeys].filter((key) => !includedRowKeys.has(key)),
         };
     }
     async function refreshTableSnapshotEpoch_ACU(options) {
@@ -106099,11 +106105,12 @@ $CONTENT
             anchorPromptStartIndex,
             snapshotText: built.snapshotText,
             includedRowKeys: built.includedRowKeys,
+            recallableRowKeys: built.recallableRowKeys,
             floorRecalls: {},
             createdAt: Date.now(),
         };
         await persistEpochState_ACU(state);
-        logDebug_ACU(`[表格快照缓存] 已刷新 Epoch 锁存快照: anchor=${anchorPromptStartIndex}, seededRows=${state.includedRowKeys.length}, chars=${state.snapshotText.length}`);
+        logDebug_ACU(`[表格快照缓存] 已刷新 Epoch 锁存快照: anchor=${anchorPromptStartIndex}, seededRows=${state.includedRowKeys.length}, recallableRows=${state.recallableRowKeys.length}, chars=${state.snapshotText.length}`);
         return state;
     }
     function buildMessageStamp_ACU(_msg, text) {
@@ -106267,10 +106274,13 @@ $CONTENT
         const vectorRecallSnapshot = isRegenerate ? null : getLatestSummaryVectorRecallSnapshot_ACU(chatKey, isolationKey);
         const vectorIndexCodes = new Set((vectorRecallSnapshot?.indexCodes || []).map((c) => c.trim()).filter(Boolean));
         const vectorRowKeys = new Set((vectorRecallSnapshot?.rowKeys || []).map((k) => k.trim()).filter(Boolean));
+        // 仅允许召回“锁存时刻已存在但未进入前缀快照”的拆分表旧条目；
+        // 锁存后新写入的角色/势力/纪要，其原文仍在当前活跃窗口内，无需在当前 Epoch 重复插入增量召回。
+        const recallableRowKeySet = new Set(epochState.recallableRowKeys || []);
         const projected = getProjectedData_ACU(mergedData);
         const addedPositionedSections = [];
         const addedRowKeys = [];
-        if (projected) {
+        if (projected && recallableRowKeySet.size > 0) {
             const sheetKeys = getSortedSheetKeys_ACU(projected);
             for (let sheetIndex = 0; sheetIndex < sheetKeys.length; sheetIndex += 1) {
                 const sheetKey = sheetKeys[sheetIndex];
@@ -106283,7 +106293,7 @@ $CONTENT
                 const isSummaryOrChronicle = plan.tableName === '纪要表' || plan.tableName === '总结表';
                 const newlyRecalled = [];
                 for (const r of plan.parsedRows) {
-                    if (alreadyIncludedKeys.has(r.rowKey))
+                    if (alreadyIncludedKeys.has(r.rowKey) || !recallableRowKeySet.has(r.rowKey))
                         continue;
                     const keywordHit = turnScanLower.length > 0
                         && r.keywords.some((kw) => kw.length > 0 && turnScanLower.includes(kw.toLowerCase()));
@@ -106473,6 +106483,7 @@ $CONTENT
                 anchorPromptStartIndex: currentAnchor,
                 snapshotText: built.snapshotText,
                 includedRowKeys: built.includedRowKeys,
+                recallableRowKeys: built.recallableRowKeys,
                 floorRecalls: {},
                 createdAt: Date.now(),
             };

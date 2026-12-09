@@ -201,6 +201,12 @@ describe('table-snapshot-cache', () => {
     expect(built.includedRowKeys).toContain('sheet_chars::id::c1');
     expect(built.includedRowKeys).toContain('sheet_chars::id::c2');
     expect(built.includedRowKeys).not.toContain('sheet_chars::id::c3');
+    expect(built.recallableRowKeys).toContain('sheet_chars::id::c3');
+    expect(built.recallableRowKeys).toContain('sheet_chronicle::id::k1');
+    expect(built.recallableRowKeys).toContain('sheet_chronicle::id::k2');
+    expect(built.recallableRowKeys).toContain('sheet_chronicle::id::k3');
+    expect(built.recallableRowKeys).not.toContain('sheet_chars::id::c1');
+    expect(built.recallableRowKeys).not.toContain('sheet_chars::id::c2');
   });
 
   it('collects strictly additive incremental recalls (vector + keyword), deduplicates across floors, and preserves on regenerate/swipe', async () => {
@@ -500,7 +506,7 @@ describe('table-snapshot-cache', () => {
       rebuilt.snapshotText.indexOf('<近期活跃组织势力>'),
     );
 
-    // 4. Stale version=1 metadata is automatically invalidated and rebuilt into version=3 on the first turn of the new Epoch,
+    // 4. Stale version=1 metadata is automatically invalidated and rebuilt into version=4 on the first turn of the new Epoch,
     // folding first-turn user/vector recalls directly into the latched Epoch snapshot instead of floorRecalls.
     mocks.tableData = complexData;
     mocks.chatMetadata[TABLE_SNAPSHOT_METADATA_FIELD_ACU] = {
@@ -528,7 +534,7 @@ describe('table-snapshot-cache', () => {
     expect(latchRes.addedRowCount).toBe(0);
 
     const latchedState = mocks.chatMetadata[TABLE_SNAPSHOT_METADATA_FIELD_ACU]?.byIsolation?.default;
-    expect(latchedState?.version).toBe(3);
+    expect(latchedState?.version).toBe(4);
     expect(latchedState?.snapshotText).toContain('<最新数据与记录>');
     expect(latchedState?.snapshotText).not.toContain('STALE_V1_SNAPSHOT_WITHOUT_WRAPPER');
     expect(Object.keys(latchedState?.floorRecalls || {})).toHaveLength(0);
@@ -836,5 +842,85 @@ describe('table-snapshot-cache', () => {
       floorRecallCount: 0,
     });
     expect(mocks.chatMetadata[TABLE_SNAPSHOT_METADATA_FIELD_ACU]?.byIsolation?.default?.snapshotText).toContain('三年前众人齐聚青云广场参战');
+  });
+
+  it('ignores rows newly added after Epoch latch during incremental recall while still recalling pre-latch unseeded rows', async () => {
+    await setDynamicContextWindowPromptStartIndex_ACU(2, 'chat-snap-1');
+    const epoch = await refreshTableSnapshotEpoch_ACU({ anchorPromptStartIndex: 2 });
+
+    // Pre-latch unseeded rows are recorded in recallableRowKeys
+    expect(epoch.recallableRowKeys).toContain('sheet_chars::id::c3');
+    expect(epoch.recallableRowKeys).toContain('sheet_chronicle::id::k1');
+    expect(epoch.recallableRowKeys).not.toContain('sheet_chars::id::c1');
+    expect(epoch.recallableRowKeys).not.toContain('sheet_chars::id::c2');
+
+    // After latch, turn 3 AI reply introduces a brand-new character & faction & chronicle row,
+    // and table-fill inserts them into currentJsonTableData_ACU.
+    mocks.chat.push({ is_user: true, is_system: false, mes: '开门看看是谁来了。', send_date: 't3' });
+    mocks.chat.push({ is_user: false, is_system: false, mes: '门外站着新登场的沈薇和青龙会的陈彪。', send_date: 't4' });
+    mocks.tableData.sheet_chars.content.push(['c4', '沈薇', '楼栋管家', '否', '刚刚在门外敲门']);
+    mocks.tableData.sheet_faction = {
+      uid: 'sheet_faction',
+      name: '组织势力表',
+      content: [
+        ['row_id', '势力名称', '一句话介绍'],
+        ['f1', '青龙会', '刚刚登场的本地帮派'],
+      ],
+      exportConfig: {
+        enabled: true,
+        splitByRow: true,
+        entryType: 'keyword',
+        keywords: '势力名称',
+      },
+    };
+    mocks.tableData.sheet_chronicle.content.push(['k4', 'AM0004', '沈薇与青龙会敲门', '刚刚发生在门外的剧情。']);
+
+    // Next turn: user mentions ONLY the post-latch newly added character/faction, and vector returns the newly added chronicle row.
+    mocks.chat.push({ is_user: true, is_system: false, mes: '问问沈薇和青龙会来干什么，还有 AM0004。', send_date: 't5' });
+    mocks.recallSnapshot = {
+      chatKey: 'chat-snap-1',
+      isolationKey: '',
+      indexCodes: ['AM0004'],
+      rowKeys: ['sheet_chronicle::id::k4'],
+      updatedAt: Date.now(),
+    };
+
+    const resOnlyNew = await collectIncrementalRecallBeforeGeneration_ACU({ type: 'normal' });
+    expect(resOnlyNew.applied).toBe(false);
+    expect(resOnlyNew.reason).toBe('no_new_recalls');
+    expect(resOnlyNew.addedRowCount).toBe(0);
+    expect(getTableSnapshotCacheStats_ACU().floorRecallCount).toBe(0);
+
+    // Next turn: user mentions BOTH a post-latch row (沈薇) and a pre-latch unseeded row (叶青羽 + AM0001).
+    // ONLY the pre-latch rows should be incrementally recalled!
+    mocks.chat.push({ is_user: false, is_system: false, mes: '沈薇回答了问题。', send_date: 't6' });
+    mocks.chat.push({ is_user: true, is_system: false, mes: '让沈薇帮我们打听叶青羽和青龙会，以及当年的大比。', send_date: 't7' });
+    mocks.recallSnapshot = {
+      chatKey: 'chat-snap-1',
+      isolationKey: '',
+      indexCodes: ['AM0001', 'AM0004'],
+      rowKeys: [],
+      updatedAt: Date.now(),
+    };
+
+    const resMixed = await collectIncrementalRecallBeforeGeneration_ACU({ type: 'normal' });
+    expect(resMixed.applied).toBe(true);
+    expect(resMixed.floorIndex).toBe(7);
+    expect(resMixed.addedRowCount).toBe(2); // ONLY 叶青羽 + AM0001
+    const savedFloorRecall = mocks.chatMetadata[TABLE_SNAPSHOT_METADATA_FIELD_ACU]?.byIsolation?.default?.floorRecalls?.['7'];
+    expect(savedFloorRecall?.rowKeys).toEqual(['sheet_chars::id::c3', 'sheet_chronicle::id::k1']);
+    expect(savedFloorRecall?.renderedText).toContain('叶青羽');
+    expect(savedFloorRecall?.renderedText).toContain('AM0001');
+    expect(savedFloorRecall?.renderedText).not.toContain('沈薇');
+    expect(savedFloorRecall?.renderedText).not.toContain('青龙会');
+    expect(savedFloorRecall?.renderedText).not.toContain('AM0004');
+
+    // After window shrinks to a new Epoch (anchor = 6), previously-added rows become part of the new Epoch
+    // (沈薇 is mentioned in chat[6] / 是否离场=否 -> seeded; 青龙会 and AM0004 become recallable in the new Epoch).
+    await setDynamicContextWindowPromptStartIndex_ACU(6, 'chat-snap-1');
+    const nextEpoch = await refreshTableSnapshotEpoch_ACU({ anchorPromptStartIndex: 6, completedEndIndex: 6 });
+    expect(nextEpoch.includedRowKeys).toContain('sheet_chars::id::c4');
+    expect(nextEpoch.recallableRowKeys).toContain('sheet_faction::id::f1');
+    expect(nextEpoch.recallableRowKeys).toContain('sheet_chronicle::id::k4');
   });
 });
