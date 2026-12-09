@@ -227,6 +227,12 @@ export class RetryableAiResponseError_ACU extends Error {
                 }
             }
             
+            if (abortSignal.aborted) {
+                const abortErr = new Error('请求已取消');
+                abortErr.name = 'AbortError';
+                throw abortErr;
+            }
+
             logDebug_ACU(`ACU: 通过酒馆连接预设 (ID: ${profileId}, Name: ${targetProfileName}) 发送请求...`);
 
             const overrides = buildConnectionManagerOverrides_ACU(effectiveApiConfig);
@@ -234,14 +240,19 @@ export class RetryableAiResponseError_ACU extends Error {
                 profileId,
                 messages,
                 effectiveApiConfig.max_tokens ?? effectiveApiConfig.maxTokens ?? 4096,
-                { stream: false, extractData: true },
+                { stream: false, extractData: true, signal: abortSignal },
                 overrides,
             );
 
             rawResult = await responsePromise;
 
-        } catch (error) {
-            logError_ACU(`ACU: 调用酒馆连接预设时出错:`, error);
+        } catch (error: any) {
+            const isAborted = abortSignal.aborted || error?.name === 'AbortError' || error?.cause?.name === 'AbortError';
+            if (isAborted) {
+                logDebug_ACU('ACU: 酒馆连接预设请求已被中止。');
+            } else {
+                logError_ACU(`ACU: 调用酒馆连接预设时出错:`, error);
+            }
             try {
                 if (originalProfile && !skipProfileSwitch) {
                     const currentProfileAfterCall = await triggerSlash_ACU('/profile');
@@ -253,6 +264,11 @@ export class RetryableAiResponseError_ACU extends Error {
                 }
             } catch (restoreError) {
                 logError_ACU(`ACU: 恢复原预设时出错:`, restoreError);
+            }
+            if (isAborted) {
+                const abortErr = new Error('请求已取消');
+                abortErr.name = 'AbortError';
+                throw abortErr;
             }
             throw new Error(`API请求失败 (酒馆预设): ${error.message}`);
         } finally {

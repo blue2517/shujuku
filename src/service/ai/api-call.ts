@@ -288,11 +288,14 @@ export async function callAIWithPreset_ACU(messages: any[], presetName: string =
     if (effectiveApiMode === 'tavern') {
         const profileId = effectiveTavernProfile || settings_ACU.tavernProfile;
         const overrides = buildConnectionManagerOverrides_ACU(effectiveApiConfig);
+        const requestOptions = signal
+            ? { stream: false, extractData: true, signal }
+            : { stream: false, extractData: true };
         const response = await sendConnectionManagerRequest_ACU(
             profileId,
             messages,
             maxTokens,
-            { stream: false, extractData: true },
+            requestOptions,
             overrides,
         );
         assertNotAborted_ACU(signal);

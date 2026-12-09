@@ -64915,7 +64915,26 @@ $CONTENT
         if (!isConnectionManagerAvailable_ACU()) {
             throw new Error('ConnectionManagerRequestService 不可用。请检查酒馆版本或连接管理器配置。');
         }
-        return await SillyTavern_API_ACU.ConnectionManagerRequestService.sendRequest(profileId, messages, maxTokens, options, overridePayload);
+        const signal = options?.signal ?? undefined;
+        if (signal?.aborted) {
+            const abortErr = new Error('请求已取消');
+            abortErr.name = 'AbortError';
+            throw abortErr;
+        }
+        try {
+            return await SillyTavern_API_ACU.ConnectionManagerRequestService.sendRequest(profileId, messages, maxTokens, options, overridePayload);
+        }
+        catch (error) {
+            const cause = error?.cause;
+            if (signal?.aborted ||
+                error?.name === 'AbortError' ||
+                cause?.name === 'AbortError') {
+                const abortErr = new Error('请求已取消');
+                abortErr.name = 'AbortError';
+                throw abortErr;
+            }
+            throw error;
+        }
     }
     /**
      * 触发斜杠命令
@@ -65181,13 +65200,24 @@ $CONTENT
                             await triggerSlash_ACU(`/profile await=true "${escapedProfileName}"`);
                         }
                     }
+                    if (abortSignal.aborted) {
+                        const abortErr = new Error('请求已取消');
+                        abortErr.name = 'AbortError';
+                        throw abortErr;
+                    }
                     logDebug_ACU(`ACU: 通过酒馆连接预设 (ID: ${profileId}, Name: ${targetProfileName}) 发送请求...`);
                     const overrides = buildConnectionManagerOverrides_ACU(effectiveApiConfig);
-                    responsePromise = sendConnectionManagerRequest_ACU(profileId, messages, effectiveApiConfig.max_tokens ?? effectiveApiConfig.maxTokens ?? 4096, { stream: false, extractData: true }, overrides);
+                    responsePromise = sendConnectionManagerRequest_ACU(profileId, messages, effectiveApiConfig.max_tokens ?? effectiveApiConfig.maxTokens ?? 4096, { stream: false, extractData: true, signal: abortSignal }, overrides);
                     rawResult = await responsePromise;
                 }
                 catch (error) {
-                    logError_ACU(`ACU: 调用酒馆连接预设时出错:`, error);
+                    const isAborted = abortSignal.aborted || error?.name === 'AbortError' || error?.cause?.name === 'AbortError';
+                    if (isAborted) {
+                        logDebug_ACU('ACU: 酒馆连接预设请求已被中止。');
+                    }
+                    else {
+                        logError_ACU(`ACU: 调用酒馆连接预设时出错:`, error);
+                    }
                     try {
                         if (originalProfile && !skipProfileSwitch) {
                             const currentProfileAfterCall = await triggerSlash_ACU('/profile');
@@ -65200,6 +65230,11 @@ $CONTENT
                     }
                     catch (restoreError) {
                         logError_ACU(`ACU: 恢复原预设时出错:`, restoreError);
+                    }
+                    if (isAborted) {
+                        const abortErr = new Error('请求已取消');
+                        abortErr.name = 'AbortError';
+                        throw abortErr;
                     }
                     throw new Error(`API请求失败 (酒馆预设): ${error.message}`);
                 }
@@ -66051,7 +66086,10 @@ $CONTENT
         if (effectiveApiMode === 'tavern') {
             const profileId = effectiveTavernProfile || settings_ACU.tavernProfile;
             const overrides = buildConnectionManagerOverrides_ACU(effectiveApiConfig);
-            const response = await sendConnectionManagerRequest_ACU(profileId, messages, maxTokens, { stream: false, extractData: true }, overrides);
+            const requestOptions = signal
+                ? { stream: false, extractData: true, signal }
+                : { stream: false, extractData: true };
+            const response = await sendConnectionManagerRequest_ACU(profileId, messages, maxTokens, requestOptions, overrides);
             assertNotAborted_ACU(signal);
             if (response?.result?.choices?.[0]?.message?.content) {
                 return response.result.choices[0].message.content;

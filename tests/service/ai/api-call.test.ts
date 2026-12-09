@@ -235,7 +235,7 @@ describe('callAIWithPreset_ACU', () => {
     ).rejects.toThrow();
   });
 
-  it('tavern 分支在 signal 已 abort 且返回后抛 AbortError', async () => {
+  it('tavern 分支透传 signal 并在 signal 已 abort 返回后抛 AbortError', async () => {
     mockSettings.apiMode = 'tavern';
     mockSendConnectionManager.mockResolvedValue({
       result: { choices: [{ message: { content: 'AI 回复' } }] },
@@ -245,6 +245,13 @@ describe('callAIWithPreset_ACU', () => {
     await expect(
       callAIWithPreset_ACU([{ role: 'user', content: '你好' }], '', undefined, controller.signal),
     ).rejects.toThrow('请求已取消');
+    expect(mockSendConnectionManager).toHaveBeenCalledWith(
+      'default',
+      expect.any(Array),
+      4096,
+      { stream: false, extractData: true, signal: controller.signal },
+      expect.any(Object),
+    );
   });
 
 });

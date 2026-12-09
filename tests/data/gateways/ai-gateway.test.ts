@@ -106,6 +106,43 @@ describe('sendConnectionManagerRequest_ACU', () => {
     const result = await sendConnectionManagerRequest_ACU('profile1', [{ role: 'user', content: '你好' }], 100);
     expect(result).toEqual(response);
   });
+
+  it('options.signal 已提前中止时不发请求并直接抛 AbortError', async () => {
+    const sendRequest = vi.fn();
+    mockSillyTavern.ConnectionManagerRequestService = { sendRequest };
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(
+      sendConnectionManagerRequest_ACU('profile1', [{ role: 'user', content: '你好' }], 100, {
+        stream: false,
+        extractData: true,
+        signal: controller.signal,
+      }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(sendRequest).not.toHaveBeenCalled();
+  });
+
+  it('酒馆把 AbortError 包装为 API request failed 时归一化为 AbortError', async () => {
+    const controller = new AbortController();
+    const innerAbort = new Error('aborted');
+    innerAbort.name = 'AbortError';
+    const wrapped = new Error('API request failed', { cause: innerAbort });
+    mockSillyTavern.ConnectionManagerRequestService = {
+      sendRequest: vi.fn().mockImplementation(async () => {
+        controller.abort();
+        throw wrapped;
+      }),
+    };
+
+    await expect(
+      sendConnectionManagerRequest_ACU('profile1', [{ role: 'user', content: '你好' }], 100, {
+        stream: false,
+        extractData: true,
+        signal: controller.signal,
+      }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+  });
 });
 
 describe('triggerSlash_ACU', () => {

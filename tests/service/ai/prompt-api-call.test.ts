@@ -559,7 +559,13 @@ describe('callCustomOpenAI_ACU — tavern 模式', () => {
     });
     const result = await callCustomOpenAI_ACU({});
     expect(result).toBe('酒馆回复');
-    expect(mockSendConnectionManagerRequest).toHaveBeenCalledWith('profile-1', expect.any(Array), 4096, { stream: false, extractData: true }, expect.any(Object));
+    expect(mockSendConnectionManagerRequest).toHaveBeenCalledWith(
+      'profile-1',
+      expect.any(Array),
+      4096,
+      { stream: false, extractData: true, signal: expect.any(AbortSignal) },
+      expect.any(Object),
+    );
   });
 
   it('max_tokens=0 透传给 sendConnectionManagerRequest_ACU', async () => {
@@ -578,7 +584,48 @@ describe('callCustomOpenAI_ACU — tavern 模式', () => {
     });
     const result = await callCustomOpenAI_ACU({});
     expect(result).toBe('酒馆回复');
-    expect(mockSendConnectionManagerRequest).toHaveBeenCalledWith('profile-1', expect.any(Array), 0, { stream: false, extractData: true }, expect.any(Object));
+    expect(mockSendConnectionManagerRequest).toHaveBeenCalledWith(
+      'profile-1',
+      expect.any(Array),
+      0,
+      { stream: false, extractData: true, signal: expect.any(AbortSignal) },
+      expect.any(Object),
+    );
+  });
+
+  it('tavern 模式透传外部 AbortSignal 并在中止时恢复原预设且抛出 AbortError', async () => {
+    mockGetConnectionManagerProfiles.mockReturnValue([
+      { id: 'profile-1', name: '预设1', api: 'openai', preset: 'preset-1' },
+    ]);
+    mockTriggerSlash
+      .mockResolvedValueOnce('原始预设')
+      .mockResolvedValueOnce('原始预设')
+      .mockResolvedValueOnce('')
+      .mockResolvedValueOnce('预设1')
+      .mockResolvedValueOnce('');
+    const externalController = new AbortController();
+    mockSendConnectionManagerRequest.mockImplementation(async (_id, _msgs, _max, opts) => {
+      expect(opts.signal).toBe(externalController.signal);
+      externalController.abort();
+      const abortErr = new Error('aborted');
+      abortErr.name = 'AbortError';
+      throw new Error('API request failed', { cause: abortErr });
+    });
+
+    await expect(callCustomOpenAI_ACU({}, externalController)).rejects.toMatchObject({ name: 'AbortError' });
+    expect(mockTriggerSlash).toHaveBeenCalledWith('/profile await=true "原始预设"');
+  });
+
+  it('tavern 模式在发请求前已中止时不再调用 sendConnectionManagerRequest_ACU', async () => {
+    mockGetConnectionManagerProfiles.mockReturnValue([
+      { id: 'profile-1', name: '预设1', api: 'openai', preset: 'preset-1' },
+    ]);
+    mockTriggerSlash.mockResolvedValue('预设1');
+    const externalController = new AbortController();
+    externalController.abort();
+
+    await expect(callCustomOpenAI_ACU({}, externalController)).rejects.toMatchObject({ name: 'AbortError' });
+    expect(mockSendConnectionManagerRequest).not.toHaveBeenCalled();
   });
 });
 

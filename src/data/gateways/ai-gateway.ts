@@ -75,13 +75,33 @@ export async function sendConnectionManagerRequest_ACU(
     if (!isConnectionManagerAvailable_ACU()) {
         throw new Error('ConnectionManagerRequestService 不可用。请检查酒馆版本或连接管理器配置。');
     }
-    return await SillyTavern_API_ACU.ConnectionManagerRequestService.sendRequest(
-        profileId,
-        messages,
-        maxTokens,
-        options,
-        overridePayload,
-    );
+    const signal: AbortSignal | undefined = options?.signal ?? undefined;
+    if (signal?.aborted) {
+        const abortErr = new Error('请求已取消');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+    }
+    try {
+        return await SillyTavern_API_ACU.ConnectionManagerRequestService.sendRequest(
+            profileId,
+            messages,
+            maxTokens,
+            options,
+            overridePayload,
+        );
+    } catch (error: any) {
+        const cause = error?.cause;
+        if (
+            signal?.aborted ||
+            error?.name === 'AbortError' ||
+            cause?.name === 'AbortError'
+        ) {
+            const abortErr = new Error('请求已取消');
+            abortErr.name = 'AbortError';
+            throw abortErr;
+        }
+        throw error;
+    }
 }
 
 /**
