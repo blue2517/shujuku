@@ -160,13 +160,43 @@ import { logAutoFillSkip_ACU } from '../../../shared/trigger-diagnostics';
       // ═══════════════════════════════════════════════════════════════
       const iframeST = typeof (window as any).SillyTavern !== 'undefined' ? (window as any).SillyTavern : undefined;
       const parentST = typeof hostWin.SillyTavern !== 'undefined' ? hostWin.SillyTavern : undefined;
-      // 优先使用 iframe 自身的扁平化 API（含 chatId 等业务字段），
-      // fallback 到 parent 的骨架对象
-      stApi = iframeST || parentST;
-      if (iframeST) {
-        logDebug_ACU('[CoreAPI] 油猴脚本模式：使用 iframe 自身的 SillyTavern 扁平 API');
-      } else if (parentST) {
-        logWarn_ACU('[CoreAPI] 油猴脚本模式：iframe 自身无 SillyTavern，降级使用 parent 的骨架对象（可能缺少 chatId 等字段）');
+      const rawUserscriptST = iframeST || parentST;
+      // [修复] 酒馆助手（JS-Slash-Runner）的 iframe window.SillyTavern 是 getter，
+      // 每次读取返回一份 `{ ...getContext(), getContext }` 浅拷贝快照。
+      // 若在初始化时直接缓存该快照而不做 Proxy 包装，切聊天或 updateChatMetadata 后
+      // SillyTavern_API_ACU.chatMetadata / chatId 会永久停留在旧引用，导致 metadata 持久化落空。
+      if (rawUserscriptST && typeof rawUserscriptST.getContext === 'function') {
+        stApi = new Proxy(rawUserscriptST, {
+          get(target, prop: string | symbol) {
+            if (prop === 'getContext') {
+              return target.getContext;
+            }
+            try {
+              const ctx = target.getContext();
+              if (ctx && (prop as any) in (ctx as any)) {
+                return (ctx as any)[prop as any];
+              }
+            } catch (_) {}
+            return (target as any)[prop as any];
+          },
+          has(target, prop: string | symbol) {
+            try {
+              const ctx = target.getContext();
+              if (ctx && (prop as any) in (ctx as any)) {
+                return true;
+              }
+            } catch (_) {}
+            return (prop as any) in (target as any);
+          },
+        });
+        logDebug_ACU('[CoreAPI] 油猴脚本模式：已用 Proxy 包装 iframe SillyTavern API（实时读取 getContext()，避免切聊天后 chatMetadata/chatId 过期）');
+      } else {
+        stApi = rawUserscriptST;
+        if (iframeST) {
+          logDebug_ACU('[CoreAPI] 油猴脚本模式：使用 iframe 自身的 SillyTavern 扁平 API');
+        } else if (parentST) {
+          logWarn_ACU('[CoreAPI] 油猴脚本模式：iframe 自身无 SillyTavern，降级使用 parent 的骨架对象（可能缺少 chatId 等字段）');
+        }
       }
     }
 

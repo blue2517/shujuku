@@ -12,7 +12,7 @@ const DYNAMIC_WINDOW_CHAT_FIELD_ACU = 'TavernDB_ACU_DynamicWindowChatId';
 const DYNAMIC_WINDOW_START_INDEX_FIELD_ACU = 'TavernDB_ACU_DynamicWindowPromptStartIndex';
 const DYNAMIC_WINDOW_TOUCH_FIELD_ACU = 'TavernDB_ACU_DynamicWindowLastTouchAt';
 const RECENT_PRE_GEN_DEDUPE_TTL_MS_ACU = 1500;
-const PROMPT_MASK_FAILSAFE_TIMEOUT_MS_ACU = 10_000;
+const PROMPT_MASK_FAILSAFE_TIMEOUT_MS_ACU = 60_000;
 
 const promptStartIndexByChat_ACU = new Map<string, number>();
 const lastTouchAtByChat_ACU = new Map<string, number>();

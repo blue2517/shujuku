@@ -23,6 +23,10 @@ import { logDebug_ACU, logWarn_ACU, parseTableTemplateJson_ACU } from '../../sha
 import { getWorldbookBodyColumns_ACU } from '../../shared/worldbook-columns';
 import { getDynamicContextWindowPromptStartIndex_ACU } from './dynamic-context-window';
 import {
+    getExternalWorldbookFloorRecallsForPrompt_ACU,
+    isExternalWorldbookCacheActive_ACU,
+} from './external-worldbook-cache';
+import {
     currentChatFileIdentifier_ACU,
     currentJsonTableData_ACU,
     getCurrentIsolationKey_ACU,
@@ -36,7 +40,7 @@ export const ACU_RECALL_END_TAG_ACU = '<!-- acu_recall_end -->';
 export const ACU_RECALL_MARKER_RE_ACU = /<!--\s*acu_recall_(?:start|end)\s*-->/i;
 const TABLE_SNAPSHOT_STATE_VERSION_ACU = 4;
 const DYNAMIC_CONTEXT_START_RE_ACU = /<!--\s*dynamic_context_start\s*-->/i;
-const PROMPT_PASS_FAILSAFE_TIMEOUT_MS_ACU = 10_000;
+const PROMPT_PASS_FAILSAFE_TIMEOUT_MS_ACU = 60_000;
 const READABLE_WRAPPER_START_ACU =
     '<最新数据与记录>\n以下是在这个时间点，当前场景下剧情相关的最新数据与记录，你在进行剧情分析时必须以此最新的数据为准，以下数据与记录的优先级高于其他任何背景设定：';
 const READABLE_WRAPPER_END_ACU = '</最新数据与记录>';
@@ -76,11 +80,40 @@ export interface TableSnapshotCacheStats_ACU {
 const epochStateByScope_ACU = new Map<string, TableSnapshotEpochState_ACU>();
 let activePromptPass_ACU: { timerId: ReturnType<typeof setTimeout> | null; dryRun: boolean } | null = null;
 
+function getLiveChatMetadata_ACU(): Record<string, any> | null {
+    const api = SillyTavern_API_ACU as any;
+    let liveCtx: any = null;
+    try {
+        if (typeof api?.getContext === 'function') {
+            liveCtx = api.getContext();
+        }
+    } catch (_) {
+        liveCtx = null;
+    }
+    const metadata = liveCtx?.chatMetadata ?? api?.chatMetadata;
+    return metadata && typeof metadata === 'object' && !Array.isArray(metadata) ? metadata : null;
+}
+
 function getResolvedChatKey_ACU(chatKey?: string): string {
     if (typeof chatKey === 'string' && chatKey.trim()) {
         return chatKey.trim();
     }
-    const apiChatId = String((SillyTavern_API_ACU as any)?.chatId ?? '').trim();
+    const api = SillyTavern_API_ACU as any;
+    try {
+        if (typeof api?.getCurrentChatId === 'function') {
+            const currentId = String(api.getCurrentChatId() ?? '').trim();
+            if (currentId && currentId !== 'null') {
+                return currentId;
+            }
+        }
+        if (typeof api?.getContext === 'function') {
+            const ctxId = String(api.getContext()?.chatId ?? '').trim();
+            if (ctxId && ctxId !== 'null') {
+                return ctxId;
+            }
+        }
+    } catch (_) {}
+    const apiChatId = String(api?.chatId ?? '').trim();
     if (apiChatId && apiChatId !== 'null') {
         return apiChatId;
     }
@@ -113,7 +146,7 @@ export function armTableSnapshotPromptPass_ACU(options?: {
     dryRun?: any;
 }): boolean {
     disarmTableSnapshotPromptPass_ACU('rearm');
-    if (!isTableSnapshotCacheModeActive_ACU()) {
+    if (!isTableSnapshotCacheModeActive_ACU() && !isExternalWorldbookCacheActive_ACU()) {
         return false;
     }
     if (options?.params?._acu_plot_aborted === true) {
@@ -163,8 +196,8 @@ function loadEpochStateFromMetadata_ACU(
         return cached;
     }
 
-    const metadata = (SillyTavern_API_ACU as any)?.chatMetadata;
-    const bag = metadata && typeof metadata === 'object' ? metadata[TABLE_SNAPSHOT_METADATA_FIELD_ACU] : null;
+    const metadata = getLiveChatMetadata_ACU();
+    const bag = metadata ? metadata[TABLE_SNAPSHOT_METADATA_FIELD_ACU] : null;
     const raw = bag?.byIsolation && typeof bag.byIsolation === 'object'
         ? bag.byIsolation[isolationKey]
         : null;
@@ -196,8 +229,8 @@ async function persistEpochState_ACU(state: TableSnapshotEpochState_ACU): Promis
     const scopeKey = makeScopeKey_ACU(state.chatKey, state.isolationKey);
     epochStateByScope_ACU.set(scopeKey, state);
 
-    const metadata = (SillyTavern_API_ACU as any)?.chatMetadata;
-    if (metadata && typeof metadata === 'object' && !Array.isArray(metadata)) {
+    const metadata = getLiveChatMetadata_ACU();
+    if (metadata) {
         const existingBag = metadata[TABLE_SNAPSHOT_METADATA_FIELD_ACU];
         const prevByIsolation = (existingBag && typeof existingBag === 'object' && existingBag.byIsolation && typeof existingBag.byIsolation === 'object')
             ? existingBag.byIsolation
@@ -227,8 +260,8 @@ export async function invalidateTableSnapshotEpoch_ACU(options?: {
     const removedMemory = epochStateByScope_ACU.delete(scopeKey);
 
     let removedMetadata = false;
-    const metadata = (SillyTavern_API_ACU as any)?.chatMetadata;
-    if (metadata && typeof metadata === 'object' && !Array.isArray(metadata)) {
+    const metadata = getLiveChatMetadata_ACU();
+    if (metadata) {
         const existingBag = metadata[TABLE_SNAPSHOT_METADATA_FIELD_ACU];
         if (existingBag && typeof existingBag === 'object' && existingBag.byIsolation && typeof existingBag.byIsolation === 'object') {
             if (Object.prototype.hasOwnProperty.call(existingBag.byIsolation, isolationKey)) {
@@ -1333,7 +1366,9 @@ export function applyTableSnapshotToPromptMessages_ACU(
         disarmTableSnapshotPromptPass_ACU('prompt_ready');
     }
 
-    if (!isTableSnapshotCacheModeActive_ACU()) {
+    const tableModeActive = isTableSnapshotCacheModeActive_ACU();
+    const extWbModeActive = isExternalWorldbookCacheActive_ACU();
+    if (!tableModeActive && !extWbModeActive) {
         return { applied: false, reason: 'mode_disabled', insertedRecalls: 0, snapshotMode: 'none' };
     }
     if (!isArmed && !isDryRun) {
@@ -1357,24 +1392,31 @@ export function applyTableSnapshotToPromptMessages_ACU(
     const isolationKey = getResolvedIsolationKey_ACU(options?.isolationKey);
     const currentAnchor = getDynamicContextWindowPromptStartIndex_ACU(chat, chatKey);
 
-    let epochState = loadEpochStateFromMetadata_ACU(chatKey, isolationKey);
-    if (!epochState || epochState.anchorPromptStartIndex !== currentAnchor) {
-        const mergedData = options?.mergedData !== undefined ? options.mergedData : currentJsonTableData_ACU;
-        const built = buildTableEpochSnapshot_ACU(mergedData, chat, currentAnchor);
-        // 仅用于本次 Prompt 渲染/提示词查看器预览，绝不写入 epochStateByScope_ACU 或 chatMetadata，
-        // 避免提示词查看器（即便未传 dryRun=true）提前消耗新 Epoch 首轮真实发送的锁存机会。
-        epochState = {
-            version: TABLE_SNAPSHOT_STATE_VERSION_ACU,
-            chatKey,
-            isolationKey,
-            anchorPromptStartIndex: currentAnchor,
-            snapshotText: built.snapshotText,
-            includedRowKeys: built.includedRowKeys,
-            recallableRowKeys: built.recallableRowKeys,
-            floorRecalls: {},
-            createdAt: Date.now(),
-        };
+    let epochState: TableSnapshotEpochState_ACU | null = null;
+    if (tableModeActive) {
+        epochState = loadEpochStateFromMetadata_ACU(chatKey, isolationKey);
+        if (!epochState || epochState.anchorPromptStartIndex !== currentAnchor) {
+            const mergedData = options?.mergedData !== undefined ? options.mergedData : currentJsonTableData_ACU;
+            const built = buildTableEpochSnapshot_ACU(mergedData, chat, currentAnchor);
+            // 仅用于本次 Prompt 渲染/提示词查看器预览，绝不写入 epochStateByScope_ACU 或 chatMetadata，
+            // 避免提示词查看器（即便未传 dryRun=true）提前消耗新 Epoch 首轮真实发送的锁存机会。
+            epochState = {
+                version: TABLE_SNAPSHOT_STATE_VERSION_ACU,
+                chatKey,
+                isolationKey,
+                anchorPromptStartIndex: currentAnchor,
+                snapshotText: built.snapshotText,
+                includedRowKeys: built.includedRowKeys,
+                recallableRowKeys: built.recallableRowKeys,
+                floorRecalls: {},
+                createdAt: Date.now(),
+            };
+        }
     }
+
+    const extFloorRecalls = extWbModeActive
+        ? getExternalWorldbookFloorRecallsForPrompt_ACU({ chatKey, anchorPromptStartIndex: currentAnchor })
+        : {};
 
     // 找到 dynamic_context_start 的起始边界：所有活跃对话楼层和召回消息都严格位于它之前
     let dynamicTailStartIdx = promptMessages.length;
@@ -1434,9 +1476,9 @@ export function applyTableSnapshotToPromptMessages_ACU(
         }
     }
 
-    // Strategy 2 兜底：若发送时 SillyTavern.chat 尚未推入末尾用户消息，但 collectIncrementalRecall 已记录在 chat.length 上
+    // Strategy 2 兜底：若发送时 SillyTavern.chat 尚未推入末尾用户消息，但增量召回已记录在 chat.length 上
     const pendingFloorKey = String(chat.length);
-    const pendingRecall = epochState.floorRecalls[pendingFloorKey];
+    const pendingRecall = epochState?.floorRecalls?.[pendingFloorKey] || extFloorRecalls[pendingFloorKey];
     if (pendingRecall && !floorToPromptIndex.has(chat.length)) {
         let searchStart = 0;
         for (const f of activeFloors) {
@@ -1454,17 +1496,24 @@ export function applyTableSnapshotToPromptMessages_ACU(
         }
     }
 
-    // Step A: 从大到小把每层的独立 user 增量召回插在对应用户消息前（严格在 dynamic_context_start 之前）
+    // Step A: 从大到小把每层的独立 user 增量召回（数据库表格 + 外部世界书合并）插在对应用户消息前（严格在 dynamic_context_start 之前）
+    const recallFloorKeys = new Set<string>([
+        ...Object.keys(epochState?.floorRecalls || {}),
+        ...Object.keys(extFloorRecalls || {}),
+    ]);
     const recallInsertions: Array<{ insertAt: number; content: string }> = [];
-    for (const [floorKeyStr, recall] of Object.entries(epochState.floorRecalls)) {
-        if (!recall || !recall.renderedText || !recall.renderedText.trim()) continue;
+    for (const floorKeyStr of recallFloorKeys) {
+        const tableRecallText = String(epochState?.floorRecalls?.[floorKeyStr]?.renderedText || '').trim();
+        const extRecallText = String(extFloorRecalls?.[floorKeyStr]?.renderedText || '').trim();
+        const combinedText = [tableRecallText, extRecallText].filter(Boolean).join('\n\n').trim();
+        if (!combinedText) continue;
         const floorIndex = Number(floorKeyStr);
         const promptIdx = floorToPromptIndex.get(floorIndex);
         if (promptIdx === undefined) continue;
         const insertAt = Math.min(dynamicTailStartIdx, promptIdx);
         recallInsertions.push({
             insertAt,
-            content: `${ACU_RECALL_START_TAG_ACU}\n${recall.renderedText}\n${ACU_RECALL_END_TAG_ACU}`,
+            content: `${ACU_RECALL_START_TAG_ACU}\n${combinedText}\n${ACU_RECALL_END_TAG_ACU}`,
         });
     }
     recallInsertions.sort((a, b) => b.insertAt - a.insertAt);
@@ -1475,28 +1524,30 @@ export function applyTableSnapshotToPromptMessages_ACU(
         }
     }
 
-    // Step B: 注入 Epoch 锁存快照（优先替换预设里的 <!-- acu_cache_snapshot --> 锚点，否则插入首条活跃对话消息前）
-    const snapshotText = epochState.snapshotText || '';
+    // Step B: 注入 Epoch 锁存快照（仅当表格锁存快照模式开启时执行）
+    const snapshotText = tableModeActive ? (epochState?.snapshotText || '') : '';
     let snapshotMode: 'anchor' | 'fallback_insert' | 'none' = 'none';
-    let anchorReplaced = false;
-    for (const msg of promptMessages) {
-        if (replaceSnapshotAnchorInMessage_ACU(msg, snapshotText)) {
-            anchorReplaced = true;
-            snapshotMode = 'anchor';
-            break;
+    if (tableModeActive) {
+        let anchorReplaced = false;
+        for (const msg of promptMessages) {
+            if (replaceSnapshotAnchorInMessage_ACU(msg, snapshotText)) {
+                anchorReplaced = true;
+                snapshotMode = 'anchor';
+                break;
+            }
         }
-    }
 
-    if (!anchorReplaced && snapshotText.trim()) {
-        let fallbackIdx = firstActivePromptIndex;
-        if (fallbackIdx < 0) {
-            fallbackIdx = promptMessages.findIndex((m) => m && (m.role === 'user' || m.role === 'assistant'));
+        if (!anchorReplaced && snapshotText.trim()) {
+            let fallbackIdx = firstActivePromptIndex;
+            if (fallbackIdx < 0) {
+                fallbackIdx = promptMessages.findIndex((m) => m && (m.role === 'user' || m.role === 'assistant'));
+            }
+            if (fallbackIdx < 0) {
+                fallbackIdx = 0;
+            }
+            promptMessages.splice(fallbackIdx, 0, { role: 'user', content: snapshotText });
+            snapshotMode = 'fallback_insert';
         }
-        if (fallbackIdx < 0) {
-            fallbackIdx = 0;
-        }
-        promptMessages.splice(fallbackIdx, 0, { role: 'user', content: snapshotText });
-        snapshotMode = 'fallback_insert';
     }
 
     eventData._acu_snapshot_applied = true;

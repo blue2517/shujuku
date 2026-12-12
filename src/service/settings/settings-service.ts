@@ -587,6 +587,19 @@ export   function loadSettings_ACU() {
                   vectorConfig.dynamicContextWindowTableSnapshotEnabled = (defaultVectorMemoryConfig_ACU as any).dynamicContextWindowTableSnapshotEnabled === true;
                   shouldPersistSettingsAfterLoad_ACU = true;
               }
+              if (typeof vectorConfig.externalWorldbookCacheEnabled !== 'boolean') {
+                  vectorConfig.externalWorldbookCacheEnabled = (defaultVectorMemoryConfig_ACU as any).externalWorldbookCacheEnabled === true;
+                  shouldPersistSettingsAfterLoad_ACU = true;
+              }
+              if (!Array.isArray(vectorConfig.externalWorldbookCacheManagedPositions)) {
+                  vectorConfig.externalWorldbookCacheManagedPositions = [];
+                  shouldPersistSettingsAfterLoad_ACU = true;
+              }
+              fillMissing_ACU('externalWorldbookCacheAtDepthMin', (defaultVectorMemoryConfig_ACU as any).externalWorldbookCacheAtDepthMin ?? 1000);
+              if (!Array.isArray(vectorConfig.externalWorldbookCacheExcludedWorlds)) {
+                  vectorConfig.externalWorldbookCacheExcludedWorlds = [];
+                  shouldPersistSettingsAfterLoad_ACU = true;
+              }
               fillMissing_ACU('dynamicContextWindowMaxAiRounds', (defaultVectorMemoryConfig_ACU as any).dynamicContextWindowMaxAiRounds ?? 15);
               fillMissing_ACU('dynamicContextWindowKeepAiRounds', (defaultVectorMemoryConfig_ACU as any).dynamicContextWindowKeepAiRounds ?? 5);
               fillMissing_ACU('dynamicContextWindowIdleShrinkMinutes', (defaultVectorMemoryConfig_ACU as any).dynamicContextWindowIdleShrinkMinutes ?? 120);

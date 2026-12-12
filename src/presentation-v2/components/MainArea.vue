@@ -51,7 +51,8 @@ watch(() => shell.scrollResetTick, resetScroll);
 .acu-v2-main :deep(.acu-v2-developer-page),
 .acu-v2-main :deep(.acu-v2-plot-page),
 .acu-v2-main :deep(.acu-v2-table-page),
-.acu-v2-main :deep(.acu-v2-vector-index-page) {
+.acu-v2-main :deep(.acu-v2-vector-index-page),
+.acu-v2-main :deep(.acu-v2-worldbook-cache-page) {
   padding: var(--acu-page-padding, 20px);
   gap: var(--acu-page-gap, 14px);
 }
@@ -75,7 +76,8 @@ watch(() => shell.scrollResetTick, resetScroll);
   .acu-v2-main :deep(.acu-v2-developer-page),
   .acu-v2-main :deep(.acu-v2-plot-page),
   .acu-v2-main :deep(.acu-v2-table-page),
-  .acu-v2-main :deep(.acu-v2-vector-index-page) {
+  .acu-v2-main :deep(.acu-v2-vector-index-page),
+  .acu-v2-main :deep(.acu-v2-worldbook-cache-page) {
     padding: var(--acu-page-padding-compact, 14px);
   }
 }

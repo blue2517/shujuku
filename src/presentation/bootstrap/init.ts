@@ -42,6 +42,14 @@ import {
   disarmTableSnapshotPromptPass_ACU,
   pruneTableSnapshotRecallsForChat_ACU,
 } from '../../service/runtime/table-snapshot-cache';
+import {
+  armExternalWorldbookPromptPass_ACU,
+  clearExternalWorldbookCacheMemoryState_ACU,
+  disarmExternalWorldbookPromptPass_ACU,
+  handleExternalWorldbookScanDone_ACU,
+  prepareExternalWorldbookPassContext_ACU,
+  pruneExternalWorldbookRecallsForChat_ACU,
+} from '../../service/runtime/external-worldbook-cache';
 
 // [从 state-manager.ts 搬入 presentation 层] 安装发送意图捕捉钩子（DOM 事件绑定）
 async function ensureInitialSeedCheckpointBeforeGeneration_ACU(reason: string, { allowPendingFirstUserMessage = true } = {}) {
@@ -178,6 +186,7 @@ export   function mainInitialize_ACU() {
           try {
             disarmPromptOnlyDynamicContextWindowMask_ACU('chat_changed');
             clearTableSnapshotMemoryState_ACU();
+            clearExternalWorldbookCacheMemoryState_ACU();
           } catch (_) {}
           logDebug_ACU(`ACU CHAT_CHANGED event: ${chatFileName}`);
 
@@ -248,6 +257,13 @@ export   function mainInitialize_ACU() {
 
                 try {
                   armTableSnapshotPromptPass_ACU({ type: 'tavernhelper', params: options, dryRun: false });
+                  armExternalWorldbookPromptPass_ACU({
+                    type: 'tavernhelper',
+                    params: options,
+                    dryRun: false,
+                    hasUserGenerationTrigger: true,
+                    userInput: userInputForInitialSeed,
+                  });
                 } catch (_) {}
 
                 // [重构] 调用 service 层编排函数，传入 UI 规划回调
@@ -257,6 +273,7 @@ export   function mainInitialize_ACU() {
                   case 'aborted': {
                     options._acu_plot_aborted = true;
                     disarmTableSnapshotPromptPass_ACU('tavernhelper_plot_aborted');
+                    disarmExternalWorldbookPromptPass_ACU('tavernhelper_plot_aborted');
                     break;
                   }
                   case 'planned': {
@@ -272,6 +289,15 @@ export   function mainInitialize_ACU() {
                     }
                     options._qrf_processed_by_hook = true;
                     markPlotProcessedOutput_ACU(result.finalMessage || '');
+                    try {
+                      armExternalWorldbookPromptPass_ACU({
+                        type: 'tavernhelper',
+                        params: options,
+                        dryRun: false,
+                        hasUserGenerationTrigger: true,
+                        userInput: result.finalMessage || userInputForInitialSeed,
+                      });
+                    } catch (_) {}
                     consumeUserGenerationTrigger_ACU();
                     break;
                   }
@@ -279,14 +305,14 @@ export   function mainInitialize_ACU() {
                 }
 
                 if (result.action !== 'aborted') {
+                  const snapshotUserInput = String(
+                    result.finalMessage
+                    || options.user_input
+                    || options.prompt
+                    || getSendTextareaValue_ACU()
+                    || '',
+                  ).trim();
                   try {
-                    const snapshotUserInput = String(
-                      result.finalMessage
-                      || options.user_input
-                      || options.prompt
-                      || getSendTextareaValue_ACU()
-                      || '',
-                    ).trim();
                     await collectIncrementalRecallBeforeGeneration_ACU({
                       type: 'tavernhelper',
                       params: options,
@@ -296,6 +322,17 @@ export   function mainInitialize_ACU() {
                   } catch (error) {
                     logWarn_ACU('[表格快照缓存] TavernHelper.generate 发送前增量召回收集失败，继续原始生成:', error);
                   }
+                  // 在剧情规划与增量召回全部完成后重新挂载本轮门控，避免前序耗时耗尽超时窗口
+                  try {
+                    armTableSnapshotPromptPass_ACU({ type: 'tavernhelper', params: options, dryRun: false });
+                    armExternalWorldbookPromptPass_ACU({
+                      type: 'tavernhelper',
+                      params: options,
+                      dryRun: false,
+                      hasUserGenerationTrigger: true,
+                      userInput: snapshotUserInput,
+                    });
+                  } catch (_) {}
                 }
 
                 return await (window as any).original_TavernHelper_generate_ACU.apply(this, args);
@@ -426,6 +463,7 @@ export   function mainInitialize_ACU() {
             try {
               disarmPromptOnlyDynamicContextWindowMask_ACU('generation_stopped');
               disarmTableSnapshotPromptPass_ACU('generation_stopped');
+              disarmExternalWorldbookPromptPass_ACU('generation_stopped');
               discardLatestGenerationContext_ACU();
             } catch (e) {}
           });
@@ -435,6 +473,7 @@ export   function mainInitialize_ACU() {
                 try {
                   disarmPromptOnlyDynamicContextWindowMask_ACU('generation_ended');
                   disarmTableSnapshotPromptPass_ACU('generation_ended');
+                  disarmExternalWorldbookPromptPass_ACU('generation_ended');
                 } catch (_) {}
                 logDebug_ACU(`ACU GENERATION_ENDED event for message_id: ${message_id}`);
                 // [触发修复] 原子捕获完整意图快照：事件参数只作为锚点，不承诺是 AI 数组下标。
@@ -533,13 +572,23 @@ export   function mainInitialize_ACU() {
             }
             const collectIncrementalRecallAfterPlot = async (finalUserInput?: string) => {
               if (params?._acu_plot_aborted === true) return;
+              const resolvedUserInput = finalUserInput !== undefined ? finalUserInput : lastUserTextForRecall;
+              try {
+                prepareExternalWorldbookPassContext_ACU({
+                  type,
+                  params,
+                  dryRun,
+                  hasUserGenerationTrigger: hasRealGenerationTrigger,
+                  userInput: resolvedUserInput,
+                });
+              } catch (_) {}
               try {
                 await collectIncrementalRecallBeforeGeneration_ACU({
                   type,
                   params,
                   dryRun,
                   hasUserGenerationTrigger: hasRealGenerationTrigger,
-                  userInput: finalUserInput !== undefined ? finalUserInput : lastUserTextForRecall,
+                  userInput: resolvedUserInput,
                 });
               } catch (error) {
                 logWarn_ACU('[表格快照缓存] GENERATION_AFTER_COMMANDS 发送前增量召回收集失败，继续原始生成:', error);
@@ -681,9 +730,10 @@ export   function mainInitialize_ACU() {
         }
 
         // [动态上下文窗口] 在 GENERATION_AFTER_COMMANDS 末尾临时屏蔽超限旧楼层（仅内存态），
-        // 并同步激活表格快照缓存的本轮 Prompt 注入门控。
+        // 并同步激活表格快照缓存与外部世界书缓存的本轮 Prompt/扫描门控。
+        // 使用 makeLast 确保所有其他扩展的 GENERATION_AFTER_COMMANDS 异步处理完毕后再启动门控计时器。
         if (SillyTavern_API_ACU.eventTypes.GENERATION_AFTER_COMMANDS) {
-          SillyTavern_API_ACU.eventSource.on(SillyTavern_API_ACU.eventTypes.GENERATION_AFTER_COMMANDS, (type: any, params: any, dryRun: any) => {
+          const onGenerationAfterCommandsArmPass = (type: any, params: any, dryRun: any) => {
             try {
               armPromptOnlyDynamicContextWindowMask_ACU({ type, params, dryRun });
             } catch (error) {
@@ -694,7 +744,34 @@ export   function mainInitialize_ACU() {
             } catch (error) {
               logWarn_ACU('[表格快照缓存] 挂载 Prompt 注入门控失败:', error);
             }
-          });
+            try {
+              armExternalWorldbookPromptPass_ACU({ type, params, dryRun });
+            } catch (error) {
+              logWarn_ACU('[世界书缓存] 挂载世界书扫描门控失败:', error);
+            }
+          };
+          if (typeof SillyTavern_API_ACU.eventSource.makeLast === 'function') {
+            SillyTavern_API_ACU.eventSource.makeLast(SillyTavern_API_ACU.eventTypes.GENERATION_AFTER_COMMANDS, onGenerationAfterCommandsArmPass);
+          } else {
+            SillyTavern_API_ACU.eventSource.on(SillyTavern_API_ACU.eventTypes.GENERATION_AFTER_COMMANDS, onGenerationAfterCommandsArmPass);
+          }
+        }
+
+        const worldInfoScanDoneEvent =
+          (SillyTavern_API_ACU?.eventTypes as any)?.WORLDINFO_SCAN_DONE || 'worldinfo_scan_done';
+        if (worldInfoScanDoneEvent && typeof SillyTavern_API_ACU?.eventSource?.on === 'function') {
+          const onWorldInfoScanDone = async (scanArgs: any) => {
+            try {
+              await handleExternalWorldbookScanDone_ACU(scanArgs);
+            } catch (error) {
+              logWarn_ACU('[世界书缓存] WORLDINFO_SCAN_DONE 锁存/召回处理失败，继续原始世界书:', error);
+            }
+          };
+          if (typeof SillyTavern_API_ACU.eventSource.makeLast === 'function') {
+            SillyTavern_API_ACU.eventSource.makeLast(worldInfoScanDoneEvent, onWorldInfoScanDone);
+          } else {
+            SillyTavern_API_ACU.eventSource.on(worldInfoScanDoneEvent, onWorldInfoScanDone);
+          }
         }
 
         const promptMaskDisarmEvents: Array<[string, string]> = [
@@ -709,6 +786,7 @@ export   function mainInitialize_ACU() {
                 disarmPromptOnlyDynamicContextWindowMask_ACU(fallbackName);
                 if (fallbackName === 'generate_after_data') {
                   disarmTableSnapshotPromptPass_ACU(fallbackName);
+                  disarmExternalWorldbookPromptPass_ACU(fallbackName);
                 }
               } catch (_) {}
             });
@@ -721,6 +799,7 @@ export   function mainInitialize_ACU() {
           const onChatCompletionPromptReady = (eventData: any) => {
             try {
               disarmPromptOnlyDynamicContextWindowMask_ACU('chat_completion_prompt_ready');
+              disarmExternalWorldbookPromptPass_ACU('chat_completion_prompt_ready');
             } catch (_) {}
             try {
               applyTableSnapshotToPromptMessages_ACU(eventData);
@@ -741,6 +820,7 @@ export   function mainInitialize_ACU() {
                     logDebug_ACU(`ACU ${evName} event detected. Triggering data reload and merge from chat history.`);
                     try {
                       await pruneTableSnapshotRecallsForChat_ACU();
+                      await pruneExternalWorldbookRecallsForChat_ACU();
                     } catch (_) {}
                     scheduleChatMutationRefresh_ACU(evName === 'MESSAGE_DELETED' ? 'chat_modified_deleted' : 'chat_modified_swiped');
                 });

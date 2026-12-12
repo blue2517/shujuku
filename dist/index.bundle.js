@@ -4081,6 +4081,10 @@ $CONTENT
         dynamicContextWindowKeepAiRounds: 5,
         dynamicContextWindowIdleShrinkMinutes: 120,
         dynamicContextWindowTableSnapshotEnabled: false,
+        externalWorldbookCacheEnabled: false,
+        externalWorldbookCacheManagedPositions: [],
+        externalWorldbookCacheAtDepthMin: 1000,
+        externalWorldbookCacheExcludedWorlds: [],
         summaryIndexVectorColumns: [],
         summaryIndexPlotInjectColumns: [],
         keywordGenerationEnabled: true,
@@ -77421,7 +77425,7 @@ $CONTENT
     const DYNAMIC_WINDOW_START_INDEX_FIELD_ACU = 'TavernDB_ACU_DynamicWindowPromptStartIndex';
     const DYNAMIC_WINDOW_TOUCH_FIELD_ACU = 'TavernDB_ACU_DynamicWindowLastTouchAt';
     const RECENT_PRE_GEN_DEDUPE_TTL_MS_ACU = 1500;
-    const PROMPT_MASK_FAILSAFE_TIMEOUT_MS_ACU = 10000;
+    const PROMPT_MASK_FAILSAFE_TIMEOUT_MS_ACU = 60000;
     const promptStartIndexByChat_ACU = new Map();
     const lastTouchAtByChat_ACU = new Map();
     let lastPreGenPassStamp_ACU = null;
@@ -77438,7 +77442,7 @@ $CONTENT
     function isCountableAiMessage_ACU(msg) {
         return Boolean(msg && !msg.is_user && !msg._qrf_from_planning && msg?.extra?.type !== 'narrator');
     }
-    function getResolvedChatKey_ACU$1(chatKey) {
+    function getResolvedChatKey_ACU$2(chatKey) {
         if (typeof chatKey === 'string' && chatKey.trim()) {
             return chatKey.trim();
         }
@@ -77462,7 +77466,7 @@ $CONTENT
      * 检查当前聊天是否已经持久化过动态上下文窗口裁剪锚点（含显式保存的 0）。
      */
     function hasStoredDynamicContextWindowAnchor_ACU(chatKey) {
-        const resolvedKey = getResolvedChatKey_ACU$1(chatKey);
+        const resolvedKey = getResolvedChatKey_ACU$2(chatKey);
         if (promptStartIndexByChat_ACU.has(resolvedKey)) {
             return true;
         }
@@ -77553,7 +77557,7 @@ $CONTENT
         if (!Array.isArray(chat) || chat.length === 0) {
             return 0;
         }
-        const resolvedKey = getResolvedChatKey_ACU$1(chatKey);
+        const resolvedKey = getResolvedChatKey_ACU$2(chatKey);
         let stored = promptStartIndexByChat_ACU.get(resolvedKey);
         if (typeof stored !== 'number' || !Number.isFinite(stored)) {
             const metadata = SillyTavern_API_ACU?.chatMetadata;
@@ -77593,7 +77597,7 @@ $CONTENT
     }
     async function setDynamicContextWindowPromptStartIndex_ACU(startIndex, chatKey) {
         const next = Math.max(0, Math.floor(Number(startIndex) || 0));
-        const resolvedKey = getResolvedChatKey_ACU$1(chatKey);
+        const resolvedKey = getResolvedChatKey_ACU$2(chatKey);
         promptStartIndexByChat_ACU.set(resolvedKey, next);
         const metadata = SillyTavern_API_ACU?.chatMetadata;
         if (metadata && typeof metadata === 'object' && !Array.isArray(metadata)) {
@@ -77670,7 +77674,7 @@ $CONTENT
         };
     }
     function getDynamicContextWindowLastTouchAt_ACU(chatKey) {
-        const resolvedKey = getResolvedChatKey_ACU$1(chatKey);
+        const resolvedKey = getResolvedChatKey_ACU$2(chatKey);
         const inMemory = lastTouchAtByChat_ACU.get(resolvedKey);
         if (typeof inMemory === 'number' && Number.isFinite(inMemory) && inMemory > 0) {
             return inMemory;
@@ -77689,7 +77693,7 @@ $CONTENT
     function touchDynamicContextWindowActivity_ACU(chatKey, now = Date.now()) {
         if (!Number.isFinite(now) || now <= 0)
             return;
-        const resolvedKey = getResolvedChatKey_ACU$1(chatKey);
+        const resolvedKey = getResolvedChatKey_ACU$2(chatKey);
         lastTouchAtByChat_ACU.set(resolvedKey, now);
         const metadata = SillyTavern_API_ACU?.chatMetadata;
         if (metadata && typeof metadata === 'object' && !Array.isArray(metadata)) {
@@ -77879,7 +77883,7 @@ $CONTENT
             };
         }
         const chat = getChatArray_ACU();
-        const chatKey = getResolvedChatKey_ACU$1();
+        const chatKey = getResolvedChatKey_ACU$2();
         const now = Number.isFinite(options?.now) ? Number(options?.now) : Date.now();
         const hadStoredAnchor = hasStoredDynamicContextWindowAnchor_ACU(chatKey);
         const statsBefore = getActiveContextWindowStats_ACU(chat);
@@ -86910,6 +86914,10 @@ $CONTENT
             dynamicContextWindowKeepAiRounds,
             dynamicContextWindowIdleShrinkMinutes,
             dynamicContextWindowTableSnapshotEnabled: source.dynamicContextWindowTableSnapshotEnabled === true,
+            externalWorldbookCacheEnabled: source.externalWorldbookCacheEnabled === true,
+            externalWorldbookCacheManagedPositions: normalizeExternalWorldbookManagedPositions_ACU(source.externalWorldbookCacheManagedPositions),
+            externalWorldbookCacheAtDepthMin: normalizeNonNegativeIntegerLocal_ACU(source.externalWorldbookCacheAtDepthMin, Number(defaults.externalWorldbookCacheAtDepthMin ?? 1000)),
+            externalWorldbookCacheExcludedWorlds: normalizeColumnNameList_ACU(source.externalWorldbookCacheExcludedWorlds),
             summaryIndexVectorColumns: normalizeColumnNameList_ACU(source.summaryIndexVectorColumns),
             summaryIndexPlotInjectColumns: normalizeColumnNameList_ACU(source.summaryIndexPlotInjectColumns),
             keywordGenerationEnabled: source.keywordGenerationEnabled !== false,
@@ -86968,10 +86976,45 @@ $CONTENT
         saveGlobalMeta_ACU();
         return globalMeta_ACU.vectorMemoryConfigGlobal;
     }
+    const EXTERNAL_WORLDBOOK_CACHE_POSITION_KEYS_ACU = [
+        'before',
+        'after',
+        'EMTop',
+        'EMBottom',
+        'ANTop',
+        'ANBottom',
+        'atDepth',
+        'outlet',
+    ];
+    const EXTERNAL_WORLDBOOK_CACHE_POSITION_KEY_SET_ACU = new Set(EXTERNAL_WORLDBOOK_CACHE_POSITION_KEYS_ACU);
+    function normalizeExternalWorldbookManagedPositions_ACU(value) {
+        if (!Array.isArray(value))
+            return [];
+        const seen = new Set();
+        const result = [];
+        for (const item of value) {
+            const key = String(item ?? '').trim();
+            if (EXTERNAL_WORLDBOOK_CACHE_POSITION_KEY_SET_ACU.has(key)) {
+                const typed = key;
+                if (!seen.has(typed)) {
+                    seen.add(typed);
+                    result.push(typed);
+                }
+            }
+        }
+        return result;
+    }
     function isTableSnapshotCacheModeActive_ACU(configInput) {
         const cfg = configInput ?? getCurrentVectorMemoryConfig_ACU();
         return cfg?.dynamicContextWindowEnabled === true
             && cfg?.dynamicContextWindowTableSnapshotEnabled === true;
+    }
+    function isExternalWorldbookCacheModeActive_ACU(configInput) {
+        const cfg = configInput ?? getCurrentVectorMemoryConfig_ACU();
+        return cfg?.dynamicContextWindowEnabled === true
+            && cfg?.externalWorldbookCacheEnabled === true
+            && Array.isArray(cfg?.externalWorldbookCacheManagedPositions)
+            && cfg.externalWorldbookCacheManagedPositions.length > 0;
     }
     function getVectorMemoryNamespace_ACU(chatFileIdentifier) {
         const config = getCurrentVectorMemoryConfig_ACU();
@@ -87095,6 +87138,10 @@ $CONTENT
             dynamicContextWindowKeepAiRounds: config.dynamicContextWindowKeepAiRounds,
             dynamicContextWindowIdleShrinkMinutes: config.dynamicContextWindowIdleShrinkMinutes,
             dynamicContextWindowTableSnapshotEnabled: config.dynamicContextWindowTableSnapshotEnabled,
+            externalWorldbookCacheEnabled: config.externalWorldbookCacheEnabled,
+            externalWorldbookCacheManagedPositions: config.externalWorldbookCacheManagedPositions,
+            externalWorldbookCacheAtDepthMin: config.externalWorldbookCacheAtDepthMin,
+            externalWorldbookCacheExcludedWorlds: config.externalWorldbookCacheExcludedWorlds,
             summaryIndexHybridRetrievalEnabled: config.hybridRetrievalEnabled !== false,
             summaryIndexBm25CandidateLimit: bm25CandidateLimit,
             summaryIndexRrfK: rrfK,
@@ -87711,6 +87758,19 @@ $CONTENT
                 }
                 if (typeof vectorConfig.dynamicContextWindowTableSnapshotEnabled !== 'boolean') {
                     vectorConfig.dynamicContextWindowTableSnapshotEnabled = defaultVectorMemoryConfig_ACU.dynamicContextWindowTableSnapshotEnabled === true;
+                    shouldPersistSettingsAfterLoad_ACU = true;
+                }
+                if (typeof vectorConfig.externalWorldbookCacheEnabled !== 'boolean') {
+                    vectorConfig.externalWorldbookCacheEnabled = defaultVectorMemoryConfig_ACU.externalWorldbookCacheEnabled === true;
+                    shouldPersistSettingsAfterLoad_ACU = true;
+                }
+                if (!Array.isArray(vectorConfig.externalWorldbookCacheManagedPositions)) {
+                    vectorConfig.externalWorldbookCacheManagedPositions = [];
+                    shouldPersistSettingsAfterLoad_ACU = true;
+                }
+                fillMissing_ACU('externalWorldbookCacheAtDepthMin', defaultVectorMemoryConfig_ACU.externalWorldbookCacheAtDepthMin ?? 1000);
+                if (!Array.isArray(vectorConfig.externalWorldbookCacheExcludedWorlds)) {
+                    vectorConfig.externalWorldbookCacheExcludedWorlds = [];
                     shouldPersistSettingsAfterLoad_ACU = true;
                 }
                 fillMissing_ACU('dynamicContextWindowMaxAiRounds', defaultVectorMemoryConfig_ACU.dynamicContextWindowMaxAiRounds ?? 15);
@@ -100621,14 +100681,47 @@ $CONTENT
             // ═══════════════════════════════════════════════════════════════
             const iframeST = typeof window.SillyTavern !== 'undefined' ? window.SillyTavern : undefined;
             const parentST = typeof hostWin.SillyTavern !== 'undefined' ? hostWin.SillyTavern : undefined;
-            // 优先使用 iframe 自身的扁平化 API（含 chatId 等业务字段），
-            // fallback 到 parent 的骨架对象
-            stApi = iframeST || parentST;
-            if (iframeST) {
-                logDebug_ACU('[CoreAPI] 油猴脚本模式：使用 iframe 自身的 SillyTavern 扁平 API');
+            const rawUserscriptST = iframeST || parentST;
+            // [修复] 酒馆助手（JS-Slash-Runner）的 iframe window.SillyTavern 是 getter，
+            // 每次读取返回一份 `{ ...getContext(), getContext }` 浅拷贝快照。
+            // 若在初始化时直接缓存该快照而不做 Proxy 包装，切聊天或 updateChatMetadata 后
+            // SillyTavern_API_ACU.chatMetadata / chatId 会永久停留在旧引用，导致 metadata 持久化落空。
+            if (rawUserscriptST && typeof rawUserscriptST.getContext === 'function') {
+                stApi = new Proxy(rawUserscriptST, {
+                    get(target, prop) {
+                        if (prop === 'getContext') {
+                            return target.getContext;
+                        }
+                        try {
+                            const ctx = target.getContext();
+                            if (ctx && prop in ctx) {
+                                return ctx[prop];
+                            }
+                        }
+                        catch (_) { }
+                        return target[prop];
+                    },
+                    has(target, prop) {
+                        try {
+                            const ctx = target.getContext();
+                            if (ctx && prop in ctx) {
+                                return true;
+                            }
+                        }
+                        catch (_) { }
+                        return prop in target;
+                    },
+                });
+                logDebug_ACU('[CoreAPI] 油猴脚本模式：已用 Proxy 包装 iframe SillyTavern API（实时读取 getContext()，避免切聊天后 chatMetadata/chatId 过期）');
             }
-            else if (parentST) {
-                logWarn_ACU('[CoreAPI] 油猴脚本模式：iframe 自身无 SillyTavern，降级使用 parent 的骨架对象（可能缺少 chatId 等字段）');
+            else {
+                stApi = rawUserscriptST;
+                if (iframeST) {
+                    logDebug_ACU('[CoreAPI] 油猴脚本模式：使用 iframe 自身的 SillyTavern 扁平 API');
+                }
+                else if (parentST) {
+                    logWarn_ACU('[CoreAPI] 油猴脚本模式：iframe 自身无 SillyTavern，降级使用 parent 的骨架对象（可能缺少 chatId 等字段）');
+                }
             }
         }
         _set_SillyTavern_API_ACU(stApi);
@@ -105410,6 +105503,814 @@ $CONTENT
         return result;
     }
 
+    const EXTERNAL_WORLDBOOK_CACHE_METADATA_FIELD_ACU = 'TavernDB_ACU_ExternalWorldbookCacheState';
+    const EXTERNAL_WORLDBOOK_CACHE_STATE_VERSION_ACU = 1;
+    const PROMPT_PASS_FAILSAFE_TIMEOUT_MS_ACU$1 = 60000;
+    const PENDING_PASS_CONTEXT_TTL_MS_ACU = 60000;
+    const ST_POSITION_CODE_TO_KEY_ACU = {
+        0: 'before',
+        1: 'after',
+        2: 'ANTop',
+        3: 'ANBottom',
+        4: 'atDepth',
+        5: 'EMTop',
+        6: 'EMBottom',
+        7: 'outlet',
+    };
+    const STRING_POSITION_TO_KEY_ACU = {
+        before: 'before',
+        before_char: 'before',
+        before_character_definition: 'before',
+        after: 'after',
+        after_char: 'after',
+        after_character_definition: 'after',
+        ANTop: 'ANTop',
+        an_top: 'ANTop',
+        before_author_note: 'ANTop',
+        ANBottom: 'ANBottom',
+        an_bottom: 'ANBottom',
+        after_author_note: 'ANBottom',
+        atDepth: 'atDepth',
+        at_depth: 'atDepth',
+        at_depth_as_system: 'atDepth',
+        at_depth_as_user: 'atDepth',
+        at_depth_as_assistant: 'atDepth',
+        EMTop: 'EMTop',
+        em_top: 'EMTop',
+        before_example_messages: 'EMTop',
+        EMBottom: 'EMBottom',
+        em_bottom: 'EMBottom',
+        after_example_messages: 'EMBottom',
+        outlet: 'outlet',
+    };
+    const POSITION_SORT_RANK_ACU = {
+        before: 0,
+        after: 1,
+        EMTop: 2,
+        EMBottom: 3,
+        ANTop: 4,
+        ANBottom: 5,
+        atDepth: 6,
+        outlet: 7,
+    };
+    const POSITION_LABEL_MAP_ACU = {
+        before: '角色定义前',
+        after: '角色定义后',
+        EMTop: '示例消息前',
+        EMBottom: '示例消息后',
+        ANTop: '作者注释前',
+        ANBottom: '作者注释后',
+        atDepth: '@D',
+        outlet: '出口',
+    };
+    const epochStateByChat_ACU = new Map();
+    let activeExternalWbPass_ACU = null;
+    let pendingPassContext_ACU = null;
+    function getLiveChatMetadata_ACU$1() {
+        const api = SillyTavern_API_ACU;
+        let liveCtx = null;
+        try {
+            if (typeof api?.getContext === 'function') {
+                liveCtx = api.getContext();
+            }
+        }
+        catch (_) {
+            liveCtx = null;
+        }
+        const metadata = liveCtx?.chatMetadata ?? api?.chatMetadata;
+        return metadata && typeof metadata === 'object' && !Array.isArray(metadata) ? metadata : null;
+    }
+    function isMapLike_ACU(value) {
+        return Boolean(value
+            && typeof value === 'object'
+            && typeof value.entries === 'function'
+            && typeof value.get === 'function'
+            && typeof value.set === 'function'
+            && typeof value.has === 'function'
+            && typeof value.delete === 'function');
+    }
+    function getResolvedChatKey_ACU$1(chatKey) {
+        if (typeof chatKey === 'string' && chatKey.trim()) {
+            return chatKey.trim();
+        }
+        const api = SillyTavern_API_ACU;
+        try {
+            if (typeof api?.getCurrentChatId === 'function') {
+                const currentId = String(api.getCurrentChatId() ?? '').trim();
+                if (currentId && currentId !== 'null') {
+                    return currentId;
+                }
+            }
+            if (typeof api?.getContext === 'function') {
+                const ctxId = String(api.getContext()?.chatId ?? '').trim();
+                if (ctxId && ctxId !== 'null') {
+                    return ctxId;
+                }
+            }
+        }
+        catch (_) { }
+        const apiChatId = String(api?.chatId ?? '').trim();
+        if (apiChatId && apiChatId !== 'null') {
+            return apiChatId;
+        }
+        const runtimeChatId = String(currentChatFileIdentifier_ACU || '').trim();
+        return runtimeChatId || '__default_chat__';
+    }
+    function buildMessageStamp_ACU$1(text) {
+        const normalized = String(text || '').trim();
+        return `${normalized.length}::${normalized.slice(0, 128)}::${normalized.slice(-64)}`;
+    }
+    function resolveExternalEntryPositionKey_ACU(position) {
+        if (typeof position === 'number' && Number.isInteger(position)) {
+            return ST_POSITION_CODE_TO_KEY_ACU[position] ?? null;
+        }
+        if (typeof position === 'string') {
+            const trimmed = position.trim();
+            if (/^\d+$/.test(trimmed)) {
+                return ST_POSITION_CODE_TO_KEY_ACU[Number(trimmed)] ?? null;
+            }
+            return STRING_POSITION_TO_KEY_ACU[trimmed] ?? null;
+        }
+        return null;
+    }
+    function isAcuGeneratedWorldbookEntry_ACU(entry) {
+        if (!entry || typeof entry !== 'object')
+            return false;
+        const comment = String(entry.comment ?? '').trim();
+        if (comment) {
+            if (comment.includes('TavernDB-ACU-'))
+                return true;
+            if (comment.startsWith('重要人物条目')
+                || comment.startsWith('总结条目')
+                || comment.startsWith('小总结条目')) {
+                return true;
+            }
+        }
+        const keyLists = [entry.key, entry.keys];
+        for (const list of keyLists) {
+            if (Array.isArray(list) && list.some((k) => String(k ?? '').includes('TavernDB-ACU-'))) {
+                return true;
+            }
+        }
+        return false;
+    }
+    const VALID_POSITION_KEY_SET_ACU = new Set([
+        'before',
+        'after',
+        'EMTop',
+        'EMBottom',
+        'ANTop',
+        'ANBottom',
+        'atDepth',
+        'outlet',
+    ]);
+    function normalizeManagedPositionsLocal_ACU(value) {
+        if (!Array.isArray(value))
+            return [];
+        const seen = new Set();
+        const result = [];
+        for (const item of value) {
+            const key = String(item ?? '').trim();
+            if (VALID_POSITION_KEY_SET_ACU.has(key)) {
+                const typed = key;
+                if (!seen.has(typed)) {
+                    seen.add(typed);
+                    result.push(typed);
+                }
+            }
+        }
+        return result;
+    }
+    function isExternalWorldbookCacheActive_ACU(configInput) {
+        const cfg = configInput ?? getCurrentVectorMemoryConfig_ACU();
+        return cfg?.dynamicContextWindowEnabled === true
+            && cfg?.externalWorldbookCacheEnabled === true
+            && normalizeManagedPositionsLocal_ACU(cfg?.externalWorldbookCacheManagedPositions).length > 0;
+    }
+    function buildExternalWorldbookScopeSignature_ACU(configInput) {
+        const cfg = configInput ?? getCurrentVectorMemoryConfig_ACU();
+        const positions = normalizeManagedPositionsLocal_ACU(cfg?.externalWorldbookCacheManagedPositions).sort();
+        const atDepthMin = Math.max(0, Math.floor(Number(cfg?.externalWorldbookCacheAtDepthMin ?? 1000) || 0));
+        const excludedWorlds = Array.isArray(cfg?.externalWorldbookCacheExcludedWorlds)
+            ? [...new Set(cfg.externalWorldbookCacheExcludedWorlds.map((w) => String(w ?? '').trim()).filter(Boolean))].sort()
+            : [];
+        return JSON.stringify({
+            positions,
+            atDepthMin: positions.includes('atDepth') ? atDepthMin : null,
+            excludedWorlds,
+        });
+    }
+    function isExternalWorldbookEntryManaged_ACU(entry, configInput) {
+        if (!entry || typeof entry !== 'object')
+            return false;
+        if (isAcuGeneratedWorldbookEntry_ACU(entry))
+            return false;
+        const cfg = configInput ?? getCurrentVectorMemoryConfig_ACU();
+        const managedPositions = normalizeManagedPositionsLocal_ACU(cfg?.externalWorldbookCacheManagedPositions);
+        if (managedPositions.length === 0)
+            return false;
+        const excludedWorlds = Array.isArray(cfg?.externalWorldbookCacheExcludedWorlds)
+            ? cfg.externalWorldbookCacheExcludedWorlds.map((w) => String(w ?? '').trim()).filter(Boolean)
+            : [];
+        const worldName = String(entry.world ?? '').trim();
+        if (worldName && excludedWorlds.includes(worldName)) {
+            return false;
+        }
+        const posKey = resolveExternalEntryPositionKey_ACU(entry.position);
+        if (!posKey || !managedPositions.includes(posKey)) {
+            return false;
+        }
+        if (posKey === 'atDepth') {
+            const atDepthMin = Math.max(0, Math.floor(Number(cfg?.externalWorldbookCacheAtDepthMin ?? 1000) || 0));
+            const rawDepth = entry.depth;
+            const depth = rawDepth === null || rawDepth === undefined || rawDepth === ''
+                ? 4
+                : Number(rawDepth);
+            if (!Number.isFinite(depth))
+                return false;
+            return depth >= atDepthMin;
+        }
+        return true;
+    }
+    function buildExternalEntryKey_ACU(entry, fallbackMapKey) {
+        const world = String(entry?.world ?? '').trim();
+        const uid = entry?.uid;
+        if (world && (typeof uid === 'number' || (typeof uid === 'string' && uid.trim() !== ''))) {
+            return `${world}.${uid}`;
+        }
+        if (typeof fallbackMapKey === 'string' && fallbackMapKey.trim()) {
+            return fallbackMapKey.trim();
+        }
+        return `${world || 'unknown'}.${String(uid ?? '0')}`;
+    }
+    function cloneJsonSafe_ACU(value) {
+        try {
+            return JSON.parse(JSON.stringify(value));
+        }
+        catch {
+            if (value && typeof value === 'object') {
+                return { ...value };
+            }
+            return value;
+        }
+    }
+    function snapshotEntryForLatch_ACU(entry, entryKey) {
+        const rawSnapshot = cloneJsonSafe_ACU(entry && typeof entry === 'object' ? entry : {});
+        const rawPos = Number(entry?.position);
+        const position = Number.isInteger(rawPos) ? rawPos : 0;
+        const rawDepth = entry?.depth;
+        const depth = rawDepth === null || rawDepth === undefined || rawDepth === ''
+            ? 4
+            : (Number.isFinite(Number(rawDepth)) ? Number(rawDepth) : 4);
+        const rawRole = entry?.role;
+        const role = rawRole === null || rawRole === undefined ? null : (Number.isFinite(Number(rawRole)) ? Number(rawRole) : 0);
+        const order = Number.isFinite(Number(entry?.order)) ? Number(entry.order) : 100;
+        const uid = Number.isFinite(Number(entry?.uid)) ? Number(entry.uid) : 0;
+        return {
+            entryKey,
+            world: String(entry?.world ?? ''),
+            uid,
+            comment: String(entry?.comment ?? ''),
+            position,
+            depth,
+            role,
+            order,
+            displayIndex: Number.isFinite(Number(entry?.displayIndex)) ? Number(entry.displayIndex) : undefined,
+            constant: entry?.constant === true,
+            content: String(entry?.content ?? ''),
+            outletName: typeof entry?.outletName === 'string' ? entry.outletName : undefined,
+            rawSnapshot,
+        };
+    }
+    function cloneLatchedEntryForSt_ACU(latched) {
+        const cloned = cloneJsonSafe_ACU(latched.rawSnapshot || {});
+        cloned.world = latched.world;
+        cloned.uid = latched.uid;
+        cloned.comment = latched.comment;
+        cloned.position = latched.position;
+        cloned.depth = latched.depth;
+        cloned.role = latched.role;
+        cloned.order = latched.order;
+        cloned.constant = latched.constant;
+        cloned.content = latched.content;
+        if (latched.displayIndex !== undefined) {
+            cloned.displayIndex = latched.displayIndex;
+        }
+        if (latched.outletName !== undefined) {
+            cloned.outletName = latched.outletName;
+        }
+        return cloned;
+    }
+    function formatPositionLabel_ACU(position, depth) {
+        const posKey = resolveExternalEntryPositionKey_ACU(position);
+        if (!posKey)
+            return `位置 ${position}`;
+        if (posKey === 'atDepth')
+            return `@D${depth}`;
+        return POSITION_LABEL_MAP_ACU[posKey];
+    }
+    function compareExternalEntriesForRecall_ACU(a, b) {
+        const posA = resolveExternalEntryPositionKey_ACU(a?.position);
+        const posB = resolveExternalEntryPositionKey_ACU(b?.position);
+        const rankA = posA ? POSITION_SORT_RANK_ACU[posA] : 99;
+        const rankB = posB ? POSITION_SORT_RANK_ACU[posB] : 99;
+        if (rankA !== rankB)
+            return rankA - rankB;
+        if (posA === 'atDepth') {
+            const depthA = Number.isFinite(Number(a?.depth)) ? Number(a.depth) : 4;
+            const depthB = Number.isFinite(Number(b?.depth)) ? Number(b.depth) : 4;
+            if (depthA !== depthB)
+                return depthB - depthA;
+        }
+        const orderA = Number.isFinite(Number(a?.order)) ? Number(a.order) : 100;
+        const orderB = Number.isFinite(Number(b?.order)) ? Number(b.order) : 100;
+        if (orderA !== orderB)
+            return orderA - orderB;
+        const worldDiff = String(a?.world ?? '').localeCompare(String(b?.world ?? ''));
+        if (worldDiff !== 0)
+            return worldDiff;
+        return Number(a?.uid ?? 0) - Number(b?.uid ?? 0);
+    }
+    function loadEpochStateFromMetadata_ACU$1(chatKey) {
+        const cached = epochStateByChat_ACU.get(chatKey);
+        if (cached) {
+            return cached;
+        }
+        const metadata = getLiveChatMetadata_ACU$1();
+        const raw = metadata ? metadata[EXTERNAL_WORLDBOOK_CACHE_METADATA_FIELD_ACU] : null;
+        if (!raw || typeof raw !== 'object' || raw.version !== EXTERNAL_WORLDBOOK_CACHE_STATE_VERSION_ACU) {
+            return null;
+        }
+        const storedChatKey = String(raw.chatKey || '').trim();
+        if (storedChatKey && storedChatKey !== chatKey && chatKey !== '__default_chat__') {
+            return null;
+        }
+        const normalized = {
+            version: EXTERNAL_WORLDBOOK_CACHE_STATE_VERSION_ACU,
+            chatKey: storedChatKey || chatKey,
+            anchorPromptStartIndex: Number.isFinite(Number(raw.anchorPromptStartIndex))
+                ? Math.max(0, Math.floor(Number(raw.anchorPromptStartIndex)))
+                : 0,
+            scopeSignature: typeof raw.scopeSignature === 'string' ? raw.scopeSignature : '',
+            latchedEntries: raw.latchedEntries && typeof raw.latchedEntries === 'object' ? { ...raw.latchedEntries } : {},
+            floorRecalls: raw.floorRecalls && typeof raw.floorRecalls === 'object' ? { ...raw.floorRecalls } : {},
+            createdAt: Number.isFinite(Number(raw.createdAt)) ? Number(raw.createdAt) : Date.now(),
+        };
+        epochStateByChat_ACU.set(chatKey, normalized);
+        return normalized;
+    }
+    async function persistEpochState_ACU$1(state) {
+        epochStateByChat_ACU.set(state.chatKey, state);
+        const metadata = getLiveChatMetadata_ACU$1();
+        if (metadata) {
+            metadata[EXTERNAL_WORLDBOOK_CACHE_METADATA_FIELD_ACU] = state;
+            try {
+                await saveChatMetadataToHost_ACU();
+            }
+            catch (error) {
+                logWarn_ACU('[世界书缓存] 保存 chatMetadata 失败，已保留内存状态:', error);
+            }
+        }
+    }
+    function __resetExternalWorldbookCacheStateForTests_ACU() {
+        disarmExternalWorldbookPromptPass_ACU('test_reset');
+        pendingPassContext_ACU = null;
+        epochStateByChat_ACU.clear();
+    }
+    function clearExternalWorldbookCacheMemoryState_ACU() {
+        disarmExternalWorldbookPromptPass_ACU('chat_changed');
+        pendingPassContext_ACU = null;
+        epochStateByChat_ACU.clear();
+    }
+    function prepareExternalWorldbookPassContext_ACU(options) {
+        if (!isExternalWorldbookCacheActive_ACU()) {
+            pendingPassContext_ACU = null;
+            return;
+        }
+        if (options?.params?._acu_plot_aborted === true) {
+            pendingPassContext_ACU = null;
+            return;
+        }
+        pendingPassContext_ACU = {
+            type: options?.type,
+            params: options?.params,
+            dryRun: options?.dryRun === true || options?.params?.dryRun === true || options?.params?.dry_run === true,
+            hasUserGenerationTrigger: options?.hasUserGenerationTrigger,
+            userInput: options?.userInput,
+            at: Date.now(),
+        };
+    }
+    function armExternalWorldbookPromptPass_ACU(options) {
+        disarmExternalWorldbookPromptPass_ACU('rearm');
+        if (!isExternalWorldbookCacheActive_ACU()) {
+            pendingPassContext_ACU = null;
+            return false;
+        }
+        if (options?.params?._acu_plot_aborted === true) {
+            pendingPassContext_ACU = null;
+            return false;
+        }
+        if (isQuietLikeGeneration_ACU(options?.type, options?.params)) {
+            pendingPassContext_ACU = null;
+            return false;
+        }
+        if (options?.params?.automatic_trigger) {
+            pendingPassContext_ACU = null;
+            return false;
+        }
+        const recentCtx = pendingPassContext_ACU && (Date.now() - pendingPassContext_ACU.at) < PENDING_PASS_CONTEXT_TTL_MS_ACU
+            ? pendingPassContext_ACU
+            : null;
+        pendingPassContext_ACU = null;
+        const timerId = setTimeout(() => {
+            disarmExternalWorldbookPromptPass_ACU('timeout');
+        }, PROMPT_PASS_FAILSAFE_TIMEOUT_MS_ACU$1);
+        if (typeof timerId?.unref === 'function') {
+            timerId.unref();
+        }
+        const dryRun = options?.dryRun === true
+            || options?.params?.dryRun === true
+            || options?.params?.dry_run === true
+            || recentCtx?.dryRun === true;
+        const hasUserGenerationTrigger = options?.hasUserGenerationTrigger !== undefined
+            ? options.hasUserGenerationTrigger
+            : (recentCtx?.hasUserGenerationTrigger !== undefined ? recentCtx.hasUserGenerationTrigger : true);
+        activeExternalWbPass_ACU = {
+            timerId,
+            type: String(options?.type ?? recentCtx?.type ?? 'normal'),
+            params: options?.params ?? recentCtx?.params,
+            dryRun,
+            hasUserGenerationTrigger,
+            userInput: options?.userInput !== undefined ? options.userInput : recentCtx?.userInput,
+            handledInThisPass: false,
+        };
+        return true;
+    }
+    function disarmExternalWorldbookPromptPass_ACU(reason = 'unknown') {
+        if (!activeExternalWbPass_ACU) {
+            return false;
+        }
+        if (activeExternalWbPass_ACU.timerId !== null) {
+            clearTimeout(activeExternalWbPass_ACU.timerId);
+        }
+        activeExternalWbPass_ACU = null;
+        if (reason !== 'test_reset' && reason !== 'rearm') {
+            logDebug_ACU(`[世界书缓存] 已解除本轮世界书扫描门控 (reason=${reason})`);
+        }
+        return true;
+    }
+    async function invalidateExternalWorldbookCacheEpoch_ACU(options) {
+        const chatKey = getResolvedChatKey_ACU$1(options?.chatKey);
+        const removedMemory = epochStateByChat_ACU.delete(chatKey);
+        let removedMetadata = false;
+        const metadata = getLiveChatMetadata_ACU$1();
+        if (metadata) {
+            if (Object.prototype.hasOwnProperty.call(metadata, EXTERNAL_WORLDBOOK_CACHE_METADATA_FIELD_ACU)) {
+                delete metadata[EXTERNAL_WORLDBOOK_CACHE_METADATA_FIELD_ACU];
+                removedMetadata = true;
+                try {
+                    await saveChatMetadataToHost_ACU();
+                }
+                catch (error) {
+                    logWarn_ACU('[世界书缓存] 清理 chatMetadata 锁存状态失败，已清理内存状态:', error);
+                }
+            }
+        }
+        if (removedMemory || removedMetadata) {
+            logDebug_ACU(`[世界书缓存] 已作废旧 Epoch 外部世界书锁存状态，将在下次生成时重建 (chat=${chatKey})`);
+        }
+        return removedMemory || removedMetadata;
+    }
+    async function pruneExternalWorldbookRecallsForChat_ACU(options) {
+        const chatKey = getResolvedChatKey_ACU$1(options?.chatKey);
+        const epochState = loadEpochStateFromMetadata_ACU$1(chatKey);
+        if (!epochState)
+            return 0;
+        const chat = Array.isArray(options?.chatInput) ? options.chatInput : getChatArray_ACU();
+        const currentAnchor = getDynamicContextWindowPromptStartIndex_ACU(chat, chatKey);
+        if (epochState.anchorPromptStartIndex !== currentAnchor) {
+            await invalidateExternalWorldbookCacheEpoch_ACU({ chatKey });
+            return Object.keys(epochState.floorRecalls).length;
+        }
+        let removedCount = 0;
+        const nextFloorRecalls = {};
+        for (const [key, entry] of Object.entries(epochState.floorRecalls)) {
+            const idx = Number(entry?.floorIndex);
+            const msg = Number.isInteger(idx) && idx >= currentAnchor && idx < chat.length ? chat[idx] : null;
+            if (!msg || !msg.is_user) {
+                removedCount += 1;
+                continue;
+            }
+            const stamp = buildMessageStamp_ACU$1(String(msg.mes || ''));
+            if (entry.messageStamp && entry.messageStamp !== stamp) {
+                removedCount += 1;
+                continue;
+            }
+            nextFloorRecalls[key] = entry;
+        }
+        if (removedCount > 0) {
+            await persistEpochState_ACU$1({ ...epochState, floorRecalls: nextFloorRecalls });
+            logDebug_ACU(`[世界书缓存] 已随删楼/重滑清理 ${removedCount} 条失效外部世界书楼层召回记录`);
+        }
+        return removedCount;
+    }
+    function resolveTargetFloorForPass_ACU(chat, currentAnchor, passType, params, explicitUserInput) {
+        if (passType === 'regenerate') {
+            for (let i = chat.length - 1; i >= currentAnchor; i -= 1) {
+                const msg = chat[i];
+                if (msg && msg.is_user === true && msg.is_system !== true) {
+                    return {
+                        targetFloorIndex: i,
+                        userInputText: String(msg.mes || ''),
+                        hasTargetFloor: true,
+                    };
+                }
+            }
+            return { targetFloorIndex: chat.length, userInputText: '', hasTargetFloor: false };
+        }
+        const lastMsg = chat.length > 0 ? chat[chat.length - 1] : null;
+        const hasTrailingUserMsg = Boolean(lastMsg && lastMsg.is_user === true);
+        const targetFloorIndex = hasTrailingUserMsg ? chat.length - 1 : chat.length;
+        const userInputText = hasTrailingUserMsg
+            ? String(lastMsg.mes || explicitUserInput || '')
+            : String(explicitUserInput || params?.prompt || '');
+        return { targetFloorIndex, userInputText, hasTargetFloor: true };
+    }
+    async function handleExternalWorldbookScanDone_ACU(args, options) {
+        const config = options?.configInput ?? getCurrentVectorMemoryConfig_ACU();
+        if (!isExternalWorldbookCacheActive_ACU(config)) {
+            return { action: 'skipped', reason: 'mode_disabled', latchedCount: 0, restoredCount: 0, strippedCount: 0, addedRecallCount: 0 };
+        }
+        if (!args || args.state?.next !== 0) {
+            return { action: 'skipped', reason: 'scan_not_finished', latchedCount: 0, restoredCount: 0, strippedCount: 0, addedRecallCount: 0 };
+        }
+        const entriesMap = args.activated?.entries;
+        if (!isMapLike_ACU(entriesMap)) {
+            logWarn_ACU('[世界书缓存] WORLDINFO_SCAN_DONE 的 activated.entries 不是有效的 Map 结构，已跳过本轮锁存/召回');
+            return { action: 'skipped', reason: 'invalid_entries_map', latchedCount: 0, restoredCount: 0, strippedCount: 0, addedRecallCount: 0 };
+        }
+        const armed = activeExternalWbPass_ACU;
+        if (!armed && !options?.bypassArmCheck) {
+            logDebug_ACU('[世界书缓存] WORLDINFO_SCAN_DONE 触发但本轮扫描门控未就绪（not_armed），已跳过');
+            return { action: 'skipped', reason: 'not_armed', latchedCount: 0, restoredCount: 0, strippedCount: 0, addedRecallCount: 0 };
+        }
+        if (armed && armed.handledInThisPass && !options?.bypassArmCheck) {
+            return { action: 'skipped', reason: 'already_handled_in_pass', latchedCount: 0, restoredCount: 0, strippedCount: 0, addedRecallCount: 0 };
+        }
+        if (armed) {
+            armed.handledInThisPass = true;
+        }
+        const passType = String(options?.type ?? armed?.type ?? 'normal');
+        const passParams = options?.params ?? armed?.params;
+        const isDryRun = options?.dryRun === true || armed?.dryRun === true;
+        const hasUserGenerationTrigger = options?.hasUserGenerationTrigger !== undefined
+            ? options.hasUserGenerationTrigger
+            : (armed ? armed.hasUserGenerationTrigger : true);
+        const explicitUserInput = options?.userInput !== undefined ? options.userInput : armed?.userInput;
+        const isRegenerate = passType === 'regenerate';
+        const isSwipe = passType === 'swipe';
+        const isExplicitNonSend = isRegenerate || isSwipe || passType === 'continue';
+        const isRealMutationAllowed = !isDryRun && (hasUserGenerationTrigger || isExplicitNonSend);
+        const chat = Array.isArray(options?.chatInput) ? options.chatInput : getChatArray_ACU();
+        const chatKey = getResolvedChatKey_ACU$1(options?.chatKey);
+        const currentAnchor = getDynamicContextWindowPromptStartIndex_ACU(chat, chatKey);
+        const scopeSignature = buildExternalWorldbookScopeSignature_ACU(config);
+        let epochState = loadEpochStateFromMetadata_ACU$1(chatKey);
+        const isNewEpoch = !epochState
+            || epochState.anchorPromptStartIndex !== currentAnchor
+            || epochState.scopeSignature !== scopeSignature;
+        if (isNewEpoch) {
+            if (!isRealMutationAllowed) {
+                return {
+                    action: 'preview_pending',
+                    reason: isDryRun ? 'dry_run_pending' : 'no_user_trigger_pending',
+                    latchedCount: 0,
+                    restoredCount: 0,
+                    strippedCount: 0,
+                    addedRecallCount: 0,
+                };
+            }
+            const latchedEntries = {};
+            for (const [mapKey, entry] of entriesMap.entries()) {
+                if (!isExternalWorldbookEntryManaged_ACU(entry, config))
+                    continue;
+                if (!String(entry?.content ?? '').trim())
+                    continue;
+                const entryKey = buildExternalEntryKey_ACU(entry, mapKey);
+                latchedEntries[entryKey] = snapshotEntryForLatch_ACU(entry, entryKey);
+            }
+            const nextState = {
+                version: EXTERNAL_WORLDBOOK_CACHE_STATE_VERSION_ACU,
+                chatKey,
+                anchorPromptStartIndex: currentAnchor,
+                scopeSignature,
+                latchedEntries,
+                floorRecalls: {},
+                createdAt: Date.now(),
+            };
+            epochStateByChat_ACU.set(chatKey, nextState);
+            await persistEpochState_ACU$1(nextState);
+            const latchedCount = Object.keys(latchedEntries).length;
+            logDebug_ACU(`[世界书缓存] 已锁存新 Epoch 外部世界书快照: anchor=${currentAnchor}, latchedEntries=${latchedCount}`);
+            return {
+                action: 'latched',
+                reason: 'epoch_latched',
+                latchedCount,
+                restoredCount: 0,
+                strippedCount: 0,
+                addedRecallCount: 0,
+            };
+        }
+        if (!epochState) {
+            return { action: 'skipped', reason: 'no_epoch_state', latchedCount: 0, restoredCount: 0, strippedCount: 0, addedRecallCount: 0 };
+        }
+        const { targetFloorIndex, userInputText, hasTargetFloor } = resolveTargetFloorForPass_ACU(chat, currentAnchor, passType, passParams, explicitUserInput);
+        const messageStamp = buildMessageStamp_ACU$1(userInputText);
+        // 清理越界楼层召回
+        let prunedChanged = false;
+        const nextFloorRecalls = {};
+        for (const [key, entry] of Object.entries(epochState.floorRecalls)) {
+            const idx = Number(entry?.floorIndex);
+            if (Number.isInteger(idx) && idx >= currentAnchor && idx <= targetFloorIndex) {
+                nextFloorRecalls[key] = entry;
+            }
+            else {
+                prunedChanged = true;
+            }
+        }
+        const existingForFloor = nextFloorRecalls[String(targetFloorIndex)];
+        const rerollPreserve = isSwipe
+            || (isRegenerate && (!hasTargetFloor || (Boolean(existingForFloor) && existingForFloor.messageStamp === messageStamp)));
+        const floorAlreadyCollected = !isRegenerate
+            && Boolean(existingForFloor)
+            && existingForFloor.messageStamp === messageStamp;
+        if (isRealMutationAllowed && existingForFloor && !rerollPreserve && !floorAlreadyCollected) {
+            delete nextFloorRecalls[String(targetFloorIndex)];
+            prunedChanged = true;
+        }
+        const alreadyRecalledKeys = new Set();
+        for (const entry of Object.values(nextFloorRecalls)) {
+            if (entry.floorIndex < targetFloorIndex || ((rerollPreserve || floorAlreadyCollected) && entry.floorIndex === targetFloorIndex)) {
+                for (const ek of entry.entryKeys || []) {
+                    alreadyRecalledKeys.add(ek);
+                }
+            }
+        }
+        let restoredCount = 0;
+        let strippedCount = 0;
+        const newlyRecalledRaw = [];
+        const seenLatchedKeys = new Set();
+        // Step 1: 同步修改 entriesMap —— 锁存条目强制还原为旧快照，未锁存的纳管条目剥离前缀并收集增量召回
+        for (const [mapKey, entry] of Array.from(entriesMap.entries())) {
+            const entryKey = buildExternalEntryKey_ACU(entry, mapKey);
+            const latched = epochState.latchedEntries[entryKey];
+            if (latched) {
+                entriesMap.set(mapKey, cloneLatchedEntryForSt_ACU(latched));
+                seenLatchedKeys.add(entryKey);
+                restoredCount += 1;
+                continue;
+            }
+            if (!isExternalWorldbookEntryManaged_ACU(entry, config)) {
+                continue;
+            }
+            // 未锁存但处于纳管范围的条目（角色卡条件触发旧绿灯、或同人增强插件新写入条目）：
+            // 一律从前缀剥离，避免破坏前缀缓存；若本周期尚未召回过，则在当前楼层作为增量召回注入。
+            entriesMap.delete(mapKey);
+            strippedCount += 1;
+            if (isRealMutationAllowed && !rerollPreserve && !floorAlreadyCollected && hasTargetFloor && !alreadyRecalledKeys.has(entryKey)) {
+                const contentText = String(entry?.content ?? '').trim();
+                if (contentText) {
+                    newlyRecalledRaw.push({ entryKey, entry });
+                    alreadyRecalledKeys.add(entryKey);
+                }
+            }
+        }
+        // Step 2: 补回在原世界书中被删除/禁用/不再触发的已锁存条目，保证前缀字节级恒定
+        for (const [latchedKey, latchedEntry] of Object.entries(epochState.latchedEntries)) {
+            if (!seenLatchedKeys.has(latchedKey) && !entriesMap.has(latchedKey)) {
+                entriesMap.set(latchedKey, cloneLatchedEntryForSt_ACU(latchedEntry));
+                restoredCount += 1;
+            }
+        }
+        // Step 3: 持久化本轮新增的外部世界书增量召回（直接输出条目原文，不加额外包装）
+        let addedRecallCount = 0;
+        if (isRealMutationAllowed && !rerollPreserve && !floorAlreadyCollected && newlyRecalledRaw.length > 0) {
+            newlyRecalledRaw.sort((a, b) => compareExternalEntriesForRecall_ACU(a.entry, b.entry));
+            const renderedText = newlyRecalledRaw
+                .map((item) => String(item.entry?.content ?? '').trim())
+                .filter(Boolean)
+                .join('\n\n')
+                .trim();
+            if (renderedText) {
+                const entryKeys = newlyRecalledRaw.map((item) => item.entryKey);
+                const entrySummaries = newlyRecalledRaw.map((item) => ({
+                    entryKey: item.entryKey,
+                    world: String(item.entry?.world ?? ''),
+                    uid: Number.isFinite(Number(item.entry?.uid)) ? Number(item.entry.uid) : 0,
+                    comment: String(item.entry?.comment ?? ''),
+                }));
+                nextFloorRecalls[String(targetFloorIndex)] = {
+                    floorIndex: targetFloorIndex,
+                    messageStamp,
+                    entryKeys,
+                    entrySummaries,
+                    renderedText,
+                    createdAt: Date.now(),
+                };
+                addedRecallCount = entryKeys.length;
+                epochState = { ...epochState, floorRecalls: nextFloorRecalls };
+                await persistEpochState_ACU$1(epochState);
+                logDebug_ACU(`[世界书缓存] 第 ${targetFloorIndex} 层新增外部世界书增量召回 ${addedRecallCount} 条 (restored=${restoredCount}, stripped=${strippedCount})`);
+            }
+        }
+        else if (isRealMutationAllowed && prunedChanged) {
+            epochState = { ...epochState, floorRecalls: nextFloorRecalls };
+            await persistEpochState_ACU$1(epochState);
+        }
+        return {
+            action: 'enforced',
+            reason: rerollPreserve ? 'reroll_preserve' : (floorAlreadyCollected ? 'floor_already_collected' : 'enforced'),
+            latchedCount: Object.keys(epochState.latchedEntries).length,
+            restoredCount,
+            strippedCount,
+            addedRecallCount,
+            floorIndex: targetFloorIndex,
+        };
+    }
+    function getExternalWorldbookFloorRecallsForPrompt_ACU(options) {
+        const config = options?.configInput ?? getCurrentVectorMemoryConfig_ACU();
+        if (!isExternalWorldbookCacheActive_ACU(config)) {
+            return {};
+        }
+        const chatKey = getResolvedChatKey_ACU$1(options?.chatKey);
+        const epochState = loadEpochStateFromMetadata_ACU$1(chatKey);
+        if (!epochState)
+            return {};
+        const expectedAnchor = options?.anchorPromptStartIndex !== undefined
+            ? Math.max(0, Math.floor(Number(options.anchorPromptStartIndex) || 0))
+            : getDynamicContextWindowPromptStartIndex_ACU(undefined, chatKey);
+        const scopeSignature = buildExternalWorldbookScopeSignature_ACU(config);
+        if (epochState.anchorPromptStartIndex !== expectedAnchor || epochState.scopeSignature !== scopeSignature) {
+            return {};
+        }
+        return epochState.floorRecalls || {};
+    }
+    function getExternalWorldbookCacheStats_ACU(options) {
+        const config = options?.configInput ?? getCurrentVectorMemoryConfig_ACU();
+        const dynamicWindowEnabled = config?.dynamicContextWindowEnabled === true;
+        const featureEnabled = config?.externalWorldbookCacheEnabled === true;
+        const managedPositions = normalizeManagedPositionsLocal_ACU(config?.externalWorldbookCacheManagedPositions);
+        const active = isExternalWorldbookCacheActive_ACU(config);
+        const chatKey = getResolvedChatKey_ACU$1(options?.chatKey);
+        const currentAnchor = getDynamicContextWindowPromptStartIndex_ACU(undefined, chatKey);
+        const scopeSignature = buildExternalWorldbookScopeSignature_ACU(config);
+        const epochState = loadEpochStateFromMetadata_ACU$1(chatKey);
+        if (!epochState
+            || epochState.anchorPromptStartIndex !== currentAnchor
+            || epochState.scopeSignature !== scopeSignature) {
+            return {
+                active,
+                dynamicWindowEnabled,
+                featureEnabled,
+                managedPositionCount: managedPositions.length,
+                initialized: false,
+                anchorPromptStartIndex: currentAnchor,
+                latchedEntryCount: 0,
+                floorRecallCount: 0,
+                recalledEntryCount: 0,
+                latchedEntryPreviews: [],
+                floorRecallPreviews: [],
+            };
+        }
+        const latchedValues = Object.values(epochState.latchedEntries || {});
+        const floorRecallValues = Object.values(epochState.floorRecalls || {})
+            .sort((a, b) => a.floorIndex - b.floorIndex);
+        const recalledEntryCount = floorRecallValues.reduce((sum, item) => sum + (item.entryKeys?.length || 0), 0);
+        return {
+            active,
+            dynamicWindowEnabled,
+            featureEnabled,
+            managedPositionCount: managedPositions.length,
+            initialized: true,
+            anchorPromptStartIndex: epochState.anchorPromptStartIndex,
+            latchedEntryCount: latchedValues.length,
+            floorRecallCount: floorRecallValues.length,
+            recalledEntryCount,
+            latchedEntryPreviews: latchedValues.map((e) => ({
+                entryKey: e.entryKey,
+                world: e.world,
+                uid: e.uid,
+                comment: e.comment,
+                positionLabel: formatPositionLabel_ACU(e.position, e.depth),
+            })),
+            floorRecallPreviews: floorRecallValues.map((f) => ({
+                floorIndex: f.floorIndex,
+                entryCount: f.entryKeys?.length || 0,
+                entries: Array.isArray(f.entrySummaries) ? f.entrySummaries : [],
+            })),
+        };
+    }
+
     const TABLE_SNAPSHOT_METADATA_FIELD_ACU = 'TavernDB_ACU_TableSnapshotCacheState';
     const TABLE_SNAPSHOT_ANCHOR_RE_ACU = /<!--\s*acu_cache_snapshot\s*-->/i;
     const ACU_RECALL_START_TAG_ACU = '<!-- acu_recall_start -->';
@@ -105417,18 +106318,48 @@ $CONTENT
     const ACU_RECALL_MARKER_RE_ACU = /<!--\s*acu_recall_(?:start|end)\s*-->/i;
     const TABLE_SNAPSHOT_STATE_VERSION_ACU = 4;
     const DYNAMIC_CONTEXT_START_RE_ACU = /<!--\s*dynamic_context_start\s*-->/i;
-    const PROMPT_PASS_FAILSAFE_TIMEOUT_MS_ACU = 10000;
+    const PROMPT_PASS_FAILSAFE_TIMEOUT_MS_ACU = 60000;
     const READABLE_WRAPPER_START_ACU = '<最新数据与记录>\n以下是在这个时间点，当前场景下剧情相关的最新数据与记录，你在进行剧情分析时必须以此最新的数据为准，以下数据与记录的优先级高于其他任何背景设定：';
     const READABLE_WRAPPER_END_ACU = '</最新数据与记录>';
     const LEGACY_MEMORY_WRAPPER_START_ACU = '<过往记忆>\n\n以下是你回忆起的跟当前剧情有关的过往的记忆，你要特地注意该记忆所标注的时间，以及分析与当前剧情的相关性，完美地将其融入本轮的剧情编写中：';
     const LEGACY_MEMORY_WRAPPER_END_ACU = '</过往记忆>';
     const epochStateByScope_ACU = new Map();
     let activePromptPass_ACU = null;
+    function getLiveChatMetadata_ACU() {
+        const api = SillyTavern_API_ACU;
+        let liveCtx = null;
+        try {
+            if (typeof api?.getContext === 'function') {
+                liveCtx = api.getContext();
+            }
+        }
+        catch (_) {
+            liveCtx = null;
+        }
+        const metadata = liveCtx?.chatMetadata ?? api?.chatMetadata;
+        return metadata && typeof metadata === 'object' && !Array.isArray(metadata) ? metadata : null;
+    }
     function getResolvedChatKey_ACU(chatKey) {
         if (typeof chatKey === 'string' && chatKey.trim()) {
             return chatKey.trim();
         }
-        const apiChatId = String(SillyTavern_API_ACU?.chatId ?? '').trim();
+        const api = SillyTavern_API_ACU;
+        try {
+            if (typeof api?.getCurrentChatId === 'function') {
+                const currentId = String(api.getCurrentChatId() ?? '').trim();
+                if (currentId && currentId !== 'null') {
+                    return currentId;
+                }
+            }
+            if (typeof api?.getContext === 'function') {
+                const ctxId = String(api.getContext()?.chatId ?? '').trim();
+                if (ctxId && ctxId !== 'null') {
+                    return ctxId;
+                }
+            }
+        }
+        catch (_) { }
+        const apiChatId = String(api?.chatId ?? '').trim();
         if (apiChatId && apiChatId !== 'null') {
             return apiChatId;
         }
@@ -105452,7 +106383,7 @@ $CONTENT
     }
     function armTableSnapshotPromptPass_ACU(options) {
         disarmTableSnapshotPromptPass_ACU('rearm');
-        if (!isTableSnapshotCacheModeActive_ACU()) {
+        if (!isTableSnapshotCacheModeActive_ACU() && !isExternalWorldbookCacheActive_ACU()) {
             return false;
         }
         if (options?.params?._acu_plot_aborted === true) {
@@ -105495,8 +106426,8 @@ $CONTENT
         if (cached) {
             return cached;
         }
-        const metadata = SillyTavern_API_ACU?.chatMetadata;
-        const bag = metadata && typeof metadata === 'object' ? metadata[TABLE_SNAPSHOT_METADATA_FIELD_ACU] : null;
+        const metadata = getLiveChatMetadata_ACU();
+        const bag = metadata ? metadata[TABLE_SNAPSHOT_METADATA_FIELD_ACU] : null;
         const raw = bag?.byIsolation && typeof bag.byIsolation === 'object'
             ? bag.byIsolation[isolationKey]
             : null;
@@ -105526,8 +106457,8 @@ $CONTENT
     async function persistEpochState_ACU(state) {
         const scopeKey = makeScopeKey_ACU(state.chatKey, state.isolationKey);
         epochStateByScope_ACU.set(scopeKey, state);
-        const metadata = SillyTavern_API_ACU?.chatMetadata;
-        if (metadata && typeof metadata === 'object' && !Array.isArray(metadata)) {
+        const metadata = getLiveChatMetadata_ACU();
+        if (metadata) {
             const existingBag = metadata[TABLE_SNAPSHOT_METADATA_FIELD_ACU];
             const prevByIsolation = (existingBag && typeof existingBag === 'object' && existingBag.byIsolation && typeof existingBag.byIsolation === 'object')
                 ? existingBag.byIsolation
@@ -105553,8 +106484,8 @@ $CONTENT
         const scopeKey = makeScopeKey_ACU(chatKey, isolationKey);
         const removedMemory = epochStateByScope_ACU.delete(scopeKey);
         let removedMetadata = false;
-        const metadata = SillyTavern_API_ACU?.chatMetadata;
-        if (metadata && typeof metadata === 'object' && !Array.isArray(metadata)) {
+        const metadata = getLiveChatMetadata_ACU();
+        if (metadata) {
             const existingBag = metadata[TABLE_SNAPSHOT_METADATA_FIELD_ACU];
             if (existingBag && typeof existingBag === 'object' && existingBag.byIsolation && typeof existingBag.byIsolation === 'object') {
                 if (Object.prototype.hasOwnProperty.call(existingBag.byIsolation, isolationKey)) {
@@ -106449,7 +107380,9 @@ $CONTENT
         if (!isDryRun) {
             disarmTableSnapshotPromptPass_ACU('prompt_ready');
         }
-        if (!isTableSnapshotCacheModeActive_ACU()) {
+        const tableModeActive = isTableSnapshotCacheModeActive_ACU();
+        const extWbModeActive = isExternalWorldbookCacheActive_ACU();
+        if (!tableModeActive && !extWbModeActive) {
             return { applied: false, reason: 'mode_disabled', insertedRecalls: 0, snapshotMode: 'none' };
         }
         if (!isArmed && !isDryRun) {
@@ -106470,24 +107403,30 @@ $CONTENT
         const chatKey = getResolvedChatKey_ACU(options?.chatKey);
         const isolationKey = getResolvedIsolationKey_ACU(options?.isolationKey);
         const currentAnchor = getDynamicContextWindowPromptStartIndex_ACU(chat, chatKey);
-        let epochState = loadEpochStateFromMetadata_ACU(chatKey, isolationKey);
-        if (!epochState || epochState.anchorPromptStartIndex !== currentAnchor) {
-            const mergedData = options?.mergedData !== undefined ? options.mergedData : currentJsonTableData_ACU;
-            const built = buildTableEpochSnapshot_ACU(mergedData, chat, currentAnchor);
-            // 仅用于本次 Prompt 渲染/提示词查看器预览，绝不写入 epochStateByScope_ACU 或 chatMetadata，
-            // 避免提示词查看器（即便未传 dryRun=true）提前消耗新 Epoch 首轮真实发送的锁存机会。
-            epochState = {
-                version: TABLE_SNAPSHOT_STATE_VERSION_ACU,
-                chatKey,
-                isolationKey,
-                anchorPromptStartIndex: currentAnchor,
-                snapshotText: built.snapshotText,
-                includedRowKeys: built.includedRowKeys,
-                recallableRowKeys: built.recallableRowKeys,
-                floorRecalls: {},
-                createdAt: Date.now(),
-            };
+        let epochState = null;
+        if (tableModeActive) {
+            epochState = loadEpochStateFromMetadata_ACU(chatKey, isolationKey);
+            if (!epochState || epochState.anchorPromptStartIndex !== currentAnchor) {
+                const mergedData = options?.mergedData !== undefined ? options.mergedData : currentJsonTableData_ACU;
+                const built = buildTableEpochSnapshot_ACU(mergedData, chat, currentAnchor);
+                // 仅用于本次 Prompt 渲染/提示词查看器预览，绝不写入 epochStateByScope_ACU 或 chatMetadata，
+                // 避免提示词查看器（即便未传 dryRun=true）提前消耗新 Epoch 首轮真实发送的锁存机会。
+                epochState = {
+                    version: TABLE_SNAPSHOT_STATE_VERSION_ACU,
+                    chatKey,
+                    isolationKey,
+                    anchorPromptStartIndex: currentAnchor,
+                    snapshotText: built.snapshotText,
+                    includedRowKeys: built.includedRowKeys,
+                    recallableRowKeys: built.recallableRowKeys,
+                    floorRecalls: {},
+                    createdAt: Date.now(),
+                };
+            }
         }
+        const extFloorRecalls = extWbModeActive
+            ? getExternalWorldbookFloorRecallsForPrompt_ACU({ chatKey, anchorPromptStartIndex: currentAnchor })
+            : {};
         // 找到 dynamic_context_start 的起始边界：所有活跃对话楼层和召回消息都严格位于它之前
         let dynamicTailStartIdx = promptMessages.length;
         for (let i = 0; i < promptMessages.length; i += 1) {
@@ -106540,9 +107479,9 @@ $CONTENT
                 scanCursor = matchedIdx - 1;
             }
         }
-        // Strategy 2 兜底：若发送时 SillyTavern.chat 尚未推入末尾用户消息，但 collectIncrementalRecall 已记录在 chat.length 上
+        // Strategy 2 兜底：若发送时 SillyTavern.chat 尚未推入末尾用户消息，但增量召回已记录在 chat.length 上
         const pendingFloorKey = String(chat.length);
-        const pendingRecall = epochState.floorRecalls[pendingFloorKey];
+        const pendingRecall = epochState?.floorRecalls?.[pendingFloorKey] || extFloorRecalls[pendingFloorKey];
         if (pendingRecall && !floorToPromptIndex.has(chat.length)) {
             let searchStart = 0;
             for (const f of activeFloors) {
@@ -106560,10 +107499,17 @@ $CONTENT
                 }
             }
         }
-        // Step A: 从大到小把每层的独立 user 增量召回插在对应用户消息前（严格在 dynamic_context_start 之前）
+        // Step A: 从大到小把每层的独立 user 增量召回（数据库表格 + 外部世界书合并）插在对应用户消息前（严格在 dynamic_context_start 之前）
+        const recallFloorKeys = new Set([
+            ...Object.keys(epochState?.floorRecalls || {}),
+            ...Object.keys(extFloorRecalls || {}),
+        ]);
         const recallInsertions = [];
-        for (const [floorKeyStr, recall] of Object.entries(epochState.floorRecalls)) {
-            if (!recall || !recall.renderedText || !recall.renderedText.trim())
+        for (const floorKeyStr of recallFloorKeys) {
+            const tableRecallText = String(epochState?.floorRecalls?.[floorKeyStr]?.renderedText || '').trim();
+            const extRecallText = String(extFloorRecalls?.[floorKeyStr]?.renderedText || '').trim();
+            const combinedText = [tableRecallText, extRecallText].filter(Boolean).join('\n\n').trim();
+            if (!combinedText)
                 continue;
             const floorIndex = Number(floorKeyStr);
             const promptIdx = floorToPromptIndex.get(floorIndex);
@@ -106572,7 +107518,7 @@ $CONTENT
             const insertAt = Math.min(dynamicTailStartIdx, promptIdx);
             recallInsertions.push({
                 insertAt,
-                content: `${ACU_RECALL_START_TAG_ACU}\n${recall.renderedText}\n${ACU_RECALL_END_TAG_ACU}`,
+                content: `${ACU_RECALL_START_TAG_ACU}\n${combinedText}\n${ACU_RECALL_END_TAG_ACU}`,
             });
         }
         recallInsertions.sort((a, b) => b.insertAt - a.insertAt);
@@ -106582,27 +107528,29 @@ $CONTENT
                 firstActivePromptIndex += 1;
             }
         }
-        // Step B: 注入 Epoch 锁存快照（优先替换预设里的 <!-- acu_cache_snapshot --> 锚点，否则插入首条活跃对话消息前）
-        const snapshotText = epochState.snapshotText || '';
+        // Step B: 注入 Epoch 锁存快照（仅当表格锁存快照模式开启时执行）
+        const snapshotText = tableModeActive ? (epochState?.snapshotText || '') : '';
         let snapshotMode = 'none';
-        let anchorReplaced = false;
-        for (const msg of promptMessages) {
-            if (replaceSnapshotAnchorInMessage_ACU(msg, snapshotText)) {
-                anchorReplaced = true;
-                snapshotMode = 'anchor';
-                break;
+        if (tableModeActive) {
+            let anchorReplaced = false;
+            for (const msg of promptMessages) {
+                if (replaceSnapshotAnchorInMessage_ACU(msg, snapshotText)) {
+                    anchorReplaced = true;
+                    snapshotMode = 'anchor';
+                    break;
+                }
             }
-        }
-        if (!anchorReplaced && snapshotText.trim()) {
-            let fallbackIdx = firstActivePromptIndex;
-            if (fallbackIdx < 0) {
-                fallbackIdx = promptMessages.findIndex((m) => m && (m.role === 'user' || m.role === 'assistant'));
+            if (!anchorReplaced && snapshotText.trim()) {
+                let fallbackIdx = firstActivePromptIndex;
+                if (fallbackIdx < 0) {
+                    fallbackIdx = promptMessages.findIndex((m) => m && (m.role === 'user' || m.role === 'assistant'));
+                }
+                if (fallbackIdx < 0) {
+                    fallbackIdx = 0;
+                }
+                promptMessages.splice(fallbackIdx, 0, { role: 'user', content: snapshotText });
+                snapshotMode = 'fallback_insert';
             }
-            if (fallbackIdx < 0) {
-                fallbackIdx = 0;
-            }
-            promptMessages.splice(fallbackIdx, 0, { role: 'user', content: snapshotText });
-            snapshotMode = 'fallback_insert';
         }
         eventData._acu_snapshot_applied = true;
         logDebug_ACU(`[表格快照缓存] 已完成 Prompt 注入: mode=${snapshotMode}, recalls=${recallInsertions.length}, snapshotChars=${snapshotText.length}`);
@@ -106759,6 +107707,7 @@ $CONTENT
                     try {
                         disarmPromptOnlyDynamicContextWindowMask_ACU('chat_changed');
                         clearTableSnapshotMemoryState_ACU();
+                        clearExternalWorldbookCacheMemoryState_ACU();
                     }
                     catch (_) { }
                     logDebug_ACU(`ACU CHAT_CHANGED event: ${chatFileName}`);
@@ -106821,6 +107770,13 @@ $CONTENT
                                 }
                                 try {
                                     armTableSnapshotPromptPass_ACU({ type: 'tavernhelper', params: options, dryRun: false });
+                                    armExternalWorldbookPromptPass_ACU({
+                                        type: 'tavernhelper',
+                                        params: options,
+                                        dryRun: false,
+                                        hasUserGenerationTrigger: true,
+                                        userInput: userInputForInitialSeed,
+                                    });
                                 }
                                 catch (_) { }
                                 // [重构] 调用 service 层编排函数，传入 UI 规划回调
@@ -106829,6 +107785,7 @@ $CONTENT
                                     case 'aborted': {
                                         options._acu_plot_aborted = true;
                                         disarmTableSnapshotPromptPass_ACU('tavernhelper_plot_aborted');
+                                        disarmExternalWorldbookPromptPass_ACU('tavernhelper_plot_aborted');
                                         break;
                                     }
                                     case 'planned': {
@@ -106846,18 +107803,28 @@ $CONTENT
                                         }
                                         options._qrf_processed_by_hook = true;
                                         markPlotProcessedOutput_ACU(result.finalMessage || '');
+                                        try {
+                                            armExternalWorldbookPromptPass_ACU({
+                                                type: 'tavernhelper',
+                                                params: options,
+                                                dryRun: false,
+                                                hasUserGenerationTrigger: true,
+                                                userInput: result.finalMessage || userInputForInitialSeed,
+                                            });
+                                        }
+                                        catch (_) { }
                                         consumeUserGenerationTrigger_ACU();
                                         break;
                                     }
                                     // 'passthrough', 'skipped' — 不做额外操作，直接透传
                                 }
                                 if (result.action !== 'aborted') {
+                                    const snapshotUserInput = String(result.finalMessage
+                                        || options.user_input
+                                        || options.prompt
+                                        || getSendTextareaValue_ACU()
+                                        || '').trim();
                                     try {
-                                        const snapshotUserInput = String(result.finalMessage
-                                            || options.user_input
-                                            || options.prompt
-                                            || getSendTextareaValue_ACU()
-                                            || '').trim();
                                         await collectIncrementalRecallBeforeGeneration_ACU({
                                             type: 'tavernhelper',
                                             params: options,
@@ -106868,6 +107835,18 @@ $CONTENT
                                     catch (error) {
                                         logWarn_ACU('[表格快照缓存] TavernHelper.generate 发送前增量召回收集失败，继续原始生成:', error);
                                     }
+                                    // 在剧情规划与增量召回全部完成后重新挂载本轮门控，避免前序耗时耗尽超时窗口
+                                    try {
+                                        armTableSnapshotPromptPass_ACU({ type: 'tavernhelper', params: options, dryRun: false });
+                                        armExternalWorldbookPromptPass_ACU({
+                                            type: 'tavernhelper',
+                                            params: options,
+                                            dryRun: false,
+                                            hasUserGenerationTrigger: true,
+                                            userInput: snapshotUserInput,
+                                        });
+                                    }
+                                    catch (_) { }
                                 }
                                 return await window.original_TavernHelper_generate_ACU.apply(this, args);
                             };
@@ -106995,6 +107974,7 @@ $CONTENT
                         try {
                             disarmPromptOnlyDynamicContextWindowMask_ACU('generation_stopped');
                             disarmTableSnapshotPromptPass_ACU('generation_stopped');
+                            disarmExternalWorldbookPromptPass_ACU('generation_stopped');
                             discardLatestGenerationContext_ACU();
                         }
                         catch (e) { }
@@ -107005,6 +107985,7 @@ $CONTENT
                         try {
                             disarmPromptOnlyDynamicContextWindowMask_ACU('generation_ended');
                             disarmTableSnapshotPromptPass_ACU('generation_ended');
+                            disarmExternalWorldbookPromptPass_ACU('generation_ended');
                         }
                         catch (_) { }
                         logDebug_ACU(`ACU GENERATION_ENDED event for message_id: ${message_id}`);
@@ -107107,13 +108088,24 @@ $CONTENT
                         const collectIncrementalRecallAfterPlot = async (finalUserInput) => {
                             if (params?._acu_plot_aborted === true)
                                 return;
+                            const resolvedUserInput = finalUserInput !== undefined ? finalUserInput : lastUserTextForRecall;
+                            try {
+                                prepareExternalWorldbookPassContext_ACU({
+                                    type,
+                                    params,
+                                    dryRun,
+                                    hasUserGenerationTrigger: hasRealGenerationTrigger,
+                                    userInput: resolvedUserInput,
+                                });
+                            }
+                            catch (_) { }
                             try {
                                 await collectIncrementalRecallBeforeGeneration_ACU({
                                     type,
                                     params,
                                     dryRun,
                                     hasUserGenerationTrigger: hasRealGenerationTrigger,
-                                    userInput: finalUserInput !== undefined ? finalUserInput : lastUserTextForRecall,
+                                    userInput: resolvedUserInput,
                                 });
                             }
                             catch (error) {
@@ -107258,9 +108250,10 @@ $CONTENT
                     });
                 }
                 // [动态上下文窗口] 在 GENERATION_AFTER_COMMANDS 末尾临时屏蔽超限旧楼层（仅内存态），
-                // 并同步激活表格快照缓存的本轮 Prompt 注入门控。
+                // 并同步激活表格快照缓存与外部世界书缓存的本轮 Prompt/扫描门控。
+                // 使用 makeLast 确保所有其他扩展的 GENERATION_AFTER_COMMANDS 异步处理完毕后再启动门控计时器。
                 if (SillyTavern_API_ACU.eventTypes.GENERATION_AFTER_COMMANDS) {
-                    SillyTavern_API_ACU.eventSource.on(SillyTavern_API_ACU.eventTypes.GENERATION_AFTER_COMMANDS, (type, params, dryRun) => {
+                    const onGenerationAfterCommandsArmPass = (type, params, dryRun) => {
                         try {
                             armPromptOnlyDynamicContextWindowMask_ACU({ type, params, dryRun });
                         }
@@ -107273,7 +108266,36 @@ $CONTENT
                         catch (error) {
                             logWarn_ACU('[表格快照缓存] 挂载 Prompt 注入门控失败:', error);
                         }
-                    });
+                        try {
+                            armExternalWorldbookPromptPass_ACU({ type, params, dryRun });
+                        }
+                        catch (error) {
+                            logWarn_ACU('[世界书缓存] 挂载世界书扫描门控失败:', error);
+                        }
+                    };
+                    if (typeof SillyTavern_API_ACU.eventSource.makeLast === 'function') {
+                        SillyTavern_API_ACU.eventSource.makeLast(SillyTavern_API_ACU.eventTypes.GENERATION_AFTER_COMMANDS, onGenerationAfterCommandsArmPass);
+                    }
+                    else {
+                        SillyTavern_API_ACU.eventSource.on(SillyTavern_API_ACU.eventTypes.GENERATION_AFTER_COMMANDS, onGenerationAfterCommandsArmPass);
+                    }
+                }
+                const worldInfoScanDoneEvent = SillyTavern_API_ACU?.eventTypes?.WORLDINFO_SCAN_DONE || 'worldinfo_scan_done';
+                if (worldInfoScanDoneEvent && typeof SillyTavern_API_ACU?.eventSource?.on === 'function') {
+                    const onWorldInfoScanDone = async (scanArgs) => {
+                        try {
+                            await handleExternalWorldbookScanDone_ACU(scanArgs);
+                        }
+                        catch (error) {
+                            logWarn_ACU('[世界书缓存] WORLDINFO_SCAN_DONE 锁存/召回处理失败，继续原始世界书:', error);
+                        }
+                    };
+                    if (typeof SillyTavern_API_ACU.eventSource.makeLast === 'function') {
+                        SillyTavern_API_ACU.eventSource.makeLast(worldInfoScanDoneEvent, onWorldInfoScanDone);
+                    }
+                    else {
+                        SillyTavern_API_ACU.eventSource.on(worldInfoScanDoneEvent, onWorldInfoScanDone);
+                    }
                 }
                 const promptMaskDisarmEvents = [
                     ['GENERATE_BEFORE_COMBINE_PROMPTS', 'generate_before_combine_prompts'],
@@ -107287,6 +108309,7 @@ $CONTENT
                                 disarmPromptOnlyDynamicContextWindowMask_ACU(fallbackName);
                                 if (fallbackName === 'generate_after_data') {
                                     disarmTableSnapshotPromptPass_ACU(fallbackName);
+                                    disarmExternalWorldbookPromptPass_ACU(fallbackName);
                                 }
                             }
                             catch (_) { }
@@ -107298,6 +108321,7 @@ $CONTENT
                     const onChatCompletionPromptReady = (eventData) => {
                         try {
                             disarmPromptOnlyDynamicContextWindowMask_ACU('chat_completion_prompt_ready');
+                            disarmExternalWorldbookPromptPass_ACU('chat_completion_prompt_ready');
                         }
                         catch (_) { }
                         try {
@@ -107321,6 +108345,7 @@ $CONTENT
                             logDebug_ACU(`ACU ${evName} event detected. Triggering data reload and merge from chat history.`);
                             try {
                                 await pruneTableSnapshotRecallsForChat_ACU();
+                                await pruneExternalWorldbookRecallsForChat_ACU();
                             }
                             catch (_) { }
                             scheduleChatMutationRefresh_ACU(evName === 'MESSAGE_DELETED' ? 'chat_modified_deleted' : 'chat_modified_swiped');
@@ -129301,7 +130326,7 @@ Expected function or array of functions, received type ${typeof value}.`
         },
     });
 
-    var _sfc_main$18 = /*@__PURE__*/ defineComponent({
+    var _sfc_main$19 = /*@__PURE__*/ defineComponent({
         __name: 'AcuBadge',
         props: {
             variant: { default: 'neutral' }
@@ -129327,7 +130352,7 @@ Expected function or array of functions, received type ${typeof value}.`
       return target;
     };
 
-    function _sfc_render$18(_ctx, _cache, $props, $setup, $data, $options) {
+    function _sfc_render$19(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createElementBlock(
 		"span",
 		{ class: normalizeClass(["acu-badge", $setup.variantClass]) },
@@ -129336,9 +130361,9 @@ Expected function or array of functions, received type ${typeof value}.`
 		/* CLASS */
 	);
     }
-    var AcuBadge = /*#__PURE__*/ _export_sfc(_sfc_main$18, [["render", _sfc_render$18], ["__scopeId", "data-v-925544ff"]]);
+    var AcuBadge = /*#__PURE__*/ _export_sfc(_sfc_main$19, [["render", _sfc_render$19], ["__scopeId", "data-v-925544ff"]]);
 
-    var _sfc_main$17 = /*@__PURE__*/ defineComponent({
+    var _sfc_main$18 = /*@__PURE__*/ defineComponent({
         __name: 'AcuButton',
         props: {
             variant: { default: 'default' },
@@ -129364,16 +130389,16 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-btn[data-v-0ac61136] {\r\n  font: inherit;\r\n  border: 0;\r\n  background: var(--acu-bg-2);\r\n  color: var(--acu-text-1);\r\n  border-radius: var(--acu-radius-sm);\r\n  cursor: pointer;\r\n  display: inline-flex; align-items: center; justify-content: center; gap: var(--acu-space-150, 6px);\r\n  min-width: 0; max-width: 100%; box-sizing: border-box; overflow-wrap: anywhere;\r\n  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease, opacity 0.15s ease;\n}\n.acu-btn--md[data-v-0ac61136] { min-height: var(--acu-button-height-md, 32px); padding: var(--acu-control-padding-y-md, 6px) var(--acu-control-padding-x-md, 9px); font-size: var(--acu-font-size-body-lg, 13px);\n}\n.acu-btn--sm[data-v-0ac61136] { min-height: var(--acu-button-height-sm, 28px); padding: var(--acu-space-1, 4px) var(--acu-space-250, 10px); font-size: var(--acu-font-size-body, 12px);\n}\n.acu-btn--block[data-v-0ac61136] { width: 100%; min-width: 0;\n}\n.acu-btn--icon-only[data-v-0ac61136] { min-width: var(--acu-button-height-md, 32px); padding: var(--acu-control-padding-y-md, 6px) var(--acu-space-2, 8px);\n}\n.acu-btn--icon-only.acu-btn--sm[data-v-0ac61136] { min-width: var(--acu-button-height-sm, 28px); padding: var(--acu-space-1, 4px) var(--acu-space-2, 8px);\n}\n.acu-btn[data-v-0ac61136]:hover:not(:disabled) {\r\n  background: linear-gradient(var(--acu-hover-overlay), var(--acu-hover-overlay)), var(--acu-bg-2);\n}\n.acu-btn[data-v-0ac61136]:disabled { opacity: 0.5; cursor: not-allowed;\n}\n.acu-btn--primary[data-v-0ac61136] {\r\n  background: var(--acu-accent);\r\n  color: var(--acu-on-accent);\r\n  font-weight: 500;\r\n  box-shadow: none;\n}\n.acu-btn--primary[data-v-0ac61136]:hover:not(:disabled) {\r\n  background: var(--acu-accent-2);\r\n  box-shadow: none;\n}\n.acu-btn--danger[data-v-0ac61136] {\r\n  background: color-mix(in srgb, var(--acu-danger) 10%, transparent);\r\n  color: var(--acu-danger);\n}\n.acu-btn--danger[data-v-0ac61136]:hover:not(:disabled) {\r\n  background: color-mix(in srgb, var(--acu-danger) 18%, transparent);\n}\n.acu-btn[data-v-0ac61136]:focus-visible {\r\n  outline: none;\r\n  box-shadow: 0 0 0 2px var(--acu-accent-glow);\n}\n.acu-btn--loading[data-v-0ac61136] { cursor: wait;\n}\n.acu-btn__spinner[data-v-0ac61136] { font-size: 0.85em;\n}\r\n", "src/presentation-v2/components/_lib/AcuButton.vue#style-0-0ac61136");
     var AcuButton_vue_vue_type_style_index_0_scoped_0ac61136_lang = null;
 
-    const _hoisted_1$13 = [
+    const _hoisted_1$14 = [
 	"type",
 	"disabled",
 	"title"
     ];
-    const _hoisted_2$U = {
+    const _hoisted_2$V = {
 	key: 0,
 	class: "fa-solid fa-spinner fa-spin acu-btn__spinner"
     };
-    function _sfc_render$17(_ctx, _cache, $props, $setup, $data, $options) {
+    function _sfc_render$18(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createElementBlock("button", {
 		type: $props.nativeType,
 		disabled: $props.disabled || $props.loading,
@@ -129388,11 +130413,11 @@ Expected function or array of functions, received type ${typeof value}.`
 			}
 		]]),
 		onClick: _cache[0] || (_cache[0] = ($event) => _ctx.$emit("click", $event))
-	}, [$props.loading ? (openBlock(), createElementBlock("i", _hoisted_2$U)) : createCommentVNode("v-if", true), !$props.loading ? renderSlot(_ctx.$slots, "default", { key: 1 }, undefined, true) : renderSlot(_ctx.$slots, "loading-text", { key: 2 }, undefined, true)], 10, _hoisted_1$13);
+	}, [$props.loading ? (openBlock(), createElementBlock("i", _hoisted_2$V)) : createCommentVNode("v-if", true), !$props.loading ? renderSlot(_ctx.$slots, "default", { key: 1 }, undefined, true) : renderSlot(_ctx.$slots, "loading-text", { key: 2 }, undefined, true)], 10, _hoisted_1$14);
     }
-    var AcuButton = /*#__PURE__*/ _export_sfc(_sfc_main$17, [["render", _sfc_render$17], ["__scopeId", "data-v-0ac61136"]]);
+    var AcuButton = /*#__PURE__*/ _export_sfc(_sfc_main$18, [["render", _sfc_render$18], ["__scopeId", "data-v-0ac61136"]]);
 
-    var _sfc_main$16 = /*@__PURE__*/ defineComponent({
+    var _sfc_main$17 = /*@__PURE__*/ defineComponent({
         ...{ inheritAttrs: false },
         __name: 'AcuCheckbox',
         props: {
@@ -129419,12 +130444,12 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-checkbox[data-v-8a9ddddb] {\r\n  display: inline-flex; align-items: flex-start; gap: var(--acu-space-175, 7px);\r\n  padding: 0; border: 0; background: transparent;\r\n  font: inherit; font-size: var(--acu-font-size-body, 12px); color: var(--acu-text-2);\r\n  cursor: pointer; user-select: none;\r\n  line-height: 1.5; text-align: left;\n}\n.acu-checkbox--disabled[data-v-8a9ddddb] { opacity: 0.5; cursor: not-allowed;\n}\n.acu-checkbox__box[data-v-8a9ddddb] {\r\n  flex-shrink: 0;\r\n  width: var(--acu-checkbox-size, 16px); height: var(--acu-checkbox-size, 16px); margin-top: var(--acu-space-025, 1px);\r\n  display: flex; align-items: center; justify-content: center;\r\n  border: 0;\r\n  border-radius: var(--acu-space-075, 3px);\r\n  background: var(--acu-bg-2);\r\n  transition: background 0.15s ease, box-shadow 0.15s ease;\n}\n.acu-checkbox--checked .acu-checkbox__box[data-v-8a9ddddb] {\r\n  background: var(--acu-accent);\n}\n.acu-checkbox__icon[data-v-8a9ddddb] {\r\n  display: block;\r\n  width: var(--acu-checkbox-icon-size, 12px); height: var(--acu-checkbox-icon-size, 12px);\r\n  color: #fff;\r\n  fill: none;\r\n  stroke: currentColor;\r\n  stroke-width: 2.15;\r\n  stroke-linecap: round;\r\n  stroke-linejoin: round;\r\n  opacity: 0;\r\n  transform: scale(0.82);\r\n  transition: opacity 0.15s ease, transform 0.15s ease;\n}\n.acu-checkbox--checked .acu-checkbox__icon[data-v-8a9ddddb] {\r\n  opacity: 1;\r\n  transform: scale(1);\n}\n.acu-checkbox__label[data-v-8a9ddddb] { min-width: 0;\n}\n.acu-checkbox:hover:not(:disabled) .acu-checkbox__box[data-v-8a9ddddb] {\r\n  background: linear-gradient(var(--acu-hover-overlay), var(--acu-hover-overlay)), var(--acu-bg-2);\n}\n.acu-checkbox--checked:hover:not(:disabled) .acu-checkbox__box[data-v-8a9ddddb] {\r\n  background: var(--acu-accent-2);\n}\n.acu-checkbox[data-v-8a9ddddb]:focus-visible {\r\n  outline: none;\n}\n.acu-checkbox:focus-visible .acu-checkbox__box[data-v-8a9ddddb] {\r\n  box-shadow: 0 0 0 2px var(--acu-accent-glow);\n}\r\n", "src/presentation-v2/components/_lib/AcuCheckbox.vue#style-0-8a9ddddb");
     var AcuCheckbox_vue_vue_type_style_index_0_scoped_8a9ddddb_lang = null;
 
-    const _hoisted_1$12 = ["aria-checked", "disabled"];
-    const _hoisted_2$T = {
+    const _hoisted_1$13 = ["aria-checked", "disabled"];
+    const _hoisted_2$U = {
 	key: 0,
 	class: "acu-checkbox__label"
     };
-    function _sfc_render$16(_ctx, _cache, $props, $setup, $data, $options) {
+    function _sfc_render$17(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createElementBlock("button", mergeProps({
 		type: "button",
 		class: ["acu-checkbox", {
@@ -129449,15 +130474,15 @@ Expected function or array of functions, received type ${typeof value}.`
 		/* CACHED */
 	)), $props.label ? (openBlock(), createElementBlock(
 		"span",
-		_hoisted_2$T,
+		_hoisted_2$U,
 		toDisplayString($props.label),
 		1
 		/* TEXT */
-	)) : renderSlot(_ctx.$slots, "default", { key: 1 }, undefined, true)], 16, _hoisted_1$12);
+	)) : renderSlot(_ctx.$slots, "default", { key: 1 }, undefined, true)], 16, _hoisted_1$13);
     }
-    var AcuCheckbox = /*#__PURE__*/ _export_sfc(_sfc_main$16, [["render", _sfc_render$16], ["__scopeId", "data-v-8a9ddddb"]]);
+    var AcuCheckbox = /*#__PURE__*/ _export_sfc(_sfc_main$17, [["render", _sfc_render$17], ["__scopeId", "data-v-8a9ddddb"]]);
 
-    var _sfc_main$15 = /*@__PURE__*/ defineComponent({
+    var _sfc_main$16 = /*@__PURE__*/ defineComponent({
         __name: 'AcuInput',
         props: {
             modelValue: {},
@@ -129511,7 +130536,7 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-input-shell[data-v-41a82ceb] {\r\n  position: relative;\r\n  display: block;\r\n  width: 100%;\r\n  min-width: 0;\n}\n.acu-input[data-v-41a82ceb] {\r\n  width: 100%; box-sizing: border-box;\r\n  border: 0 !important;\r\n  border-radius: var(--acu-radius-sm) !important;\r\n  background: var(--acu-bg-2) !important;\r\n  color: var(--acu-text-1) !important;\r\n  font: inherit !important;\r\n  transition: background 0.15s ease, box-shadow 0.15s ease;\n}\n.acu-input--md[data-v-41a82ceb] { min-height: var(--acu-control-height-md, 32px); padding: var(--acu-control-padding-y-md, 6px) var(--acu-control-padding-x-md, 9px) !important; font-size: var(--acu-font-size-body, 12px) !important;\n}\n.acu-input--sm[data-v-41a82ceb] { min-height: var(--acu-control-height-sm, 26px); padding: var(--acu-control-padding-y-sm, 3px) var(--acu-control-padding-x-sm, 7px) !important; font-size: var(--acu-font-size-caption, 11px) !important;\n}\n.acu-input-shell--number .acu-input--md[data-v-41a82ceb] { padding-right: calc(var(--acu-control-padding-x-md, 9px) + var(--acu-space-5, 20px)) !important;\n}\n.acu-input-shell--number .acu-input--sm[data-v-41a82ceb] { padding-right: calc(var(--acu-control-padding-x-sm, 7px) + var(--acu-space-450, 18px)) !important;\n}\n.acu-input[data-v-41a82ceb]:hover:not(:disabled) {\r\n  background: linear-gradient(var(--acu-hover-overlay), var(--acu-hover-overlay)), var(--acu-bg-2) !important;\n}\n.acu-input[data-v-41a82ceb]:focus {\r\n  outline: none;\r\n  box-shadow: 0 0 0 2px var(--acu-accent-glow) !important;\n}\n.acu-input[data-v-41a82ceb]:disabled,\r\n.acu-input--disabled[data-v-41a82ceb] { opacity: 0.5; cursor: not-allowed;\n}\n.acu-input[type=\"number\"][data-v-41a82ceb] {\r\n  -moz-appearance: textfield;\r\n  font-variant-numeric: tabular-nums;\n}\n.acu-input[type=\"number\"][data-v-41a82ceb]::-webkit-inner-spin-button,\r\n.acu-input[type=\"number\"][data-v-41a82ceb]::-webkit-outer-spin-button {\r\n  -webkit-appearance: none; margin: 0;\n}\n.acu-input__number-indicator[data-v-41a82ceb] {\r\n  position: absolute;\r\n  top: 50%;\r\n  right: var(--acu-control-padding-x-md, 9px);\r\n  width: var(--acu-icon-inline-sm, 10px);\r\n  display: flex;\r\n  flex-direction: column;\r\n  align-items: center;\r\n  justify-content: center;\r\n  gap: var(--acu-space-050, 2px);\r\n  color: var(--acu-text-3);\r\n  pointer-events: none;\r\n  transform: translateY(-50%);\r\n  opacity: 0.8;\n}\n.acu-input-shell--sm .acu-input__number-indicator[data-v-41a82ceb] {\r\n  right: var(--acu-control-padding-x-sm, 7px);\r\n  width: var(--acu-space-2, 8px);\r\n  gap: var(--acu-space-025, 1px);\n}\n.acu-input__number-caret[data-v-41a82ceb] {\r\n  width: 0;\r\n  height: 0;\r\n  border-left: var(--acu-space-1, 4px) solid transparent;\r\n  border-right: var(--acu-space-1, 4px) solid transparent;\n}\n.acu-input__number-caret--up[data-v-41a82ceb] { border-bottom: var(--acu-space-1, 4px) solid currentColor;\n}\n.acu-input__number-caret--down[data-v-41a82ceb] { border-top: var(--acu-space-1, 4px) solid currentColor;\n}\n.acu-input-shell--sm .acu-input__number-caret[data-v-41a82ceb] {\r\n  border-left-width: var(--acu-space-075, 3px);\r\n  border-right-width: var(--acu-space-075, 3px);\n}\n.acu-input-shell--sm .acu-input__number-caret--up[data-v-41a82ceb] { border-bottom-width: var(--acu-space-075, 3px);\n}\n.acu-input-shell--sm .acu-input__number-caret--down[data-v-41a82ceb] { border-top-width: var(--acu-space-075, 3px);\n}\r\n", "src/presentation-v2/components/_lib/AcuInput.vue#style-0-41a82ceb");
     var AcuInput_vue_vue_type_style_index_0_scoped_41a82ceb_lang = null;
 
-    const _hoisted_1$11 = [
+    const _hoisted_1$12 = [
 	"type",
 	"value",
 	"placeholder",
@@ -129521,12 +130546,12 @@ Expected function or array of functions, received type ${typeof value}.`
 	"step",
 	"autocomplete"
     ];
-    const _hoisted_2$S = {
+    const _hoisted_2$T = {
 	key: 0,
 	class: "acu-input__number-indicator",
 	"aria-hidden": "true"
     };
-    function _sfc_render$15(_ctx, _cache, $props, $setup, $data, $options) {
+    function _sfc_render$16(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createElementBlock(
 		"span",
 		{ class: normalizeClass(["acu-input-shell", [
@@ -129547,7 +130572,7 @@ Expected function or array of functions, received type ${typeof value}.`
 			onInput: $setup.onInput,
 			onChange: $setup.onChangeEvent,
 			onWheel: $setup.onWheel
-		}, null, 42, _hoisted_1$11), $props.type === "number" ? (openBlock(), createElementBlock("span", _hoisted_2$S, [..._cache[0] || (_cache[0] = [createBaseVNode(
+		}, null, 42, _hoisted_1$12), $props.type === "number" ? (openBlock(), createElementBlock("span", _hoisted_2$T, [..._cache[0] || (_cache[0] = [createBaseVNode(
 			"span",
 			{ class: "acu-input__number-caret acu-input__number-caret--up" },
 			null,
@@ -129564,11 +130589,11 @@ Expected function or array of functions, received type ${typeof value}.`
 		/* CLASS */
 	);
     }
-    var AcuInput = /*#__PURE__*/ _export_sfc(_sfc_main$15, [["render", _sfc_render$15], ["__scopeId", "data-v-41a82ceb"]]);
+    var AcuInput = /*#__PURE__*/ _export_sfc(_sfc_main$16, [["render", _sfc_render$16], ["__scopeId", "data-v-41a82ceb"]]);
 
     const DIALOG_LEAVE_MS = 160;
     const titleId = "acu-dialog-title";
-    var _sfc_main$14 = /*@__PURE__*/ defineComponent({
+    var _sfc_main$15 = /*@__PURE__*/ defineComponent({
         __name: 'AcuDialogHost',
         setup(__props, { expose: __expose }) {
             __expose();
@@ -129611,27 +130636,27 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-dialog-layer[data-v-2a6a0bee] {\r\n  position: fixed;\r\n  inset: 0;\r\n  z-index: 9600;\r\n  display: flex;\r\n  align-items: center;\r\n  justify-content: center;\r\n  width: 100vw;\r\n  width: 100dvw;\r\n  height: 100vh;\r\n  height: 100dvh;\r\n  padding:\r\n    calc(var(--acu-dialog-edge-gap, 18px) + var(--acu-safe-top, 0px))\r\n    calc(var(--acu-dialog-edge-gap, 18px) + var(--acu-safe-right, 0px))\r\n    calc(var(--acu-dialog-edge-gap, 18px) + var(--acu-safe-bottom, 0px))\r\n    calc(var(--acu-dialog-edge-gap, 18px) + var(--acu-safe-left, 0px));\r\n  background: rgba(0, 0, 0, 0.52);\r\n  pointer-events: auto;\r\n  animation: acu-dialog-layer-in-2a6a0bee 0.16s ease-out both;\n}\n.acu-dialog-layer.is-closing[data-v-2a6a0bee] {\r\n  pointer-events: none;\r\n  animation: acu-dialog-layer-out-2a6a0bee 0.16s ease-in both;\n}\n.acu-dialog[data-v-2a6a0bee] {\r\n  width: min(var(--acu-dialog-width, 440px), 100%);\r\n  max-height: min(var(--acu-dialog-max-height, 560px), calc(100vh - var(--acu-dialog-edge-gap, 18px) - var(--acu-dialog-edge-gap, 18px) - var(--acu-safe-top, 0px) - var(--acu-safe-bottom, 0px)));\r\n  max-height: min(var(--acu-dialog-max-height, 560px), calc(100dvh - var(--acu-dialog-edge-gap, 18px) - var(--acu-dialog-edge-gap, 18px) - var(--acu-safe-top, 0px) - var(--acu-safe-bottom, 0px)));\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: var(--acu-page-gap, 14px);\r\n  padding: var(--acu-panel-padding, 16px);\r\n  border: 1px solid var(--acu-border);\r\n  border-radius: var(--acu-radius-md);\r\n  background: var(--acu-bg-1);\r\n  color: var(--acu-text-1);\r\n  box-shadow: var(--acu-shadow);\r\n  overflow: auto;\r\n  animation: acu-dialog-panel-in-2a6a0bee 0.16s ease-out both;\n}\n.acu-dialog__header[data-v-2a6a0bee] {\r\n  display: flex;\r\n  align-items: center;\r\n  justify-content: space-between;\r\n  gap: var(--acu-panel-gap, 12px);\n}\n.acu-dialog__header h2[data-v-2a6a0bee] {\r\n  min-width: 0;\r\n  margin: 0;\r\n  color: var(--acu-text-1);\r\n  font-size: var(--acu-font-size-panel-title, 15px);\r\n  line-height: 1.35;\r\n  font-weight: 700;\n}\n.acu-dialog__message[data-v-2a6a0bee] {\r\n  margin: 0;\r\n  color: var(--acu-text-2);\r\n  font-size: var(--acu-font-size-body, 12px);\r\n  line-height: 1.55;\r\n  white-space: pre-wrap;\n}\n.acu-dialog__danger-message[data-v-2a6a0bee] {\r\n  margin: 0;\r\n  padding: var(--acu-space-2, 8px) var(--acu-space-250, 10px);\r\n  border-radius: var(--acu-radius-sm);\r\n  background: color-mix(in srgb, var(--acu-danger) 10%, transparent);\r\n  color: var(--acu-danger);\r\n  font-size: var(--acu-font-size-body, 12px);\r\n  font-weight: 700;\r\n  line-height: 1.55;\r\n  white-space: pre-wrap;\n}\n.acu-dialog__field[data-v-2a6a0bee] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: var(--acu-space-150, 6px);\r\n  color: var(--acu-text-2);\r\n  font-size: var(--acu-font-size-body, 12px);\r\n  line-height: 1.4;\n}\n.acu-dialog__checklist[data-v-2a6a0bee] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: var(--acu-space-250, 10px);\r\n  min-width: 0;\r\n  padding: var(--acu-space-250, 10px);\r\n  border: 1px solid var(--acu-border);\r\n  border-radius: var(--acu-radius-sm);\r\n  background: color-mix(in srgb, var(--acu-bg-2) 74%, transparent);\n}\n.acu-dialog__checklist[data-v-2a6a0bee] .acu-checkbox {\r\n  width: 100%;\n}\n.acu-dialog__check-option[data-v-2a6a0bee] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: var(--acu-space-050, 2px);\r\n  min-width: 0;\n}\n.acu-dialog__check-label[data-v-2a6a0bee] {\r\n  color: var(--acu-text-1);\r\n  font-weight: 600;\n}\n.acu-dialog__check-description[data-v-2a6a0bee] {\r\n  color: var(--acu-text-3);\r\n  font-size: var(--acu-font-size-caption, 11px);\r\n  line-height: 1.45;\n}\n.acu-dialog__actions[data-v-2a6a0bee] {\r\n  display: flex;\r\n  justify-content: flex-end;\r\n  gap: var(--acu-space-2, 8px);\r\n  flex-wrap: wrap;\r\n  padding-top: var(--acu-space-050, 2px);\n}\n.acu-dialog__actions--stacked[data-v-2a6a0bee] .acu-btn {\r\n  flex: 1 1 var(--acu-dialog-choice-min-width, 128px);\n}\n.acu-dialog-layer.is-closing .acu-dialog[data-v-2a6a0bee] {\r\n  animation: acu-dialog-panel-out-2a6a0bee 0.16s ease-in both;\n}\n@keyframes acu-dialog-layer-in-2a6a0bee {\nfrom { opacity: 0;\n}\nto { opacity: 1;\n}\n}\n@keyframes acu-dialog-layer-out-2a6a0bee {\nfrom { opacity: 1;\n}\nto { opacity: 0;\n}\n}\n@keyframes acu-dialog-panel-in-2a6a0bee {\nfrom {\r\n    opacity: 0;\r\n    transform: translateY(6px);\n}\nto {\r\n    opacity: 1;\r\n    transform: translateY(0);\n}\n}\n@keyframes acu-dialog-panel-out-2a6a0bee {\nfrom {\r\n    opacity: 1;\r\n    transform: translateY(0);\n}\nto {\r\n    opacity: 0;\r\n    transform: translateY(6px);\n}\n}\n@media (max-width: 520px) {\n.acu-dialog-layer[data-v-2a6a0bee] {\r\n    align-items: flex-end;\r\n    padding:\r\n      calc(var(--acu-dialog-edge-gap-compact, 12px) + var(--acu-safe-top, 0px))\r\n      calc(var(--acu-dialog-edge-gap-compact, 12px) + var(--acu-safe-right, 0px))\r\n      calc(var(--acu-dialog-edge-gap-compact, 12px) + var(--acu-safe-bottom, 0px))\r\n      calc(var(--acu-dialog-edge-gap-compact, 12px) + var(--acu-safe-left, 0px));\n}\n.acu-dialog[data-v-2a6a0bee] {\r\n    width: 100%;\r\n    max-height: calc(100vh - var(--acu-dialog-edge-gap-compact, 12px) - var(--acu-dialog-edge-gap-compact, 12px) - var(--acu-safe-top, 0px) - var(--acu-safe-bottom, 0px));\r\n    max-height: calc(100dvh - var(--acu-dialog-edge-gap-compact, 12px) - var(--acu-dialog-edge-gap-compact, 12px) - var(--acu-safe-top, 0px) - var(--acu-safe-bottom, 0px));\n}\n.acu-dialog__actions[data-v-2a6a0bee],\r\n  .acu-dialog__actions--stacked[data-v-2a6a0bee] {\r\n    display: grid;\r\n    grid-template-columns: 1fr;\n}\n}\r\n", "src/presentation-v2/components/_lib/AcuDialogHost.vue#style-0-2a6a0bee");
     var AcuDialogHost_vue_vue_type_style_index_0_scoped_2a6a0bee_lang = null;
 
-    const _hoisted_1$10 = { class: "acu-dialog__header" };
-    const _hoisted_2$R = { class: "acu-dialog__message" };
-    const _hoisted_3$J = {
+    const _hoisted_1$11 = { class: "acu-dialog__header" };
+    const _hoisted_2$S = { class: "acu-dialog__message" };
+    const _hoisted_3$K = {
 	key: 0,
 	class: "acu-dialog__danger-message"
     };
-    const _hoisted_4$B = {
+    const _hoisted_4$C = {
 	key: 1,
 	class: "acu-dialog__field"
     };
-    const _hoisted_5$t = {
+    const _hoisted_5$u = {
 	key: 2,
 	class: "acu-dialog__checklist"
     };
-    const _hoisted_6$r = { class: "acu-dialog__check-option" };
-    const _hoisted_7$o = { class: "acu-dialog__check-label" };
-    const _hoisted_8$m = {
+    const _hoisted_6$s = { class: "acu-dialog__check-option" };
+    const _hoisted_7$p = { class: "acu-dialog__check-label" };
+    const _hoisted_8$n = {
 	key: 0,
 	class: "acu-dialog__check-description"
     };
-    function _sfc_render$14(_ctx, _cache, $props, $setup, $data, $options) {
+    function _sfc_render$15(_ctx, _cache, $props, $setup, $data, $options) {
 	return $setup.portalTarget ? (openBlock(), createBlock(Teleport, {
 		key: 0,
 		to: $setup.portalTarget
@@ -129650,7 +130675,7 @@ Expected function or array of functions, received type ${typeof value}.`
 			"aria-labelledby": $setup.titleId,
 			onClick: _cache[3] || (_cache[3] = withModifiers(() => {}, ["stop"]))
 		}, [
-			createBaseVNode("header", _hoisted_1$10, [createBaseVNode(
+			createBaseVNode("header", _hoisted_1$11, [createBaseVNode(
 				"h2",
 				{ id: $setup.titleId },
 				toDisplayString($setup.renderedDialog.title),
@@ -129669,19 +130694,19 @@ Expected function or array of functions, received type ${typeof value}.`
 			}, 8, ["variant"])) : createCommentVNode("v-if", true)]),
 			createBaseVNode(
 				"p",
-				_hoisted_2$R,
+				_hoisted_2$S,
 				toDisplayString($setup.renderedDialog.message),
 				1
 				/* TEXT */
 			),
 			$setup.renderedDialog.dangerMessage ? (openBlock(), createElementBlock(
 				"p",
-				_hoisted_3$J,
+				_hoisted_3$K,
 				toDisplayString($setup.renderedDialog.dangerMessage),
 				1
 				/* TEXT */
 			)) : createCommentVNode("v-if", true),
-			$setup.renderedDialog.kind === "prompt" ? (openBlock(), createElementBlock("label", _hoisted_4$B, [createBaseVNode(
+			$setup.renderedDialog.kind === "prompt" ? (openBlock(), createElementBlock("label", _hoisted_4$C, [createBaseVNode(
 				"span",
 				null,
 				toDisplayString($setup.renderedDialog.label),
@@ -129694,7 +130719,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				placeholder: $setup.renderedDialog.placeholder,
 				onKeyup: _cache[1] || (_cache[1] = withKeys(($event) => $setup.dialog.submitActive(), ["enter"]))
 			}, null, 8, ["modelValue", "placeholder"])])) : createCommentVNode("v-if", true),
-			$setup.renderedDialog.kind === "multiselect" ? (openBlock(), createElementBlock("div", _hoisted_5$t, [(openBlock(true), createElementBlock(
+			$setup.renderedDialog.kind === "multiselect" ? (openBlock(), createElementBlock("div", _hoisted_5$u, [(openBlock(true), createElementBlock(
 				Fragment,
 				null,
 				renderList($setup.renderedDialog.checkboxOptions || [], (option) => {
@@ -129704,15 +130729,15 @@ Expected function or array of functions, received type ${typeof value}.`
 						disabled: option.disabled,
 						"onUpdate:modelValue": ($event) => $setup.dialog.setCheckedValue(option.value, $event)
 					}, {
-						default: withCtx(() => [createBaseVNode("span", _hoisted_6$r, [createBaseVNode(
+						default: withCtx(() => [createBaseVNode("span", _hoisted_6$s, [createBaseVNode(
 							"span",
-							_hoisted_7$o,
+							_hoisted_7$p,
 							toDisplayString(option.label),
 							1
 							/* TEXT */
 						), option.description ? (openBlock(), createElementBlock(
 							"span",
-							_hoisted_8$m,
+							_hoisted_8$n,
 							toDisplayString(option.description),
 							1
 							/* TEXT */
@@ -129795,9 +130820,9 @@ Expected function or array of functions, received type ${typeof value}.`
 		/* CLASS */
 	)) : createCommentVNode("v-if", true)], 8, ["to"])) : createCommentVNode("v-if", true);
     }
-    var AcuDialogHost = /*#__PURE__*/ _export_sfc(_sfc_main$14, [["render", _sfc_render$14], ["__scopeId", "data-v-2a6a0bee"]]);
+    var AcuDialogHost = /*#__PURE__*/ _export_sfc(_sfc_main$15, [["render", _sfc_render$15], ["__scopeId", "data-v-2a6a0bee"]]);
 
-    var _sfc_main$13 = /*@__PURE__*/ defineComponent({
+    var _sfc_main$14 = /*@__PURE__*/ defineComponent({
         __name: 'AcuFileButton',
         props: {
             accept: { default: undefined },
@@ -129845,8 +130870,8 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-file-button[data-v-7b70c7ef] { display: inline-flex;\n}\n.acu-file-button--block[data-v-7b70c7ef] { width: 100%; min-width: 0;\n}\n.acu-file-button__input[data-v-7b70c7ef] { display: none;\n}\n.acu-file-button__button--icon-only-default[data-v-7b70c7ef] {\r\n  background: transparent;\r\n  color: var(--acu-text-2);\n}\n.acu-file-button__button--icon-only-default[data-v-7b70c7ef]:hover:not(:disabled) {\r\n  background: linear-gradient(var(--acu-hover-overlay), var(--acu-hover-overlay)), var(--acu-bg-2);\r\n  color: var(--acu-text-1);\n}\n.acu-file-button__button--icon-only-default.acu-file-button__button--md[data-v-7b70c7ef] {\r\n  width: var(--acu-icon-button-size-md, 32px);\r\n  min-width: var(--acu-icon-button-size-md, 32px);\n}\n.acu-file-button__button--icon-only-default.acu-file-button__button--sm[data-v-7b70c7ef] {\r\n  width: var(--acu-icon-button-size-sm, 22px);\r\n  min-width: var(--acu-icon-button-size-sm, 22px);\r\n  min-height: var(--acu-icon-button-size-sm, 22px);\r\n  padding: var(--acu-space-1, 4px);\r\n  font-size: var(--acu-font-size-micro, 10px);\n}\r\n", "src/presentation-v2/components/_lib/AcuFileButton.vue#style-0-7b70c7ef");
     var AcuFileButton_vue_vue_type_style_index_0_scoped_7b70c7ef_lang = null;
 
-    const _hoisted_1$$ = ["accept"];
-    function _sfc_render$13(_ctx, _cache, $props, $setup, $data, $options) {
+    const _hoisted_1$10 = ["accept"];
+    function _sfc_render$14(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createElementBlock(
 		"span",
 		{ class: normalizeClass(["acu-file-button", { "acu-file-button--block": $props.block }]) },
@@ -129862,14 +130887,14 @@ Expected function or array of functions, received type ${typeof value}.`
 			accept: $props.accept,
 			class: "acu-file-button__input",
 			onChange: $setup.onChange
-		}, null, 40, _hoisted_1$$)],
+		}, null, 40, _hoisted_1$10)],
 		2
 		/* CLASS */
 	);
     }
-    var AcuFileButton = /*#__PURE__*/ _export_sfc(_sfc_main$13, [["render", _sfc_render$13], ["__scopeId", "data-v-7b70c7ef"]]);
+    var AcuFileButton = /*#__PURE__*/ _export_sfc(_sfc_main$14, [["render", _sfc_render$14], ["__scopeId", "data-v-7b70c7ef"]]);
 
-    var _sfc_main$12 = /*@__PURE__*/ defineComponent({
+    var _sfc_main$13 = /*@__PURE__*/ defineComponent({
         __name: 'AcuIconButton',
         props: {
             icon: {},
@@ -129891,12 +130916,12 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-icon-btn[data-v-70b36214] {\r\n  --acu-icon-btn-size: var(--acu-icon-button-size-md, 32px);\r\n  --acu-icon-btn-font-size: var(--acu-icon-inline-md, 13px);\r\n  appearance: none !important;\r\n  -webkit-appearance: none !important;\r\n  flex: 0 0 auto;\r\n  display: inline-flex !important;\r\n  align-items: center !important;\r\n  justify-content: center !important;\r\n  width: var(--acu-icon-btn-size) !important;\r\n  min-width: var(--acu-icon-btn-size) !important;\r\n  max-width: var(--acu-icon-btn-size) !important;\r\n  height: var(--acu-icon-btn-size) !important;\r\n  min-height: var(--acu-icon-btn-size) !important;\r\n  max-height: var(--acu-icon-btn-size) !important;\r\n  box-sizing: border-box !important;\r\n  margin: 0 !important;\r\n  padding: 0 !important;\r\n  border: 0 !important;\r\n  background: transparent !important;\r\n  color: var(--acu-text-2) !important;\r\n  border-radius: var(--acu-radius-sm) !important;\r\n  cursor: pointer;\r\n  font: inherit !important;\r\n  font-size: var(--acu-icon-btn-font-size) !important;\r\n  line-height: 1 !important;\r\n  text-align: center !important;\r\n  vertical-align: middle !important;\r\n  box-shadow: none !important;\r\n  outline: none !important;\r\n  -webkit-tap-highlight-color: transparent;\r\n  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;\n}\n.acu-icon-btn > i[data-v-70b36214] {\r\n  flex: 0 0 auto !important;\r\n  display: inline-block !important;\r\n  width: 1em !important;\r\n  min-width: 1em !important;\r\n  height: 1em !important;\r\n  min-height: 1em !important;\r\n  color: inherit !important;\r\n  font-size: inherit !important;\r\n  line-height: 1 !important;\r\n  text-align: center !important;\r\n  vertical-align: -0.125em !important;\n}\n.acu-icon-btn > i[data-v-70b36214]::before {\r\n  display: block !important;\r\n  width: 1em !important;\r\n  height: 1em !important;\r\n  color: inherit !important;\r\n  font-size: inherit !important;\r\n  line-height: 1 !important;\n}\n.acu-icon-btn--md[data-v-70b36214] {\r\n  --acu-icon-btn-size: var(--acu-icon-button-size-md, 32px);\r\n  --acu-icon-btn-font-size: var(--acu-icon-inline-md, 13px);\n}\n.acu-icon-btn--sm[data-v-70b36214] {\r\n  --acu-icon-btn-size: var(--acu-icon-button-size-sm, 22px);\r\n  --acu-icon-btn-font-size: var(--acu-icon-inline-sm, 10px);\r\n  background: var(--acu-bg-2) !important;\n}\n.acu-icon-btn--default[data-v-70b36214]:hover:not(:disabled) {\r\n  background: linear-gradient(var(--acu-hover-overlay), var(--acu-hover-overlay)), var(--acu-bg-2) !important;\r\n  color: var(--acu-text-1) !important;\n}\n.acu-icon-btn--danger[data-v-70b36214]:hover:not(:disabled) {\r\n  color: var(--acu-danger) !important;\r\n  background: color-mix(in srgb, var(--acu-danger) 12%, transparent) !important;\n}\n.acu-icon-btn--accent[data-v-70b36214] {\r\n  background: var(--acu-bg-2) !important;\r\n  color: var(--acu-text-1) !important;\n}\n.acu-icon-btn--accent[data-v-70b36214]:hover:not(:disabled) {\r\n  background: var(--acu-accent-glow) !important; color: var(--acu-accent) !important;\n}\n.acu-icon-btn[data-v-70b36214]:focus-visible {\r\n  outline: none !important;\r\n  box-shadow: 0 0 0 2px var(--acu-accent-glow) !important;\n}\n.acu-icon-btn[data-v-70b36214]:disabled { opacity: 0.4; cursor: not-allowed;\n}\r\n", "src/presentation-v2/components/_lib/AcuIconButton.vue#style-0-70b36214");
     var AcuIconButton_vue_vue_type_style_index_0_scoped_70b36214_lang = null;
 
-    const _hoisted_1$_ = [
+    const _hoisted_1$$ = [
 	"disabled",
 	"title",
 	"aria-label"
     ];
-    function _sfc_render$12(_ctx, _cache, $props, $setup, $data, $options) {
+    function _sfc_render$13(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createElementBlock("button", {
 		type: "button",
 		disabled: $props.disabled,
@@ -129910,11 +130935,11 @@ Expected function or array of functions, received type ${typeof value}.`
 		null,
 		2
 		/* CLASS */
-	)], 10, _hoisted_1$_);
+	)], 10, _hoisted_1$$);
     }
-    var AcuIconButton = /*#__PURE__*/ _export_sfc(_sfc_main$12, [["render", _sfc_render$12], ["__scopeId", "data-v-70b36214"]]);
+    var AcuIconButton = /*#__PURE__*/ _export_sfc(_sfc_main$13, [["render", _sfc_render$13], ["__scopeId", "data-v-70b36214"]]);
 
-    var _sfc_main$11 = /*@__PURE__*/ defineComponent({
+    var _sfc_main$12 = /*@__PURE__*/ defineComponent({
         __name: 'AcuSegmentedControl',
         props: {
             options: {},
@@ -129962,14 +130987,14 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-segmented[data-v-e3d985dd] {\r\n  position: relative;\r\n  display: grid;\r\n  grid-auto-flow: column;\r\n  grid-auto-columns: minmax(0, 1fr);\r\n  min-width: 0;\r\n  border: 0;\r\n  border-radius: var(--acu-radius-sm);\r\n  background: var(--acu-bg-2);\r\n  padding: var(--acu-space-075, 3px);\r\n  overflow: hidden;\n}\n.acu-segmented--disabled[data-v-e3d985dd] {\r\n  opacity: 0.55;\n}\n.acu-segmented__thumb[data-v-e3d985dd] {\r\n  position: absolute;\r\n  inset: var(--acu-space-075, 3px) auto var(--acu-space-075, 3px) var(--acu-space-075, 3px);\r\n  width: calc((100% - var(--acu-space-150, 6px)) / var(--acu-segment-count));\r\n  border-radius: calc(var(--acu-radius-sm) - var(--acu-space-050, 2px));\r\n  background: var(--acu-accent);\r\n  transform: translateX(calc(var(--acu-segment-index) * 100%));\r\n  transition: transform 0.16s ease, background 0.16s ease;\r\n  pointer-events: none;\n}\n.acu-segmented__item[data-v-e3d985dd] {\r\n  position: relative;\r\n  min-width: 0;\r\n  margin: 0;\r\n  border: 0;\r\n  background: transparent;\r\n  color: var(--acu-text-2);\r\n  font: inherit;\r\n  font-size: var(--acu-font-size-body-lg, 13px);\r\n  cursor: pointer;\r\n  display: inline-flex;\r\n  align-items: center;\r\n  justify-content: center;\r\n  gap: var(--acu-space-150, 6px);\r\n  transition: background 0.15s ease, color 0.15s ease;\r\n  z-index: 1;\n}\n.acu-segmented__item[data-v-e3d985dd]:not(.acu-segmented__item--active):hover:not(:disabled) {\r\n  background: var(--acu-hover-overlay);\r\n  color: var(--acu-text-1);\n}\n.acu-segmented__item[data-v-e3d985dd]:disabled {\r\n  cursor: not-allowed;\r\n  color: var(--acu-text-3);\n}\n.acu-segmented__item--active[data-v-e3d985dd] {\r\n  color: var(--acu-on-accent);\n}\n.acu-segmented__item[data-v-e3d985dd]:focus-visible {\r\n  outline: none;\n}\n.acu-segmented__item[data-v-e3d985dd]:focus-visible::before {\r\n  content: '';\r\n  position: absolute;\r\n  inset: var(--acu-space-050, 2px);\r\n  border-radius: var(--acu-radius-sm);\r\n  box-shadow: 0 0 0 2px var(--acu-accent-glow);\r\n  pointer-events: none;\r\n  z-index: 2;\n}\n.acu-segmented--md .acu-segmented__item[data-v-e3d985dd] {\r\n  min-height: var(--acu-segment-height-md, 30px);\r\n  padding: 0 var(--acu-space-2, 8px);\r\n  border-radius: calc(var(--acu-radius-sm) - var(--acu-space-050, 2px));\n}\n.acu-segmented--sm .acu-segmented__item[data-v-e3d985dd] {\r\n  min-height: var(--acu-segment-height-sm, 24px);\r\n  padding: 0 var(--acu-space-175, 7px);\r\n  font-size: var(--acu-font-size-body, 12px);\r\n  border-radius: calc(var(--acu-radius-sm) - var(--acu-space-050, 2px));\n}\n.acu-segmented__label[data-v-e3d985dd] {\r\n  min-width: 0;\r\n  overflow: hidden;\r\n  text-overflow: ellipsis;\r\n  white-space: nowrap;\n}\r\n", "src/presentation-v2/components/_lib/AcuSegmentedControl.vue#style-0-e3d985dd");
     var AcuSegmentedControl_vue_vue_type_style_index_0_scoped_e3d985dd_lang = null;
 
-    const _hoisted_1$Z = ["aria-label"];
-    const _hoisted_2$Q = [
+    const _hoisted_1$_ = ["aria-label"];
+    const _hoisted_2$R = [
 	"aria-checked",
 	"disabled",
 	"onClick"
     ];
-    const _hoisted_3$I = { class: "acu-segmented__label" };
-    function _sfc_render$11(_ctx, _cache, $props, $setup, $data, $options) {
+    const _hoisted_3$J = { class: "acu-segmented__label" };
+    function _sfc_render$12(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createElementBlock("div", {
 		class: normalizeClass(["acu-segmented", [`acu-segmented--${$props.size}`, { "acu-segmented--disabled": $props.disabled }]]),
 		role: "radiogroup",
@@ -130004,17 +131029,17 @@ Expected function or array of functions, received type ${typeof value}.`
 				]
 			}, [createBaseVNode(
 				"span",
-				_hoisted_3$I,
+				_hoisted_3$J,
 				toDisplayString(opt.label),
 				1
 				/* TEXT */
-			)], 42, _hoisted_2$Q);
+			)], 42, _hoisted_2$R);
 		}),
 		128
 		/* KEYED_FRAGMENT */
-	))], 14, _hoisted_1$Z);
+	))], 14, _hoisted_1$_);
     }
-    var AcuSegmentedControl = /*#__PURE__*/ _export_sfc(_sfc_main$11, [["render", _sfc_render$11], ["__scopeId", "data-v-e3d985dd"]]);
+    var AcuSegmentedControl = /*#__PURE__*/ _export_sfc(_sfc_main$12, [["render", _sfc_render$12], ["__scopeId", "data-v-e3d985dd"]]);
 
     const DEFAULT_DURATION_BY_KIND = {
         info: 2600,
@@ -130149,7 +131174,7 @@ Expected function or array of functions, received type ${typeof value}.`
 
     const TOAST_LEAVE_MS = 160;
     const DEFAULT_VISIBLE_TOAST_LIMIT = 4;
-    var _sfc_main$10 = /*@__PURE__*/ defineComponent({
+    var _sfc_main$11 = /*@__PURE__*/ defineComponent({
         __name: 'AcuToastViewport',
         setup(__props, { expose: __expose }) {
             __expose();
@@ -130246,25 +131271,25 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-toast-viewport[data-v-9146b9ef] {\r\n  position: fixed;\r\n  top: 0;\r\n  right: 0;\r\n  bottom: 0;\r\n  left: 0;\r\n  inset: 0;\r\n  z-index: 9410;\r\n  box-sizing: border-box;\r\n  width: 100%;\r\n  width: 100vw;\r\n  width: 100dvw;\r\n  min-height: 100%;\r\n  min-height: 100vh;\r\n  min-height: 100dvh;\r\n  overflow: hidden;\r\n  color: var(--acu-text-1);\r\n  font-family: var(--acu-font-ui);\r\n  font-size: var(--acu-font-size-body);\r\n  pointer-events: none;\n}\n.acu-toast-viewport[data-v-9146b9ef],\r\n.acu-toast-viewport[data-v-9146b9ef] * {\r\n  box-sizing: border-box;\n}\n.acu-toast-viewport__list[data-v-9146b9ef] {\r\n  position: absolute;\r\n  top: calc(var(--acu-toast-top, 62px) + var(--acu-safe-top, 0px));\r\n  right: calc(var(--acu-toast-edge-gap, 18px) + var(--acu-safe-right, 0px));\r\n  bottom: auto;\r\n  width: min(var(--acu-toast-width, 360px), calc(100% - var(--acu-toast-edge-gap, 18px) - var(--acu-toast-edge-gap, 18px) - var(--acu-safe-left, 0px) - var(--acu-safe-right, 0px)));\r\n  max-height: calc(100% - var(--acu-toast-top, 62px) - var(--acu-toast-edge-gap, 18px) - var(--acu-safe-top, 0px) - var(--acu-safe-bottom, 0px));\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: var(--acu-space-2, 8px);\r\n  margin: 0;\r\n  padding: 0;\r\n  overflow: visible;\r\n  list-style: none;\n}\n.acu-v2-toast[data-v-9146b9ef] {\r\n  --acu-toast-tone: var(--acu-accent);\r\n  position: relative;\r\n  min-width: 0;\r\n  display: grid;\r\n  grid-template-columns: var(--acu-control-height-sm, 26px) minmax(0, 1fr) auto auto;\r\n  align-items: center;\r\n  gap: var(--acu-space-2, 8px);\r\n  padding: var(--acu-space-250, 10px) var(--acu-space-3, 12px);\r\n  overflow: hidden;\r\n  border: 1px solid color-mix(in srgb, var(--acu-toast-tone) 22%, var(--acu-border-2));\r\n  border-radius: var(--acu-radius-md);\r\n  background:\r\n    linear-gradient(\r\n      90deg,\r\n      color-mix(in srgb, var(--acu-toast-tone) 7%, transparent),\r\n      transparent 48%\r\n    ),\r\n    color-mix(in srgb, var(--acu-bg-1) 97%, var(--acu-text-1) 3%);\r\n  box-shadow:\r\n    0 18px 46px rgba(0, 0, 0, 0.18),\r\n    0 4px 16px rgba(0, 0, 0, 0.12),\r\n    inset 0 1px 0 color-mix(in srgb, var(--acu-text-1) 8%, transparent);\r\n  color: var(--acu-text-1);\r\n  pointer-events: auto;\r\n  animation: acu-toast-in-9146b9ef 0.16s ease-out both;\n}\n.acu-v2-toast--success[data-v-9146b9ef] {\r\n  --acu-toast-tone: var(--acu-success);\n}\n.acu-v2-toast--warning[data-v-9146b9ef] {\r\n  --acu-toast-tone: var(--acu-warning);\n}\n.acu-v2-toast--error[data-v-9146b9ef] {\r\n  --acu-toast-tone: var(--acu-danger);\n}\n.acu-v2-toast.is-closing[data-v-9146b9ef] {\r\n  pointer-events: none;\r\n  animation: acu-toast-out-9146b9ef 0.16s ease-in both;\n}\n.acu-v2-toast__icon[data-v-9146b9ef] {\r\n  --acu-icon-color: var(--acu-toast-tone);\r\n  min-width: 0;\r\n  width: var(--acu-control-height-sm, 26px);\r\n  height: var(--acu-control-height-sm, 26px);\r\n  display: inline-flex;\r\n  align-items: center;\r\n  justify-content: center;\r\n  border-radius: var(--acu-radius-sm);\r\n  background: color-mix(in srgb, var(--acu-toast-tone) 13%, transparent);\r\n  color: var(--acu-toast-tone);\r\n  font-size: var(--acu-font-size-body-lg, 13px);\r\n  line-height: 1;\r\n  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--acu-toast-tone) 18%, transparent);\n}\n.acu-v2-toast__text[data-v-9146b9ef] {\r\n  min-width: 0;\r\n  margin: 0;\r\n  color: var(--acu-text-1);\r\n  font-size: var(--acu-font-size-body, 12px);\r\n  line-height: 1.45;\r\n  overflow-wrap: anywhere;\n}\n.acu-v2-toast__action[data-v-9146b9ef] {\r\n  white-space: nowrap;\n}\n.acu-v2-toast__dismiss[data-v-9146b9ef] {\r\n  flex: 0 0 auto;\n}\n@keyframes acu-toast-in-9146b9ef {\nfrom {\r\n    opacity: 0;\r\n    transform: translateY(-6px);\n}\nto {\r\n    opacity: 1;\r\n    transform: translateY(0);\n}\n}\n@keyframes acu-toast-out-9146b9ef {\nfrom {\r\n    opacity: 1;\r\n    transform: translateY(0);\n}\nto {\r\n    opacity: 0;\r\n    transform: translateY(-6px);\n}\n}\n@media (max-width: 640px) {\n.acu-toast-viewport__list[data-v-9146b9ef] {\r\n    top: calc(var(--acu-toast-top-compact, 58px) + var(--acu-safe-top, 0px));\r\n    right: auto;\r\n    bottom: auto;\r\n    left: calc(50% + (var(--acu-safe-left, 0px) - var(--acu-safe-right, 0px)) / 2);\r\n    width: clamp(var(--acu-menu-min-width, 240px), 70vw, calc(100% - var(--acu-toast-edge-gap-compact, 12px) - var(--acu-toast-edge-gap-compact, 12px) - var(--acu-safe-left, 0px) - var(--acu-safe-right, 0px)));\r\n    max-height: calc(100% - var(--acu-toast-top-compact, 58px) - var(--acu-toast-edge-gap-compact, 12px) - var(--acu-safe-top, 0px) - var(--acu-safe-bottom, 0px));\r\n    transform: translateX(-50%);\n}\n.acu-v2-toast[data-v-9146b9ef] {\r\n    grid-template-columns: var(--acu-icon-button-size-sm, 22px) minmax(0, 1fr) auto;\r\n    gap: var(--acu-space-175, 7px);\r\n    padding: var(--acu-space-2, 8px) var(--acu-space-225, 9px);\n}\n.acu-v2-toast__icon[data-v-9146b9ef] {\r\n    width: var(--acu-icon-button-size-sm, 22px);\r\n    height: var(--acu-icon-button-size-sm, 22px);\r\n    font-size: var(--acu-font-size-body, 12px);\n}\n.acu-v2-toast__text[data-v-9146b9ef] {\r\n    font-size: var(--acu-font-size-caption, 11px);\r\n    line-height: 1.4;\n}\n.acu-v2-toast__action[data-v-9146b9ef] {\r\n    grid-column: 2 / 4;\r\n    justify-self: start;\n}\n}\r\n", "src/presentation-v2/components/_lib/AcuToastViewport.vue#style-0-9146b9ef");
     var AcuToastViewport_vue_vue_type_style_index_0_scoped_9146b9ef_lang = null;
 
-    const _hoisted_1$Y = {
+    const _hoisted_1$Z = {
 	key: 0,
 	class: "acu-toast-viewport",
 	role: "status",
 	"aria-label": "通知",
 	style: { zIndex: 9410 }
     };
-    const _hoisted_2$P = { class: "acu-toast-viewport__list" };
-    const _hoisted_3$H = ["role"];
-    const _hoisted_4$A = {
+    const _hoisted_2$Q = { class: "acu-toast-viewport__list" };
+    const _hoisted_3$I = ["role"];
+    const _hoisted_4$B = {
 	class: "acu-v2-toast__icon",
 	"aria-hidden": "true"
     };
-    const _hoisted_5$s = { class: "acu-v2-toast__text" };
-    function _sfc_render$10(_ctx, _cache, $props, $setup, $data, $options) {
+    const _hoisted_5$t = { class: "acu-v2-toast__text" };
+    function _sfc_render$11(_ctx, _cache, $props, $setup, $data, $options) {
 	return $setup.portalTarget ? (openBlock(), createBlock(Teleport, {
 		key: 0,
 		to: $setup.portalTarget
-	}, [$setup.renderedItems.length ? (openBlock(), createElementBlock("div", _hoisted_1$Y, [createBaseVNode("ol", _hoisted_2$P, [(openBlock(true), createElementBlock(
+	}, [$setup.renderedItems.length ? (openBlock(), createElementBlock("div", _hoisted_1$Z, [createBaseVNode("ol", _hoisted_2$Q, [(openBlock(true), createElementBlock(
 		Fragment,
 		null,
 		renderList($setup.renderedItems, (entry) => {
@@ -130277,7 +131302,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				]),
 				role: entry.item.kind === "error" ? "alert" : "status"
 			}, [
-				createBaseVNode("span", _hoisted_4$A, [createBaseVNode(
+				createBaseVNode("span", _hoisted_4$B, [createBaseVNode(
 					"i",
 					{ class: normalizeClass($setup.iconForKind(entry.item.kind)) },
 					null,
@@ -130286,7 +131311,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				)]),
 				createBaseVNode(
 					"p",
-					_hoisted_5$s,
+					_hoisted_5$t,
 					toDisplayString(entry.item.text),
 					1
 					/* TEXT */
@@ -130313,15 +131338,15 @@ Expected function or array of functions, received type ${typeof value}.`
 					title: "关闭通知",
 					onClick: ($event) => $setup.toast.dismiss(entry.item.id)
 				}, null, 8, ["onClick"])) : createCommentVNode("v-if", true)
-			], 10, _hoisted_3$H);
+			], 10, _hoisted_3$I);
 		}),
 		128
 		/* KEYED_FRAGMENT */
 	))])])) : createCommentVNode("v-if", true)], 8, ["to"])) : createCommentVNode("v-if", true);
     }
-    var AcuToastViewport = /*#__PURE__*/ _export_sfc(_sfc_main$10, [["render", _sfc_render$10], ["__scopeId", "data-v-9146b9ef"]]);
+    var AcuToastViewport = /*#__PURE__*/ _export_sfc(_sfc_main$11, [["render", _sfc_render$11], ["__scopeId", "data-v-9146b9ef"]]);
 
-    var _sfc_main$$ = /*@__PURE__*/ defineComponent({
+    var _sfc_main$10 = /*@__PURE__*/ defineComponent({
         __name: 'AcuMobilePanelNav',
         props: {
             items: {}
@@ -130502,24 +131527,24 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-mobile-panel-nav[data-v-614843e5] {\r\n  display: none;\n}\n@media (max-width: 860px) {\n.acu-mobile-panel-nav[data-v-614843e5] {\r\n    position: sticky;\r\n    top: 0;\r\n    z-index: 30;\r\n    display: block;\r\n    margin: -20px -20px 4px;\r\n    padding: 0;\r\n    border-top: 0;\r\n    border-bottom: 1px solid var(--acu-border-2);\r\n    background: color-mix(in srgb, var(--acu-bg-0) 94%, transparent);\r\n    backdrop-filter: blur(10px);\r\n    -webkit-backdrop-filter: blur(10px);\n}\n.acu-mobile-panel-nav[data-v-614843e5]::before,\r\n  .acu-mobile-panel-nav[data-v-614843e5]::after {\r\n    content: \"\";\r\n    position: absolute;\r\n    top: 0;\r\n    bottom: 1px;\r\n    z-index: 2;\r\n    width: 22px;\r\n    pointer-events: none;\n}\n.acu-mobile-panel-nav[data-v-614843e5]::before {\r\n    left: 0;\r\n    background: linear-gradient(to right, var(--acu-bg-0), transparent);\n}\n.acu-mobile-panel-nav[data-v-614843e5]::after {\r\n    right: 0;\r\n    background: linear-gradient(to left, var(--acu-bg-0), transparent);\n}\n.acu-mobile-panel-nav__track[data-v-614843e5] {\r\n    min-width: 0;\r\n    display: flex;\r\n    gap: 0;\r\n    overflow-x: auto;\r\n    overscroll-behavior-x: contain;\r\n    scroll-padding-inline: 18px;\r\n    scrollbar-width: none;\r\n    padding: 0 18px;\r\n    border: 0;\r\n    border-radius: 0;\r\n    background: transparent;\n}\n.acu-mobile-panel-nav__track[data-v-614843e5]::-webkit-scrollbar {\r\n    display: none;\n}\n.acu-mobile-panel-nav__item[data-v-614843e5] {\r\n    flex: 0 0 auto;\r\n    position: relative;\r\n    min-width: 84px;\r\n    min-height: 44px;\r\n    max-width: none;\r\n    padding: 0 12px;\r\n    border: 0;\r\n    border-radius: 0;\r\n    background: transparent;\r\n    color: var(--acu-text-3);\r\n    font: inherit;\r\n    font-size: var(--acu-font-size-body, 12px);\r\n    font-weight: 650;\r\n    line-height: 1.2;\r\n    white-space: nowrap;\r\n    overflow: hidden;\r\n    text-overflow: ellipsis;\r\n    cursor: pointer;\r\n    transition:\r\n      background 0.15s ease,\r\n      border-color 0.15s ease,\r\n      color 0.15s ease,\r\n      box-shadow 0.15s ease;\n}\n.acu-mobile-panel-nav__item[data-v-614843e5]:hover {\r\n    background: var(--acu-hover-overlay);\r\n    color: var(--acu-text-1);\n}\n.acu-mobile-panel-nav__item[data-v-614843e5]::after {\r\n    content: \"\";\r\n    position: absolute;\r\n    right: 12px;\r\n    bottom: 0;\r\n    left: 12px;\r\n    height: 2px;\r\n    border-radius: 2px 2px 0 0;\r\n    background: transparent;\r\n    transition: background 0.15s ease, opacity 0.15s ease;\n}\n.acu-mobile-panel-nav__item.is-active[data-v-614843e5] {\r\n    background: transparent;\r\n    color: var(--acu-text-1);\r\n    box-shadow: none;\n}\n.acu-mobile-panel-nav__item.is-active[data-v-614843e5]::after {\r\n    background: var(--acu-accent);\n}\n.acu-mobile-panel-nav__item[data-v-614843e5]:focus-visible {\r\n    outline: none;\r\n    box-shadow: inset 0 0 0 2px var(--acu-accent-glow);\n}\n.acu-mobile-panel-nav__item.is-active[data-v-614843e5]:focus-visible {\r\n    box-shadow: inset 0 0 0 2px var(--acu-accent-glow);\n}\n}\n@media (max-width: 720px) {\n.acu-mobile-panel-nav[data-v-614843e5] {\r\n    margin: -14px -14px 4px;\n}\n}\r\n", "src/presentation-v2/components/_lib/AcuMobilePanelNav.vue#style-0-614843e5");
     var AcuMobilePanelNav_vue_vue_type_style_index_0_scoped_614843e5_lang = null;
 
-    const _hoisted_1$X = {
+    const _hoisted_1$Y = {
 	ref: "rootRef",
 	class: "acu-mobile-panel-nav",
 	"aria-label": "页面板块"
     };
-    const _hoisted_2$O = {
+    const _hoisted_2$P = {
 	ref: "trackRef",
 	class: "acu-mobile-panel-nav__track",
 	role: "list"
     };
-    const _hoisted_3$G = ["aria-current", "onClick"];
-    function _sfc_render$$(_ctx, _cache, $props, $setup, $data, $options) {
+    const _hoisted_3$H = ["aria-current", "onClick"];
+    function _sfc_render$10(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createElementBlock(
 		"nav",
-		_hoisted_1$X,
+		_hoisted_1$Y,
 		[createBaseVNode(
 			"div",
-			_hoisted_2$O,
+			_hoisted_2$P,
 			[(openBlock(true), createElementBlock(
 				Fragment,
 				null,
@@ -130530,7 +131555,7 @@ Expected function or array of functions, received type ${typeof value}.`
 						class: normalizeClass(["acu-mobile-panel-nav__item", { "is-active": item.id === $setup.activeId }]),
 						"aria-current": item.id === $setup.activeId ? "location" : undefined,
 						onClick: ($event) => $setup.scrollToPanel(item.id)
-					}, toDisplayString(item.label), 11, _hoisted_3$G);
+					}, toDisplayString(item.label), 11, _hoisted_3$H);
 				}),
 				128
 				/* KEYED_FRAGMENT */
@@ -130542,9 +131567,9 @@ Expected function or array of functions, received type ${typeof value}.`
 		/* NEED_PATCH */
 	);
     }
-    var AcuMobilePanelNav = /*#__PURE__*/ _export_sfc(_sfc_main$$, [["render", _sfc_render$$], ["__scopeId", "data-v-614843e5"]]);
+    var AcuMobilePanelNav = /*#__PURE__*/ _export_sfc(_sfc_main$10, [["render", _sfc_render$10], ["__scopeId", "data-v-614843e5"]]);
 
-    var _sfc_main$_ = /*@__PURE__*/ defineComponent({
+    var _sfc_main$$ = /*@__PURE__*/ defineComponent({
         __name: 'AcuPanelGrid',
         props: {
             columns: { default: 2 },
@@ -130565,7 +131590,7 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-panel-grid[data-v-b00ea74c] {\r\n  min-width: 0;\r\n  display: grid;\r\n  grid-template-columns: repeat(var(--acu-panel-grid-columns), minmax(0, 1fr));\r\n  gap: var(--acu-panel-grid-gap, 16px);\r\n  align-items: stretch;\n}\n.acu-panel-grid[data-v-b00ea74c] >  * {\r\n  min-width: 0;\n}\n@media (max-width: 860px) {\n.acu-panel-grid--collapse-md[data-v-b00ea74c] {\r\n    grid-template-columns: 1fr;\n}\n}\n@media (max-width: 1080px) {\n.acu-panel-grid--collapse-lg[data-v-b00ea74c] {\r\n    grid-template-columns: 1fr;\n}\n}\r\n", "src/presentation-v2/components/_lib/AcuPanelGrid.vue#style-0-b00ea74c");
     var AcuPanelGrid_vue_vue_type_style_index_0_scoped_b00ea74c_lang = null;
 
-    function _sfc_render$_(_ctx, _cache, $props, $setup, $data, $options) {
+    function _sfc_render$$(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createElementBlock(
 		"div",
 		{
@@ -130577,7 +131602,7 @@ Expected function or array of functions, received type ${typeof value}.`
 		/* CLASS, STYLE */
 	);
     }
-    var AcuPanelGrid = /*#__PURE__*/ _export_sfc(_sfc_main$_, [["render", _sfc_render$_], ["__scopeId", "data-v-b00ea74c"]]);
+    var AcuPanelGrid = /*#__PURE__*/ _export_sfc(_sfc_main$$, [["render", _sfc_render$$], ["__scopeId", "data-v-b00ea74c"]]);
 
     function connectionModeFromDraft(draft) {
         if (draft.apiMode === 'tavern')
@@ -130867,7 +131892,7 @@ Expected function or array of functions, received type ${typeof value}.`
         },
     });
 
-    var _sfc_main$Z = /*@__PURE__*/ defineComponent({
+    var _sfc_main$_ = /*@__PURE__*/ defineComponent({
         __name: 'AcuFormRow',
         props: {
             label: {},
@@ -130884,20 +131909,20 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-form-row[data-v-16cf0b7e] {\r\n  display: flex; flex-direction: column; gap: var(--acu-space-125, 5px);\r\n  color: var(--acu-text-2); font-size: var(--acu-font-size-body, 12px);\r\n  min-width: 0;\n}\n.acu-form-row__label[data-v-16cf0b7e] { font-weight: 500;\n}\n.acu-form-row__hint[data-v-16cf0b7e] { color: var(--acu-text-3); font-size: var(--acu-font-size-caption, 11px); line-height: var(--acu-line-height-caption, 1.5);\n}\n.acu-form-row[data-v-16cf0b7e] input[type=\"text\"],\r\n.acu-form-row[data-v-16cf0b7e] input[type=\"password\"],\r\n.acu-form-row[data-v-16cf0b7e] input[type=\"number\"],\r\n.acu-form-row[data-v-16cf0b7e] select,\r\n.acu-form-row[data-v-16cf0b7e] textarea {\r\n  min-width: 0; min-height: var(--acu-control-height-md, 32px); padding: var(--acu-control-padding-y-md, 6px) var(--acu-control-padding-x-md, 9px);\r\n  border: 0 !important;\r\n  border-radius: var(--acu-radius-sm);\r\n  background: var(--acu-bg-2) !important;\r\n  color: var(--acu-text-1) !important;\r\n  font: inherit;\r\n  transition: background 0.15s ease, box-shadow 0.15s ease;\n}\n.acu-form-row[data-v-16cf0b7e] textarea {\r\n  min-height: unset;\r\n  resize: none;\n}\n.acu-form-row[data-v-16cf0b7e] select {\r\n  appearance: none;\r\n  -webkit-appearance: none;\r\n  padding-right: var(--acu-space-7, 28px);\r\n  background-image: url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%236b7280' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E\") !important;\r\n  background-repeat: no-repeat !important;\r\n  background-position: right var(--acu-control-padding-x-md, 9px) center !important;\r\n  background-size: var(--acu-space-250, 10px) var(--acu-space-150, 6px) !important;\r\n  cursor: pointer;\n}\n.acu-form-row[data-v-16cf0b7e] input:focus,\r\n.acu-form-row[data-v-16cf0b7e] select:focus,\r\n.acu-form-row[data-v-16cf0b7e] textarea:focus {\r\n  outline: none;\r\n  box-shadow: 0 0 0 2px var(--acu-accent-glow);\n}\r\n", "src/presentation-v2/components/_lib/AcuFormRow.vue#style-0-16cf0b7e");
     var AcuFormRow_vue_vue_type_style_index_0_scoped_16cf0b7e_lang = null;
 
-    const _hoisted_1$W = { class: "acu-form-row" };
-    const _hoisted_2$N = {
+    const _hoisted_1$X = { class: "acu-form-row" };
+    const _hoisted_2$O = {
 	key: 0,
 	class: "acu-form-row__label"
     };
-    const _hoisted_3$F = {
+    const _hoisted_3$G = {
 	key: 1,
 	class: "acu-form-row__hint"
     };
-    function _sfc_render$Z(_ctx, _cache, $props, $setup, $data, $options) {
-	return openBlock(), createElementBlock("div", _hoisted_1$W, [
+    function _sfc_render$_(_ctx, _cache, $props, $setup, $data, $options) {
+	return openBlock(), createElementBlock("div", _hoisted_1$X, [
 		$props.label ? (openBlock(), createElementBlock(
 			"span",
-			_hoisted_2$N,
+			_hoisted_2$O,
 			toDisplayString($props.label),
 			1
 			/* TEXT */
@@ -130905,16 +131930,16 @@ Expected function or array of functions, received type ${typeof value}.`
 		renderSlot(_ctx.$slots, "default", {}, undefined, true),
 		$props.hint ? (openBlock(), createElementBlock(
 			"span",
-			_hoisted_3$F,
+			_hoisted_3$G,
 			toDisplayString($props.hint),
 			1
 			/* TEXT */
 		)) : createCommentVNode("v-if", true)
 	]);
     }
-    var AcuFormRow = /*#__PURE__*/ _export_sfc(_sfc_main$Z, [["render", _sfc_render$Z], ["__scopeId", "data-v-16cf0b7e"]]);
+    var AcuFormRow = /*#__PURE__*/ _export_sfc(_sfc_main$_, [["render", _sfc_render$_], ["__scopeId", "data-v-16cf0b7e"]]);
 
-    var _sfc_main$Y = /*@__PURE__*/ defineComponent({
+    var _sfc_main$Z = /*@__PURE__*/ defineComponent({
         __name: 'AcuMessage',
         props: {
             kind: { default: 'info' },
@@ -130933,7 +131958,7 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-message[data-v-9bfe58b8] {\r\n  padding: 8px 0 8px 10px;\r\n  border-radius: 0;\r\n  font-size: var(--acu-font-size-body, 12px);\r\n  border: 0;\r\n  border-left: 2px solid color-mix(in srgb, var(--acu-text-3) 28%, transparent);\r\n  line-height: 1.5;\r\n  background: transparent;\r\n  color: var(--acu-text-2);\n}\n.acu-message--info[data-v-9bfe58b8] {\r\n  border-left-color: color-mix(in srgb, var(--acu-text-3) 28%, transparent);\n}\n.acu-message--success[data-v-9bfe58b8] {\r\n  border-left-color: var(--acu-success);\n}\n.acu-message--warning[data-v-9bfe58b8] {\r\n  border-left-color: var(--acu-warning);\n}\n.acu-message--error[data-v-9bfe58b8] {\r\n  border-left-color: var(--acu-danger);\n}\r\n", "src/presentation-v2/components/_lib/AcuMessage.vue#style-0-9bfe58b8");
     var AcuMessage_vue_vue_type_style_index_0_scoped_9bfe58b8_lang = null;
 
-    function _sfc_render$Y(_ctx, _cache, $props, $setup, $data, $options) {
+    function _sfc_render$Z(_ctx, _cache, $props, $setup, $data, $options) {
 	return $setup.visible ? (openBlock(), createElementBlock(
 		"div",
 		{
@@ -130946,9 +131971,9 @@ Expected function or array of functions, received type ${typeof value}.`
 		/* CLASS */
 	)) : createCommentVNode("v-if", true);
     }
-    var AcuMessage = /*#__PURE__*/ _export_sfc(_sfc_main$Y, [["render", _sfc_render$Y], ["__scopeId", "data-v-9bfe58b8"]]);
+    var AcuMessage = /*#__PURE__*/ _export_sfc(_sfc_main$Z, [["render", _sfc_render$Z], ["__scopeId", "data-v-9bfe58b8"]]);
 
-    var _sfc_main$X = /*@__PURE__*/ defineComponent({
+    var _sfc_main$Y = /*@__PURE__*/ defineComponent({
         __name: 'AcuInfoBanner',
         props: {
             text: { default: '' },
@@ -130972,8 +131997,8 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-info-banner[data-v-5b9a5d77] {\r\n  display: flex;\r\n  align-items: flex-start;\r\n  gap: var(--acu-space-250, 10px);\r\n  padding: var(--acu-space-225, 9px) var(--acu-space-250, 10px);\r\n  border-radius: var(--acu-radius-sm);\r\n  font-size: var(--acu-font-size-body-lg, 13px);\r\n  line-height: 1.55;\r\n  background: color-mix(in srgb, var(--acu-text-3) 12%, transparent);\r\n  color: var(--acu-text-2);\r\n  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--acu-text-3) 18%, transparent);\r\n  min-width: 0;\n}\n.acu-info-banner__icon[data-v-5b9a5d77] {\r\n  flex-shrink: 0;\r\n  margin-top: var(--acu-space-050, 2px);\r\n  font-size: var(--acu-font-size-body-lg, 13px);\r\n  line-height: 1.55;\n}\n.acu-info-banner__content[data-v-5b9a5d77] {\r\n  min-width: 0;\r\n  width: 100%;\r\n  word-wrap: break-word;\r\n  overflow-wrap: anywhere;\n}\n.acu-info-banner--info[data-v-5b9a5d77] {\r\n  background: color-mix(in srgb, var(--acu-text-3) 12%, transparent);\r\n  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--acu-text-3) 18%, transparent);\n}\n.acu-info-banner--info .acu-info-banner__icon[data-v-5b9a5d77] {\r\n  --acu-icon-color: var(--acu-text-3);\r\n  color: var(--acu-text-3);\n}\n.acu-info-banner--tip[data-v-5b9a5d77] {\r\n  background: color-mix(in srgb, var(--acu-accent) 10%, transparent);\r\n  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--acu-accent) 18%, transparent);\n}\n.acu-info-banner--tip .acu-info-banner__icon[data-v-5b9a5d77] {\r\n  --acu-icon-color: var(--acu-accent);\r\n  color: var(--acu-accent);\n}\n.acu-info-banner--warning[data-v-5b9a5d77] {\r\n  background: color-mix(in srgb, var(--acu-warning) 10%, transparent);\r\n  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--acu-warning) 20%, transparent);\n}\n.acu-info-banner--warning .acu-info-banner__icon[data-v-5b9a5d77] {\r\n  --acu-icon-color: var(--acu-warning);\r\n  color: var(--acu-warning);\n}\r\n", "src/presentation-v2/components/_lib/AcuInfoBanner.vue#style-0-5b9a5d77");
     var AcuInfoBanner_vue_vue_type_style_index_0_scoped_5b9a5d77_lang = null;
 
-    const _hoisted_1$V = { class: "acu-info-banner__content" };
-    function _sfc_render$X(_ctx, _cache, $props, $setup, $data, $options) {
+    const _hoisted_1$W = { class: "acu-info-banner__content" };
+    function _sfc_render$Y(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createElementBlock(
 		"div",
 		{
@@ -130990,7 +132015,7 @@ Expected function or array of functions, received type ${typeof value}.`
 			null,
 			2
 			/* CLASS */
-		)) : createCommentVNode("v-if", true), createBaseVNode("div", _hoisted_1$V, [renderSlot(_ctx.$slots, "default", {}, () => [createTextVNode(
+		)) : createCommentVNode("v-if", true), createBaseVNode("div", _hoisted_1$W, [renderSlot(_ctx.$slots, "default", {}, () => [createTextVNode(
 			toDisplayString($props.text),
 			1
 			/* TEXT */
@@ -130999,7 +132024,7 @@ Expected function or array of functions, received type ${typeof value}.`
 		/* CLASS */
 	);
     }
-    var AcuInfoBanner = /*#__PURE__*/ _export_sfc(_sfc_main$X, [["render", _sfc_render$X], ["__scopeId", "data-v-5b9a5d77"]]);
+    var AcuInfoBanner = /*#__PURE__*/ _export_sfc(_sfc_main$Y, [["render", _sfc_render$Y], ["__scopeId", "data-v-5b9a5d77"]]);
 
     const MIN_DURATION_MS = 100;
     const MAX_DURATION_MS = 200;
@@ -131128,7 +132153,7 @@ Expected function or array of functions, received type ${typeof value}.`
         };
     }
 
-    var _sfc_main$W = /*@__PURE__*/ defineComponent({
+    var _sfc_main$X = /*@__PURE__*/ defineComponent({
         __name: 'AcuPanel',
         props: {
             title: { default: undefined },
@@ -131183,35 +132208,35 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-panel[data-v-c4139d23] {\r\n  min-width: 0; padding: var(--acu-panel-padding, 16px);\r\n  background: var(--acu-bg-1);\r\n  border: 1px solid var(--acu-border);\r\n  border-radius: var(--acu-radius-md);\r\n  display: flex; flex-direction: column; gap: 0;\r\n  height: 100%;\n}\n.acu-panel__header[data-v-c4139d23] {\r\n  display: flex; align-items: center; justify-content: space-between;\r\n  gap: var(--acu-panel-gap, 12px); margin-bottom: var(--acu-panel-gap, 12px);\r\n  min-height: var(--acu-control-height-md, 32px);\r\n  transition: margin-bottom 0.15s ease;\n}\n.acu-panel__header--description-open[data-v-c4139d23] {\r\n  margin-bottom: var(--acu-space-2, 8px);\n}\n.acu-panel__title[data-v-c4139d23] {\r\n  margin: 0;\r\n  min-width: 0;\r\n  flex: 1 1 auto;\r\n  font-size: var(--acu-font-size-panel-title, 15px);\r\n  line-height: 1.3;\r\n  color: var(--acu-text-1);\n}\n.acu-panel__header-right[data-v-c4139d23] {\r\n  margin-left: auto;\r\n  display: flex;\r\n  align-items: center;\r\n  gap: var(--acu-space-2, 8px);\r\n  flex-shrink: 0;\n}\n.acu-panel__actions[data-v-c4139d23] { display: flex; align-items: center; gap: var(--acu-space-2, 8px); flex-shrink: 0;\n}\n.acu-panel__description-button[data-v-c4139d23] {\r\n  width: var(--acu-button-height-sm, 28px);\r\n  height: var(--acu-button-height-sm, 28px);\r\n  display: inline-flex;\r\n  align-items: center;\r\n  justify-content: center;\r\n  border: 0;\r\n  border-radius: var(--acu-radius-sm);\r\n  background: transparent;\r\n  color: var(--acu-text-3);\r\n  cursor: pointer;\r\n  transition: background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease;\n}\n.acu-panel__description-button[data-v-c4139d23]:hover {\r\n  background: var(--acu-bg-2);\r\n  color: var(--acu-text-1);\n}\n.acu-panel__description-button--open[data-v-c4139d23] {\r\n  background: color-mix(in srgb, var(--acu-text-3) 12%, transparent);\r\n  color: var(--acu-text-1);\r\n  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--acu-text-3) 18%, transparent);\n}\n.acu-panel__description-button[data-v-c4139d23]:focus-visible {\r\n  outline: none;\r\n  box-shadow: 0 0 0 2px var(--acu-accent-glow);\n}\n.acu-panel__body[data-v-c4139d23] { display: flex; flex-direction: column; gap: var(--acu-panel-gap, 12px); min-width: 0; flex: 1 1 auto;\n}\n.acu-panel__description-region[data-v-c4139d23] {\r\n  min-width: 0;\r\n  overflow: hidden;\n}\n.acu-panel__description-region-inner[data-v-c4139d23] {\r\n  padding-bottom: var(--acu-panel-gap, 12px);\r\n  overflow: hidden;\n}\r\n", "src/presentation-v2/components/_lib/AcuPanel.vue#style-0-c4139d23");
     var AcuPanel_vue_vue_type_style_index_0_scoped_c4139d23_lang = null;
 
-    const _hoisted_1$U = { class: "acu-panel" };
-    const _hoisted_2$M = {
+    const _hoisted_1$V = { class: "acu-panel" };
+    const _hoisted_2$N = {
 	key: 0,
 	class: "acu-panel__title"
     };
-    const _hoisted_3$E = {
+    const _hoisted_3$F = {
 	key: 1,
 	class: "acu-panel__header-right"
     };
-    const _hoisted_4$z = {
+    const _hoisted_4$A = {
 	key: 0,
 	class: "acu-panel__actions"
     };
-    const _hoisted_5$r = ["id", "aria-hidden"];
-    const _hoisted_6$q = { class: "acu-panel__description-region-inner" };
-    const _hoisted_7$n = { class: "acu-panel__body" };
-    function _sfc_render$W(_ctx, _cache, $props, $setup, $data, $options) {
-	return openBlock(), createElementBlock("section", _hoisted_1$U, [
+    const _hoisted_5$s = ["id", "aria-hidden"];
+    const _hoisted_6$r = { class: "acu-panel__description-region-inner" };
+    const _hoisted_7$o = { class: "acu-panel__body" };
+    function _sfc_render$X(_ctx, _cache, $props, $setup, $data, $options) {
+	return openBlock(), createElementBlock("section", _hoisted_1$V, [
 		$props.title || _ctx.$slots.title || _ctx.$slots.actions || $setup.hasDescription ? (openBlock(), createElementBlock(
 			"header",
 			{
 				key: 0,
 				class: normalizeClass(["acu-panel__header", { "acu-panel__header--description-open": $setup.descriptionOpen }])
 			},
-			[$props.title || _ctx.$slots.title ? (openBlock(), createElementBlock("h3", _hoisted_2$M, [renderSlot(_ctx.$slots, "title", {}, () => [createTextVNode(
+			[$props.title || _ctx.$slots.title ? (openBlock(), createElementBlock("h3", _hoisted_2$N, [renderSlot(_ctx.$slots, "title", {}, () => [createTextVNode(
 				toDisplayString($props.title),
 				1
 				/* TEXT */
-			)], true)])) : createCommentVNode("v-if", true), _ctx.$slots.actions || $setup.hasDescription ? (openBlock(), createElementBlock("div", _hoisted_3$E, [_ctx.$slots.actions ? (openBlock(), createElementBlock("div", _hoisted_4$z, [renderSlot(_ctx.$slots, "actions", {}, undefined, true)])) : createCommentVNode("v-if", true), $setup.hasDescription ? (openBlock(), createBlock($setup["AcuIconButton"], {
+			)], true)])) : createCommentVNode("v-if", true), _ctx.$slots.actions || $setup.hasDescription ? (openBlock(), createElementBlock("div", _hoisted_3$F, [_ctx.$slots.actions ? (openBlock(), createElementBlock("div", _hoisted_4$A, [renderSlot(_ctx.$slots, "actions", {}, undefined, true)])) : createCommentVNode("v-if", true), $setup.hasDescription ? (openBlock(), createBlock($setup["AcuIconButton"], {
 				key: 1,
 				class: normalizeClass(["acu-panel__description-button", { "acu-panel__description-button--open": $setup.descriptionOpen }]),
 				icon: "fa-solid fa-circle-info",
@@ -131246,7 +132271,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				id: $setup.descriptionId,
 				class: "acu-panel__description-region",
 				"aria-hidden": !$setup.descriptionOpen
-			}, [createBaseVNode("div", _hoisted_6$q, [createVNode($setup["AcuInfoBanner"], {
+			}, [createBaseVNode("div", _hoisted_6$r, [createVNode($setup["AcuInfoBanner"], {
 				class: "acu-panel__description-banner",
 				tone: $props.descriptionTone
 			}, {
@@ -131256,15 +132281,15 @@ Expected function or array of functions, received type ${typeof value}.`
 					/* TEXT */
 				)], true)]),
 				_: 3
-			}, 8, ["tone"])])], 8, _hoisted_5$r)), [[vShow, $setup.descriptionOpen]]) : createCommentVNode("v-if", true)]),
+			}, 8, ["tone"])])], 8, _hoisted_5$s)), [[vShow, $setup.descriptionOpen]]) : createCommentVNode("v-if", true)]),
 			_: 3
 		}),
-		createBaseVNode("div", _hoisted_7$n, [renderSlot(_ctx.$slots, "default", {}, undefined, true)])
+		createBaseVNode("div", _hoisted_7$o, [renderSlot(_ctx.$slots, "default", {}, undefined, true)])
 	]);
     }
-    var AcuPanel = /*#__PURE__*/ _export_sfc(_sfc_main$W, [["render", _sfc_render$W], ["__scopeId", "data-v-c4139d23"]]);
+    var AcuPanel = /*#__PURE__*/ _export_sfc(_sfc_main$X, [["render", _sfc_render$X], ["__scopeId", "data-v-c4139d23"]]);
 
-    var _sfc_main$V = /*@__PURE__*/ defineComponent({
+    var _sfc_main$W = /*@__PURE__*/ defineComponent({
         __name: 'AcuTextarea',
         props: {
             modelValue: {},
@@ -131403,13 +132428,13 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-textarea[data-v-cbb35e09] {\r\n  appearance: none !important;\r\n  -webkit-appearance: none !important;\r\n  display: block !important;\r\n  width: 100% !important;\r\n  min-width: 0 !important;\r\n  box-sizing: border-box !important;\r\n  margin: 0 !important;\r\n  padding: var(--acu-space-2, 8px) var(--acu-space-250, 10px) !important;\r\n  border: 0 !important;\r\n  border-radius: var(--acu-radius-sm) !important;\r\n  background: var(--acu-bg-2) !important;\r\n  color: var(--acu-text-1) !important;\r\n  font: inherit !important;\r\n  font-size: var(--acu-font-size-body, 12px) !important;\r\n  line-height: 1.45 !important;\r\n  letter-spacing: 0 !important;\r\n  text-align: start !important;\r\n  resize: none !important;\r\n  outline: none !important;\r\n  box-shadow: none !important;\r\n  caret-color: var(--acu-text-1);\r\n  -webkit-tap-highlight-color: transparent;\r\n  transition: background 0.15s ease, box-shadow 0.15s ease;\n}\n.acu-textarea--auto-resize[data-v-cbb35e09] {\r\n  overflow-x: hidden !important;\r\n  overflow-y: auto;\n}\n.acu-textarea[data-v-cbb35e09]:hover:not(:disabled) {\r\n  background: linear-gradient(var(--acu-hover-overlay), var(--acu-hover-overlay)), var(--acu-bg-2) !important;\n}\n.acu-textarea[data-v-cbb35e09]:focus {\r\n  outline: none !important;\r\n  box-shadow: 0 0 0 2px var(--acu-accent-glow) !important;\n}\n.acu-textarea[data-v-cbb35e09]:disabled {\r\n  opacity: 0.5; cursor: not-allowed;\n}\r\n", "src/presentation-v2/components/_lib/AcuTextarea.vue#style-0-cbb35e09");
     var AcuTextarea_vue_vue_type_style_index_0_scoped_cbb35e09_lang = null;
 
-    const _hoisted_1$T = [
+    const _hoisted_1$U = [
 	"value",
 	"placeholder",
 	"rows",
 	"disabled"
     ];
-    function _sfc_render$V(_ctx, _cache, $props, $setup, $data, $options) {
+    function _sfc_render$W(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createElementBlock("textarea", {
 		ref: "textareaRef",
 		class: normalizeClass(["acu-textarea", { "acu-textarea--auto-resize": $props.autoResize }]),
@@ -131420,11 +132445,11 @@ Expected function or array of functions, received type ${typeof value}.`
 		onInput: $setup.onInput,
 		onFocus: $setup.onFocus,
 		onBlur: $setup.onBlur
-	}, null, 42, _hoisted_1$T);
+	}, null, 42, _hoisted_1$U);
     }
-    var AcuTextarea = /*#__PURE__*/ _export_sfc(_sfc_main$V, [["render", _sfc_render$V], ["__scopeId", "data-v-cbb35e09"]]);
+    var AcuTextarea = /*#__PURE__*/ _export_sfc(_sfc_main$W, [["render", _sfc_render$W], ["__scopeId", "data-v-cbb35e09"]]);
 
-    var _sfc_main$U = /*@__PURE__*/ defineComponent({
+    var _sfc_main$V = /*@__PURE__*/ defineComponent({
         __name: 'AcuPresetDropdown',
         props: {
             items: {},
@@ -131485,28 +132510,28 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-preset-dd[data-v-da92b393] { position: relative; flex: 1; min-width: 0;\n}\n.acu-preset-dd__trigger[data-v-da92b393] {\r\n  display: flex; align-items: center; gap: var(--acu-space-2, 8px); width: 100%;\r\n  min-height: var(--acu-control-height-md, 32px); padding: var(--acu-control-padding-y-md, 6px) var(--acu-control-padding-x-md, 9px);\r\n  background: var(--acu-bg-2); border: 0;\r\n  border-radius: var(--acu-radius-sm); color: var(--acu-text-1);\r\n  font: inherit; font-size: var(--acu-font-size-body, 12px); cursor: pointer;\r\n  transition: background 0.15s ease, box-shadow 0.15s ease;\n}\n.acu-preset-dd__trigger[data-v-da92b393]:hover {\r\n  background: linear-gradient(var(--acu-hover-overlay), var(--acu-hover-overlay)), var(--acu-bg-2);\n}\n.acu-preset-dd__trigger[data-v-da92b393]:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--acu-accent-glow);\n}\n.acu-preset-dd__trigger[data-v-da92b393]:disabled { opacity: 0.5; cursor: not-allowed;\n}\n.acu-preset-dd--disabled[data-v-da92b393] { pointer-events: none; opacity: 0.5;\n}\n.acu-preset-dd__label[data-v-da92b393] { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left;\n}\n.acu-preset-dd__caret[data-v-da92b393] { font-size: var(--acu-font-size-micro, 10px); --acu-icon-color: var(--acu-text-3); color: var(--acu-text-3); transition: transform 0.15s ease;\n}\n.acu-preset-dd__caret--open[data-v-da92b393] { transform: rotate(180deg);\n}\n.acu-preset-dd__menu[data-v-da92b393] {\r\n  position: absolute; top: calc(100% + var(--acu-space-1, 4px)); left: 0; right: 0; z-index: 100;\r\n  margin: 0; padding: var(--acu-space-1, 4px) 0; list-style: none;\r\n  background: var(--acu-bg-1); border: 1px solid var(--acu-border);\r\n  border-radius: var(--acu-radius-sm); box-shadow: var(--acu-shadow);\r\n  max-height: var(--acu-menu-max-height, 240px); overflow-y: auto;\n}\n.acu-preset-dd__item[data-v-da92b393] {\r\n  display: flex; align-items: center; gap: var(--acu-space-2, 8px);\r\n  padding: var(--acu-space-2, 8px) var(--acu-space-3, 12px); cursor: pointer; font-size: var(--acu-font-size-body-lg, 13px);\r\n  color: var(--acu-text-2); transition: background 0.1s ease;\n}\n.acu-preset-dd__item[data-v-da92b393]:hover { background: var(--acu-hover-overlay); color: var(--acu-text-1);\n}\n.acu-preset-dd__item--active[data-v-da92b393] { color: var(--acu-on-accent); background: var(--acu-accent);\n}\n.acu-preset-dd__item-name[data-v-da92b393] { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500;\n}\n.acu-preset-dd__item-meta[data-v-da92b393] { font-size: var(--acu-font-size-caption, 11px); color: var(--acu-text-3); white-space: nowrap;\n}\n.acu-preset-dd__star[data-v-da92b393] {\r\n  width: var(--acu-menu-action-size, 24px); height: var(--acu-menu-action-size, 24px); display: flex; align-items: center; justify-content: center;\r\n  border: 0; background: transparent; color: var(--acu-text-3); cursor: pointer;\r\n  border-radius: var(--acu-radius-sm); font-size: var(--acu-font-size-body, 12px); transition: color 0.15s ease;\n}\n.acu-preset-dd__star[data-v-da92b393]:hover { color: var(--acu-text-1); background: var(--acu-hover-overlay);\n}\n.acu-preset-dd__star--active[data-v-da92b393] { color: var(--acu-text-1);\n}\n.acu-preset-dd__item--active .acu-preset-dd__item-meta[data-v-da92b393],\r\n.acu-preset-dd__item--active .acu-preset-dd__star[data-v-da92b393],\r\n.acu-preset-dd__item--active .acu-preset-dd__check[data-v-da92b393] { --acu-icon-color: var(--acu-on-accent); color: var(--acu-on-accent);\n}\n.acu-preset-dd__check[data-v-da92b393] { font-size: var(--acu-font-size-caption, 11px); --acu-icon-color: var(--acu-text-1); color: var(--acu-text-1);\n}\n.acu-preset-dd__empty[data-v-da92b393] { padding: var(--acu-space-3, 12px); text-align: center; color: var(--acu-text-3); font-size: var(--acu-font-size-body, 12px);\n}\r\n", "src/presentation-v2/components/_lib/AcuPresetDropdown.vue#style-0-da92b393");
     var AcuPresetDropdown_vue_vue_type_style_index_0_scoped_da92b393_lang = null;
 
-    const _hoisted_1$S = ["disabled"];
-    const _hoisted_2$L = { class: "acu-preset-dd__label" };
-    const _hoisted_3$D = {
+    const _hoisted_1$T = ["disabled"];
+    const _hoisted_2$M = { class: "acu-preset-dd__label" };
+    const _hoisted_3$E = {
 	key: 0,
 	class: "acu-preset-dd__menu"
     };
-    const _hoisted_4$y = ["onClick"];
-    const _hoisted_5$q = { class: "acu-preset-dd__item-name" };
-    const _hoisted_6$p = {
+    const _hoisted_4$z = ["onClick"];
+    const _hoisted_5$r = { class: "acu-preset-dd__item-name" };
+    const _hoisted_6$q = {
 	key: 0,
 	class: "acu-preset-dd__item-meta"
     };
-    const _hoisted_7$m = ["title", "onClick"];
-    const _hoisted_8$l = {
+    const _hoisted_7$n = ["title", "onClick"];
+    const _hoisted_8$m = {
 	key: 2,
 	class: "fa-solid fa-check acu-preset-dd__check"
     };
-    const _hoisted_9$h = {
+    const _hoisted_9$i = {
 	key: 0,
 	class: "acu-preset-dd__empty"
     };
-    function _sfc_render$U(_ctx, _cache, $props, $setup, $data, $options) {
+    function _sfc_render$V(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createElementBlock(
 		"div",
 		{
@@ -131520,7 +132545,7 @@ Expected function or array of functions, received type ${typeof value}.`
 			onClick: $setup.toggleOpen
 		}, [createBaseVNode(
 			"span",
-			_hoisted_2$L,
+			_hoisted_2$M,
 			toDisplayString($setup.selectedLabel),
 			1
 			/* TEXT */
@@ -131530,7 +132555,7 @@ Expected function or array of functions, received type ${typeof value}.`
 			null,
 			2
 			/* CLASS */
-		)], 8, _hoisted_1$S), $setup.open ? (openBlock(), createElementBlock("ul", _hoisted_3$D, [(openBlock(true), createElementBlock(
+		)], 8, _hoisted_1$T), $setup.open ? (openBlock(), createElementBlock("ul", _hoisted_3$E, [(openBlock(true), createElementBlock(
 			Fragment,
 			null,
 			renderList($props.items, (item) => {
@@ -131541,14 +132566,14 @@ Expected function or array of functions, received type ${typeof value}.`
 				}, [
 					createBaseVNode(
 						"span",
-						_hoisted_5$q,
+						_hoisted_5$r,
 						toDisplayString($setup.itemLabel(item)),
 						1
 						/* TEXT */
 					),
 					item.meta ? (openBlock(), createElementBlock(
 						"span",
-						_hoisted_6$p,
+						_hoisted_6$q,
 						toDisplayString(item.meta),
 						1
 						/* TEXT */
@@ -131565,15 +132590,15 @@ Expected function or array of functions, received type ${typeof value}.`
 						null,
 						2
 						/* CLASS */
-					)], 10, _hoisted_7$m)) : createCommentVNode("v-if", true),
-					$setup.itemValue(item) === $props.modelValue ? (openBlock(), createElementBlock("i", _hoisted_8$l)) : createCommentVNode("v-if", true)
-				], 10, _hoisted_4$y);
+					)], 10, _hoisted_7$n)) : createCommentVNode("v-if", true),
+					$setup.itemValue(item) === $props.modelValue ? (openBlock(), createElementBlock("i", _hoisted_8$m)) : createCommentVNode("v-if", true)
+				], 10, _hoisted_4$z);
 			}),
 			128
 			/* KEYED_FRAGMENT */
 		)), !$props.items.length ? (openBlock(), createElementBlock(
 			"li",
-			_hoisted_9$h,
+			_hoisted_9$i,
 			toDisplayString($props.emptyText),
 			1
 			/* TEXT */
@@ -131582,9 +132607,9 @@ Expected function or array of functions, received type ${typeof value}.`
 		/* CLASS */
 	);
     }
-    var AcuPresetDropdown = /*#__PURE__*/ _export_sfc(_sfc_main$U, [["render", _sfc_render$U], ["__scopeId", "data-v-da92b393"]]);
+    var AcuPresetDropdown = /*#__PURE__*/ _export_sfc(_sfc_main$V, [["render", _sfc_render$V], ["__scopeId", "data-v-da92b393"]]);
 
-    var _sfc_main$T = /*@__PURE__*/ defineComponent({
+    var _sfc_main$U = /*@__PURE__*/ defineComponent({
         __name: 'AcuSelect',
         props: {
             options: {},
@@ -131635,17 +132660,17 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-select[data-v-3e076803] {\r\n  position: relative;\r\n  display: block;\r\n  width: 100%;\r\n  min-width: 0;\r\n  max-width: 100%;\r\n  box-sizing: border-box;\r\n  margin: 0 !important;\r\n  padding: 0 !important;\r\n  border: 0 !important;\r\n  outline: 0 !important;\r\n  background: transparent !important;\r\n  box-shadow: none !important;\n}\n.acu-select__trigger[data-v-3e076803] {\r\n  display: flex; align-items: center; gap: var(--acu-space-2, 8px); width: 100%;\r\n  min-width: 0; max-width: 100%; box-sizing: border-box;\r\n  min-height: var(--acu-control-height-md, 32px); padding: var(--acu-control-padding-y-md, 6px) var(--acu-control-padding-x-md, 9px);\r\n  margin: 0 !important;\r\n  background: var(--acu-bg-2) !important; border: 0 !important;\r\n  border-radius: var(--acu-radius-sm); color: var(--acu-text-1);\r\n  font: inherit; font-size: var(--acu-font-size-body, 12px); cursor: pointer;\r\n  transition: background 0.15s ease, box-shadow 0.15s ease;\r\n  box-shadow: none;\n}\n.acu-select__trigger[data-v-3e076803]:hover {\r\n  background: linear-gradient(var(--acu-hover-overlay), var(--acu-hover-overlay)), var(--acu-bg-2) !important;\n}\n.acu-select__trigger[data-v-3e076803]:focus { outline: none !important;\n}\n.acu-select__trigger[data-v-3e076803]:focus:not(:focus-visible) { box-shadow: none !important;\n}\n.acu-select__trigger[data-v-3e076803]:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--acu-accent-glow);\n}\n.acu-select__trigger[data-v-3e076803]:disabled { opacity: 0.5; cursor: not-allowed;\n}\n.acu-select__label[data-v-3e076803] {\r\n  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left;\n}\n.acu-select__label--placeholder[data-v-3e076803] { color: var(--acu-text-3);\n}\n.acu-select__caret[data-v-3e076803] { font-size: var(--acu-font-size-micro, 10px); --acu-icon-color: var(--acu-text-3); color: var(--acu-text-3); transition: transform 0.15s ease; flex-shrink: 0;\n}\n.acu-select__caret--open[data-v-3e076803] { transform: rotate(180deg);\n}\n.acu-select__menu[data-v-3e076803] {\r\n  position: absolute; top: calc(100% + var(--acu-space-1, 4px)); left: 0; right: 0; z-index: 100;\r\n  margin: 0; padding: var(--acu-space-1, 4px) 0; list-style: none;\r\n  background: var(--acu-bg-1); border: 1px solid var(--acu-border);\r\n  border-radius: var(--acu-radius-sm); box-shadow: var(--acu-shadow);\r\n  min-width: 0; max-width: 100%; box-sizing: border-box;\r\n  max-height: var(--acu-menu-max-height, 240px); overflow-y: auto;\n}\n.acu-select__item[data-v-3e076803] {\r\n  padding: var(--acu-space-2, 8px) var(--acu-space-3, 12px); cursor: pointer; font-size: var(--acu-font-size-body-lg, 13px);\r\n  color: var(--acu-text-2); transition: background 0.1s ease;\r\n  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;\n}\n.acu-select__item[data-v-3e076803]:hover { background: var(--acu-hover-overlay); color: var(--acu-text-1);\n}\n.acu-select__item--active[data-v-3e076803] { color: var(--acu-on-accent); background: var(--acu-accent);\n}\n.acu-select__empty[data-v-3e076803] { padding: var(--acu-space-3, 12px); text-align: center; color: var(--acu-text-3); font-size: var(--acu-font-size-body, 12px);\n}\r\n\r\n/* ── sm variant ── */\n.acu-select--sm .acu-select__trigger[data-v-3e076803] { min-height: var(--acu-control-height-sm, 26px); padding: var(--acu-control-padding-y-sm, 3px) var(--acu-control-padding-x-sm, 7px); font-size: var(--acu-font-size-caption, 11px);\n}\n.acu-select--sm .acu-select__item[data-v-3e076803] { padding: var(--acu-space-150, 6px) var(--acu-space-250, 10px); font-size: var(--acu-font-size-body, 12px);\n}\n.acu-select--disabled[data-v-3e076803] { pointer-events: none; opacity: 0.5;\n}\r\n", "src/presentation-v2/components/_lib/AcuSelect.vue#style-0-3e076803");
     var AcuSelect_vue_vue_type_style_index_0_scoped_3e076803_lang = null;
 
-    const _hoisted_1$R = ["disabled"];
-    const _hoisted_2$K = {
+    const _hoisted_1$S = ["disabled"];
+    const _hoisted_2$L = {
 	key: 0,
 	class: "acu-select__menu"
     };
-    const _hoisted_3$C = ["onClick"];
-    const _hoisted_4$x = {
+    const _hoisted_3$D = ["onClick"];
+    const _hoisted_4$y = {
 	key: 0,
 	class: "acu-select__empty"
     };
-    function _sfc_render$T(_ctx, _cache, $props, $setup, $data, $options) {
+    function _sfc_render$U(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createElementBlock(
 		"div",
 		{
@@ -131669,7 +132694,7 @@ Expected function or array of functions, received type ${typeof value}.`
 			null,
 			2
 			/* CLASS */
-		)], 8, _hoisted_1$R), $setup.open ? (openBlock(), createElementBlock("ul", _hoisted_2$K, [(openBlock(true), createElementBlock(
+		)], 8, _hoisted_1$S), $setup.open ? (openBlock(), createElementBlock("ul", _hoisted_2$L, [(openBlock(true), createElementBlock(
 			Fragment,
 			null,
 			renderList($props.options, (opt) => {
@@ -131677,18 +132702,18 @@ Expected function or array of functions, received type ${typeof value}.`
 					key: opt.value,
 					class: normalizeClass(["acu-select__item", { "acu-select__item--active": opt.value === $props.modelValue }]),
 					onClick: ($event) => $setup.select(opt.value)
-				}, toDisplayString(opt.label), 11, _hoisted_3$C);
+				}, toDisplayString(opt.label), 11, _hoisted_3$D);
 			}),
 			128
 			/* KEYED_FRAGMENT */
-		)), !$props.options.length ? (openBlock(), createElementBlock("li", _hoisted_4$x, "无可选项")) : createCommentVNode("v-if", true)])) : createCommentVNode("v-if", true)],
+		)), !$props.options.length ? (openBlock(), createElementBlock("li", _hoisted_4$y, "无可选项")) : createCommentVNode("v-if", true)])) : createCommentVNode("v-if", true)],
 		2
 		/* CLASS */
 	);
     }
-    var AcuSelect = /*#__PURE__*/ _export_sfc(_sfc_main$T, [["render", _sfc_render$T], ["__scopeId", "data-v-3e076803"]]);
+    var AcuSelect = /*#__PURE__*/ _export_sfc(_sfc_main$U, [["render", _sfc_render$U], ["__scopeId", "data-v-3e076803"]]);
 
-    var _sfc_main$S = /*@__PURE__*/ defineComponent({
+    var _sfc_main$T = /*@__PURE__*/ defineComponent({
         __name: 'ApiConfigPanel',
         setup(__props, { expose: __expose }) {
             __expose();
@@ -131876,37 +132901,37 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-api-config-panel__select-row[data-v-c5ac9de0] {\r\n  min-width: 0;\r\n  display: grid;\r\n  grid-template-columns: minmax(0, 1fr) max-content max-content;\r\n  gap: 6px;\r\n  align-items: stretch;\n}\n.acu-api-config-panel__editor[data-v-c5ac9de0] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 14px;\n}\n.acu-api-config-panel__editor-section[data-v-c5ac9de0] {\r\n  min-width: 0;\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 10px;\n}\n.acu-api-config-panel__inline-action[data-v-c5ac9de0] {\r\n  display: flex;\r\n  align-items: center;\r\n  flex-wrap: wrap;\r\n  gap: 10px;\n}\n.acu-api-config-panel__two-col[data-v-c5ac9de0] {\r\n  display: grid;\r\n  grid-template-columns: repeat(2, minmax(0, 1fr));\r\n  gap: 10px;\n}\n.acu-api-config-panel__muted[data-v-c5ac9de0] {\r\n  color: var(--acu-text-3);\r\n  font-size: var(--acu-font-size-body, 12px);\n}\n.acu-api-config-panel__danger[data-v-c5ac9de0] {\r\n  color: var(--acu-danger);\r\n  font-size: var(--acu-font-size-body, 12px);\n}\n.acu-api-config-panel__actions[data-v-c5ac9de0] {\r\n  display: flex;\r\n  justify-content: flex-end;\r\n  gap: 8px;\n}\r\n", "src/presentation-v2/components/ApiConfigPanel.vue#style-0-c5ac9de0");
     var ApiConfigPanel_vue_vue_type_style_index_0_scoped_c5ac9de0_lang = null;
 
-    const _hoisted_1$Q = { class: "acu-api-config-panel__select-row" };
-    const _hoisted_2$J = { class: "acu-api-config-panel__editor-section" };
-    const _hoisted_3$B = { class: "acu-api-config-panel__inline-action" };
-    const _hoisted_4$w = {
+    const _hoisted_1$R = { class: "acu-api-config-panel__select-row" };
+    const _hoisted_2$K = { class: "acu-api-config-panel__editor-section" };
+    const _hoisted_3$C = { class: "acu-api-config-panel__inline-action" };
+    const _hoisted_4$x = {
 	key: 0,
 	class: "acu-api-config-panel__muted"
     };
-    const _hoisted_5$p = {
+    const _hoisted_5$q = {
 	key: 1,
 	class: "acu-api-config-panel__danger"
     };
-    const _hoisted_6$o = { class: "acu-api-config-panel__inline-action" };
-    const _hoisted_7$l = { class: "acu-api-config-panel__inline-action" };
-    const _hoisted_8$k = {
+    const _hoisted_6$p = { class: "acu-api-config-panel__inline-action" };
+    const _hoisted_7$m = { class: "acu-api-config-panel__inline-action" };
+    const _hoisted_8$l = {
 	key: 0,
 	class: "acu-api-config-panel__muted"
     };
-    const _hoisted_9$g = {
+    const _hoisted_9$h = {
 	key: 1,
 	class: "acu-api-config-panel__danger"
     };
-    const _hoisted_10$f = {
+    const _hoisted_10$g = {
 	key: 0,
 	class: "acu-api-config-panel__two-col"
     };
-    const _hoisted_11$e = {
+    const _hoisted_11$f = {
 	key: 1,
 	class: "acu-api-config-panel__editor-section"
     };
-    const _hoisted_12$a = { class: "acu-api-config-panel__actions" };
-    function _sfc_render$S(_ctx, _cache, $props, $setup, $data, $options) {
+    const _hoisted_12$b = { class: "acu-api-config-panel__actions" };
+    function _sfc_render$T(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createBlock($setup["AcuPanel"], {
 		title: $setup.apiCopy.panels.preset.title,
 		description: $setup.apiCopy.panels.preset.description
@@ -131927,7 +132952,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				label: "当前 API 预设",
 				hint: "星标表示新聊天默认使用的预设。"
 			}, {
-				default: withCtx(() => [createBaseVNode("div", _hoisted_1$Q, [
+				default: withCtx(() => [createBaseVNode("div", _hoisted_1$R, [
 					createVNode($setup["AcuPresetDropdown"], {
 						items: $setup.presetDropdownItems,
 						"model-value": $setup.store.activePresetName,
@@ -131974,7 +132999,7 @@ Expected function or array of functions, received type ${typeof value}.`
 						}, null, 8, ["modelValue"])]),
 						_: 1
 					}),
-					createBaseVNode("div", _hoisted_2$J, [
+					createBaseVNode("div", _hoisted_2$K, [
 						createVNode($setup["AcuFormRow"], { label: "连接方式" }, {
 							default: withCtx(() => [createVNode($setup["AcuSegmentedControl"], {
 								options: $setup.connectionModeOptions,
@@ -132014,16 +133039,16 @@ Expected function or array of functions, received type ${typeof value}.`
 									}, null, 8, ["modelValue"])]),
 									_: 1
 								}),
-								createBaseVNode("div", _hoisted_3$B, [createVNode($setup["AcuButton"], { onClick: $setup.loadModelsForActive }, {
+								createBaseVNode("div", _hoisted_3$C, [createVNode($setup["AcuButton"], { onClick: $setup.loadModelsForActive }, {
 									default: withCtx(() => [..._cache[19] || (_cache[19] = [createTextVNode(
 										"加载模型",
 										-1
 										/* CACHED */
 									)])]),
 									_: 1
-								}), $setup.store.modelLoadStatus === "loading" ? (openBlock(), createElementBlock("span", _hoisted_4$w, "加载中...")) : $setup.store.modelLoadStatus === "error" ? (openBlock(), createElementBlock(
+								}), $setup.store.modelLoadStatus === "loading" ? (openBlock(), createElementBlock("span", _hoisted_4$x, "加载中...")) : $setup.store.modelLoadStatus === "error" ? (openBlock(), createElementBlock(
 									"span",
-									_hoisted_5$p,
+									_hoisted_5$q,
 									toDisplayString($setup.store.modelLoadError),
 									1
 									/* TEXT */
@@ -132057,7 +133082,7 @@ Expected function or array of functions, received type ${typeof value}.`
 									}, null, 8, ["options", "model-value"])]),
 									_: 1
 								}),
-								createBaseVNode("div", _hoisted_6$o, [createVNode($setup["AcuButton"], { onClick: $setup.store.refreshTavernProfiles }, {
+								createBaseVNode("div", _hoisted_6$p, [createVNode($setup["AcuButton"], { onClick: $setup.store.refreshTavernProfiles }, {
 									default: withCtx(() => [..._cache[20] || (_cache[20] = [createTextVNode(
 										"刷新列表",
 										-1
@@ -132077,16 +133102,16 @@ Expected function or array of functions, received type ${typeof value}.`
 									}, null, 8, ["modelValue"])]),
 									_: 1
 								}),
-								createBaseVNode("div", _hoisted_7$l, [createVNode($setup["AcuButton"], { onClick: $setup.loadModelsForActive }, {
+								createBaseVNode("div", _hoisted_7$m, [createVNode($setup["AcuButton"], { onClick: $setup.loadModelsForActive }, {
 									default: withCtx(() => [..._cache[21] || (_cache[21] = [createTextVNode(
 										"加载模型",
 										-1
 										/* CACHED */
 									)])]),
 									_: 1
-								}), $setup.store.modelLoadStatus === "loading" ? (openBlock(), createElementBlock("span", _hoisted_8$k, "加载中...")) : $setup.store.modelLoadStatus === "error" ? (openBlock(), createElementBlock(
+								}), $setup.store.modelLoadStatus === "loading" ? (openBlock(), createElementBlock("span", _hoisted_8$l, "加载中...")) : $setup.store.modelLoadStatus === "error" ? (openBlock(), createElementBlock(
 									"span",
-									_hoisted_9$g,
+									_hoisted_9$h,
 									toDisplayString($setup.store.modelLoadError),
 									1
 									/* TEXT */
@@ -132108,7 +133133,7 @@ Expected function or array of functions, received type ${typeof value}.`
 							/* STABLE_FRAGMENT */
 						)) : createCommentVNode("v-if", true)
 					]),
-					$setup.activeConnectionMode === "custom" || $setup.activeConnectionMode === "tavern" ? (openBlock(), createElementBlock("div", _hoisted_10$f, [createVNode($setup["AcuFormRow"], { label: "最大回复长度" }, {
+					$setup.activeConnectionMode === "custom" || $setup.activeConnectionMode === "tavern" ? (openBlock(), createElementBlock("div", _hoisted_10$g, [createVNode($setup["AcuFormRow"], { label: "最大回复长度" }, {
 						default: withCtx(() => [createVNode($setup["AcuInput"], {
 							modelValue: $setup.activeDraft.max_tokens,
 							"onUpdate:modelValue": _cache[11] || (_cache[11] = ($event) => $setup.activeDraft.max_tokens = $event),
@@ -132128,7 +133153,7 @@ Expected function or array of functions, received type ${typeof value}.`
 						}, null, 8, ["modelValue"])]),
 						_: 1
 					})])) : createCommentVNode("v-if", true),
-					$setup.activeConnectionMode === "custom" || $setup.activeConnectionMode === "tavern" ? (openBlock(), createElementBlock("div", _hoisted_11$e, [
+					$setup.activeConnectionMode === "custom" || $setup.activeConnectionMode === "tavern" ? (openBlock(), createElementBlock("div", _hoisted_11$f, [
 						createVNode($setup["AcuFormRow"], {
 							label: "提示词后处理",
 							hint: "控制发送给后端时是否强制改写消息角色。设为 none 可保留全部中间 SYSTEM 提示词段落。"
@@ -132207,7 +133232,7 @@ Expected function or array of functions, received type ${typeof value}.`
 						)]),
 						_: 1
 					})) : createCommentVNode("v-if", true),
-					createBaseVNode("div", _hoisted_12$a, [createVNode($setup["AcuButton"], {
+					createBaseVNode("div", _hoisted_12$b, [createVNode($setup["AcuButton"], {
 						disabled: !$setup.activeDraftDirty,
 						onClick: $setup.syncActiveDraft
 					}, {
@@ -132247,7 +133272,7 @@ Expected function or array of functions, received type ${typeof value}.`
 		_: 1
 	}, 8, ["title", "description"]);
     }
-    var ApiConfigPanel = /*#__PURE__*/ _export_sfc(_sfc_main$S, [["render", _sfc_render$S], ["__scopeId", "data-v-c5ac9de0"]]);
+    var ApiConfigPanel = /*#__PURE__*/ _export_sfc(_sfc_main$T, [["render", _sfc_render$T], ["__scopeId", "data-v-c5ac9de0"]]);
 
     // ═══════════════════════════════════════════════════════════
     // service/settings/feature-preset-reference-service.ts — 功能级 API 预设引用
@@ -133547,7 +134572,7 @@ Expected function or array of functions, received type ${typeof value}.`
         },
     };
 
-    var _sfc_main$R = /*@__PURE__*/ defineComponent({
+    var _sfc_main$S = /*@__PURE__*/ defineComponent({
         __name: 'AcuDisclosureGroup',
         props: {
             label: { default: '' },
@@ -133614,13 +134639,13 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-disclosure-group[data-v-621985bb] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 0;\r\n  overflow: hidden;\r\n  border-radius: var(--acu-radius-md);\r\n  background: transparent;\n}\n.acu-disclosure-group__header[data-v-621985bb] {\r\n  display: flex;\r\n  align-items: center;\r\n  gap: 8px;\r\n  width: 100%;\r\n  min-height: 34px;\r\n  appearance: none;\r\n  border: 0;\r\n  border-radius: 0;\r\n  padding: 7px 10px;\r\n  background: transparent;\r\n  color: var(--acu-text-2);\r\n  font: inherit;\r\n  font-size: var(--acu-font-size-body, 12px);\r\n  line-height: 1.35;\r\n  text-align: left;\r\n  cursor: pointer;\r\n  user-select: none;\r\n  transition: background-color 0.15s ease, box-shadow 0.15s ease;\n}\n.acu-disclosure-group__header[data-v-621985bb]:hover {\r\n  background: var(--acu-hover-overlay);\n}\n.acu-disclosure-group__header[data-v-621985bb]:focus-visible {\r\n  outline: none;\r\n  box-shadow: inset 0 0 0 2px var(--acu-accent-glow);\n}\n.acu-disclosure-group__chevron[data-v-621985bb] {\r\n  flex: 0 0 10px;\r\n  width: 10px;\r\n  font-size: var(--acu-font-size-micro, 10px);\r\n  --acu-icon-color: var(--acu-text-3);\r\n  color: var(--acu-text-3);\r\n  transition: transform 0.15s ease;\n}\n.acu-disclosure-group__chevron--open[data-v-621985bb] {\r\n  transform: rotate(90deg);\n}\n.acu-disclosure-group__label[data-v-621985bb] {\r\n  flex: 1;\r\n  min-width: 0;\r\n  overflow: hidden;\r\n  text-overflow: ellipsis;\r\n  white-space: nowrap;\r\n  font-weight: 500;\r\n  color: var(--acu-text-2);\n}\n.acu-disclosure-group__meta[data-v-621985bb] {\r\n  flex-shrink: 0;\r\n  font-size: var(--acu-font-size-caption, 11px);\r\n  color: var(--acu-text-3);\r\n  font-variant-numeric: tabular-nums;\r\n  white-space: nowrap;\n}\n.acu-disclosure-group__body[data-v-621985bb] {\r\n  box-sizing: border-box;\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 6px;\r\n  border-top: 1px solid color-mix(in srgb, var(--acu-text-3) 18%, transparent);\r\n  padding: 8px;\r\n  opacity: 1;\r\n  transform: translateY(0);\r\n  overflow-x: hidden;\n}\r\n", "src/presentation-v2/components/_lib/AcuDisclosureGroup.vue#style-0-621985bb");
     var AcuDisclosureGroup_vue_vue_type_style_index_0_scoped_621985bb_lang = null;
 
-    const _hoisted_1$P = ["aria-expanded", "aria-controls"];
-    const _hoisted_2$I = [
+    const _hoisted_1$Q = ["aria-expanded", "aria-controls"];
+    const _hoisted_2$J = [
 	"id",
 	"aria-hidden",
 	"inert"
     ];
-    function _sfc_render$R(_ctx, _cache, $props, $setup, $data, $options) {
+    function _sfc_render$S(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createElementBlock(
 		"div",
 		{ class: normalizeClass(["acu-disclosure-group", [$props.rootClass, { "acu-disclosure-group--expanded": $props.expanded }]]) },
@@ -133669,7 +134694,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				2
 				/* CLASS */
 			)) : createCommentVNode("v-if", true)
-		], 10, _hoisted_1$P), createVNode(Transition, {
+		], 10, _hoisted_1$Q), createVNode(Transition, {
 			css: false,
 			onBeforeEnter: $setup.beforeEnter,
 			onEnter: $setup.enter,
@@ -133687,16 +134712,16 @@ Expected function or array of functions, received type ${typeof value}.`
 				style: normalizeStyle($setup.bodyStyle),
 				"aria-hidden": !$props.expanded ? "true" : undefined,
 				inert: !$props.expanded ? true : undefined
-			}, [renderSlot(_ctx.$slots, "default", {}, undefined, true)], 14, _hoisted_2$I)), [[vShow, $props.expanded]]) : createCommentVNode("v-if", true)]),
+			}, [renderSlot(_ctx.$slots, "default", {}, undefined, true)], 14, _hoisted_2$J)), [[vShow, $props.expanded]]) : createCommentVNode("v-if", true)]),
 			_: 3
 		})],
 		2
 		/* CLASS */
 	);
     }
-    var AcuDisclosureGroup = /*#__PURE__*/ _export_sfc(_sfc_main$R, [["render", _sfc_render$R], ["__scopeId", "data-v-621985bb"]]);
+    var AcuDisclosureGroup = /*#__PURE__*/ _export_sfc(_sfc_main$S, [["render", _sfc_render$S], ["__scopeId", "data-v-621985bb"]]);
 
-    var _sfc_main$Q = /*@__PURE__*/ defineComponent({
+    var _sfc_main$R = /*@__PURE__*/ defineComponent({
         ...{ inheritAttrs: false },
         __name: 'AcuToggle',
         props: {
@@ -133723,12 +134748,12 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-toggle[data-v-61c4c790] {\r\n  display: inline-flex; align-items: center; gap: var(--acu-space-2, 8px);\r\n  flex: 0 0 auto;\r\n  padding: 0; border: 0; background: transparent;\r\n  font: inherit; font-size: var(--acu-font-size-body, 12px); color: var(--acu-text-2);\r\n  cursor: pointer; user-select: none;\n}\n.acu-toggle--disabled[data-v-61c4c790] { opacity: 0.5; cursor: not-allowed;\n}\n.acu-toggle__track[data-v-61c4c790] {\r\n  position: relative; flex-shrink: 0;\r\n  width: var(--acu-toggle-width, 36px); height: var(--acu-toggle-height, 20px);\r\n  background: var(--acu-bg-2);\r\n  border: 0;\r\n  border-radius: var(--acu-toggle-radius, 10px);\r\n  transition: background 0.2s ease, box-shadow 0.2s ease;\n}\n.acu-toggle--on .acu-toggle__track[data-v-61c4c790] {\r\n  background: var(--acu-accent);\n}\n.acu-toggle__thumb[data-v-61c4c790] {\r\n  position: absolute; top: var(--acu-space-050, 2px); left: var(--acu-space-050, 2px);\r\n  width: var(--acu-toggle-thumb-size, 16px); height: var(--acu-toggle-thumb-size, 16px);\r\n  background: #fff;\r\n  border-radius: 50%;\r\n  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);\r\n  transition: transform 0.2s ease;\n}\n.acu-toggle--on .acu-toggle__thumb[data-v-61c4c790] {\r\n  transform: translateX(var(--acu-toggle-thumb-shift, 16px));\n}\n.acu-toggle__label[data-v-61c4c790] { white-space: nowrap;\n}\n.acu-toggle:hover:not(.acu-toggle--disabled) .acu-toggle__track[data-v-61c4c790] {\r\n  box-shadow: inset 0 0 0 1px var(--acu-border-2);\n}\n.acu-toggle:focus-visible .acu-toggle__track[data-v-61c4c790] {\r\n  box-shadow: 0 0 0 2px var(--acu-accent-glow);\n}\r\n", "src/presentation-v2/components/_lib/AcuToggle.vue#style-0-61c4c790");
     var AcuToggle_vue_vue_type_style_index_0_scoped_61c4c790_lang = null;
 
-    const _hoisted_1$O = ["aria-checked", "disabled"];
-    const _hoisted_2$H = {
+    const _hoisted_1$P = ["aria-checked", "disabled"];
+    const _hoisted_2$I = {
 	key: 0,
 	class: "acu-toggle__label"
     };
-    function _sfc_render$Q(_ctx, _cache, $props, $setup, $data, $options) {
+    function _sfc_render$R(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createElementBlock("button", mergeProps({
 		type: "button",
 		class: ["acu-toggle", {
@@ -133749,15 +134774,15 @@ Expected function or array of functions, received type ${typeof value}.`
 		/* CACHED */
 	)), $props.label ? (openBlock(), createElementBlock(
 		"span",
-		_hoisted_2$H,
+		_hoisted_2$I,
 		toDisplayString($props.label),
 		1
 		/* TEXT */
-	)) : renderSlot(_ctx.$slots, "default", { key: 1 }, undefined, true)], 16, _hoisted_1$O);
+	)) : renderSlot(_ctx.$slots, "default", { key: 1 }, undefined, true)], 16, _hoisted_1$P);
     }
-    var AcuToggle = /*#__PURE__*/ _export_sfc(_sfc_main$Q, [["render", _sfc_render$Q], ["__scopeId", "data-v-61c4c790"]]);
+    var AcuToggle = /*#__PURE__*/ _export_sfc(_sfc_main$R, [["render", _sfc_render$R], ["__scopeId", "data-v-61c4c790"]]);
 
-    var _sfc_main$P = /*@__PURE__*/ defineComponent({
+    var _sfc_main$Q = /*@__PURE__*/ defineComponent({
         __name: 'FormFillUpdateSettingsPanel',
         props: {
             showAdvanced: { type: Boolean, default: true }
@@ -133842,15 +134867,15 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-form-fill-update-settings-panel__settings-groups[data-v-eaa556c7] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 14px;\n}\n.acu-form-fill-update-settings-panel__setting-group[data-v-eaa556c7] {\r\n  min-width: 0;\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 10px;\n}\n.acu-form-fill-update-settings-panel__setting-group\r\n  + .acu-form-fill-update-settings-panel__setting-group[data-v-eaa556c7] {\r\n  padding-top: 14px;\r\n  border-top: 1px solid var(--acu-border-2);\n}\n.acu-form-fill-update-settings-panel__advanced[data-v-eaa556c7] {\r\n  border: 0;\r\n  background: transparent;\n}\n.acu-form-fill-update-settings-panel__number-grid[data-v-eaa556c7] {\r\n  display: grid;\r\n  grid-template-columns: repeat(2, minmax(0, 1fr));\r\n  gap: 10px;\n}\n@media (max-width: 560px) {\n.acu-form-fill-update-settings-panel__number-grid[data-v-eaa556c7] {\r\n    grid-template-columns: 1fr;\n}\n}\r\n", "src/presentation-v2/components/FormFillUpdateSettingsPanel.vue#style-0-eaa556c7");
     var FormFillUpdateSettingsPanel_vue_vue_type_style_index_0_scoped_eaa556c7_lang = null;
 
-    const _hoisted_1$N = { class: "acu-form-fill-update-settings-panel__settings-groups" };
-    const _hoisted_2$G = { class: "acu-form-fill-update-settings-panel__setting-group" };
-    const _hoisted_3$A = { class: "acu-form-fill-update-settings-panel__number-grid" };
-    function _sfc_render$P(_ctx, _cache, $props, $setup, $data, $options) {
+    const _hoisted_1$O = { class: "acu-form-fill-update-settings-panel__settings-groups" };
+    const _hoisted_2$H = { class: "acu-form-fill-update-settings-panel__setting-group" };
+    const _hoisted_3$B = { class: "acu-form-fill-update-settings-panel__number-grid" };
+    function _sfc_render$Q(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createBlock($setup["AcuPanel"], {
 		title: $setup.formFillCopy.panels.update.title,
 		description: $setup.formFillCopy.panels.update.description
 	}, {
-		default: withCtx(() => [createBaseVNode("div", _hoisted_1$N, [createBaseVNode("section", _hoisted_2$G, [
+		default: withCtx(() => [createBaseVNode("div", _hoisted_1$O, [createBaseVNode("section", _hoisted_2$H, [
 			createVNode($setup["AcuFormRow"], {
 				label: "填表 API 预设",
 				hint: "默认使用当前 API，选择后仅影响填表功能。"
@@ -133899,7 +134924,7 @@ Expected function or array of functions, received type ${typeof value}.`
 			"body-mode": "if",
 			onToggle: _cache[1] || (_cache[1] = ($event) => $setup.advancedExpanded = !$setup.advancedExpanded)
 		}, {
-			default: withCtx(() => [createBaseVNode("div", _hoisted_3$A, [(openBlock(true), createElementBlock(
+			default: withCtx(() => [createBaseVNode("div", _hoisted_3$B, [(openBlock(true), createElementBlock(
 				Fragment,
 				null,
 				renderList($setup.advancedFields, (field) => {
@@ -133931,7 +134956,7 @@ Expected function or array of functions, received type ${typeof value}.`
 		_: 1
 	}, 8, ["title", "description"]);
     }
-    var FormFillUpdateSettingsPanel = /*#__PURE__*/ _export_sfc(_sfc_main$P, [["render", _sfc_render$P], ["__scopeId", "data-v-eaa556c7"]]);
+    var FormFillUpdateSettingsPanel = /*#__PURE__*/ _export_sfc(_sfc_main$Q, [["render", _sfc_render$Q], ["__scopeId", "data-v-eaa556c7"]]);
 
     /**
      * persistence — 新 UI 自己的 localStorage 持久化层（D14 / P0-4）
@@ -134188,6 +135213,7 @@ Expected function or array of functions, received type ${typeof value}.`
                         await deleteAllGeneratedEntries_ACU$1();
                         await invalidateTableSnapshotEpoch_ACU();
                     }
+                    await invalidateExternalWorldbookCacheEpoch_ACU();
                     refreshStats();
                     if (initRes.initialized) {
                         toast.success(`已启用动态上下文窗口，并按当前 ${initRes.totalAiRounds} 轮历史自动重算窗口：省略前 ${initRes.promptStartIndex} 层，活跃 ${initRes.activeAiRoundsAfter} 轮 AI（不影响界面显示）。`);
@@ -134325,8 +135351,11 @@ Expected function or array of functions, received type ${typeof value}.`
         async function shrinkNow() {
             try {
                 const res = await shrinkDynamicContextWindowNow_ACU();
-                if (isTableSnapshotCacheModeActive_ACU() && res.hiddenCount > 0) {
-                    await invalidateTableSnapshotEpoch_ACU();
+                if (res.hiddenCount > 0) {
+                    if (isTableSnapshotCacheModeActive_ACU()) {
+                        await invalidateTableSnapshotEpoch_ACU();
+                    }
+                    await invalidateExternalWorldbookCacheEpoch_ACU();
                 }
                 refreshStats();
                 if (res.hiddenCount > 0) {
@@ -134345,8 +135374,11 @@ Expected function or array of functions, received type ${typeof value}.`
         async function recalculateWindow() {
             try {
                 const res = await recalculateDynamicContextWindowAnchor_ACU();
-                if (isTableSnapshotCacheModeActive_ACU() && res.changed) {
-                    await invalidateTableSnapshotEpoch_ACU();
+                if (res.changed) {
+                    if (isTableSnapshotCacheModeActive_ACU()) {
+                        await invalidateTableSnapshotEpoch_ACU();
+                    }
+                    await invalidateExternalWorldbookCacheEpoch_ACU();
                 }
                 refreshStats();
                 if (res.changed) {
@@ -134365,8 +135397,11 @@ Expected function or array of functions, received type ${typeof value}.`
         async function restoreAll() {
             try {
                 const res = await restoreAllHiddenFloors_ACU();
-                if (isTableSnapshotCacheModeActive_ACU() && res.restoredCount > 0) {
-                    await invalidateTableSnapshotEpoch_ACU();
+                if (res.restoredCount > 0) {
+                    if (isTableSnapshotCacheModeActive_ACU()) {
+                        await invalidateTableSnapshotEpoch_ACU();
+                    }
+                    await invalidateExternalWorldbookCacheEpoch_ACU();
                 }
                 refreshStats();
                 if (res.restoredCount > 0) {
@@ -135279,7 +136314,7 @@ Expected function or array of functions, received type ${typeof value}.`
         },
     };
 
-    var _sfc_main$O = /*@__PURE__*/ defineComponent({
+    var _sfc_main$P = /*@__PURE__*/ defineComponent({
         __name: 'AcuText',
         props: {
             as: { default: 'p' },
@@ -135298,16 +136333,16 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-text[data-v-7abe2621] {\r\n  margin: 0;\r\n  min-width: 0;\n}\n.acu-text--caption[data-v-7abe2621] {\r\n  font-size: var(--acu-font-size-caption, 11px);\r\n  line-height: var(--acu-line-height-caption, 1.5);\r\n  color: var(--acu-text-3);\n}\n.acu-text--meta[data-v-7abe2621] {\r\n  font-size: var(--acu-font-size-body, 12px);\r\n  line-height: var(--acu-line-height-body, 1.45);\r\n  color: var(--acu-text-3);\n}\n.acu-text--hint[data-v-7abe2621] {\r\n  font-size: var(--acu-font-size-body, 12px);\r\n  line-height: var(--acu-line-height-readable, 1.55);\r\n  color: var(--acu-text-3);\n}\n.acu-text--status-line[data-v-7abe2621] {\r\n  display: flex;\r\n  align-items: center;\r\n  gap: 8px;\r\n  flex-wrap: wrap;\r\n  min-height: 22px;\r\n  font-size: var(--acu-font-size-body, 12px);\r\n  line-height: var(--acu-line-height-body, 1.45);\r\n  color: var(--acu-text-3);\n}\n.acu-text--empty[data-v-7abe2621] {\r\n  font-size: var(--acu-font-size-body-lg, 13px);\r\n  line-height: var(--acu-line-height-readable, 1.55);\r\n  color: var(--acu-text-3);\r\n  text-align: center;\n}\n.acu-text--error[data-v-7abe2621] {\r\n  font-size: var(--acu-font-size-body, 12px);\r\n  line-height: var(--acu-line-height-body, 1.45);\r\n  color: var(--acu-danger);\n}\n.acu-text--section-label[data-v-7abe2621] {\r\n  font-size: var(--acu-font-size-section-title, 12px);\r\n  line-height: var(--acu-line-height-body, 1.45);\r\n  font-weight: 600;\r\n  color: var(--acu-text-2);\n}\n.acu-text--list-title[data-v-7abe2621] {\r\n  font-size: var(--acu-font-size-list-title, 13px);\r\n  line-height: var(--acu-line-height-body, 1.45);\r\n  font-weight: 500;\r\n  color: var(--acu-text-1);\n}\n[data-v-7abe2621] .acu-text__value {\r\n  color: var(--acu-text-1);\r\n  font-weight: 500;\n}\r\n", "src/presentation-v2/components/_lib/AcuText.vue#style-0-7abe2621");
     var AcuText_vue_vue_type_style_index_0_scoped_7abe2621_lang = null;
 
-    function _sfc_render$O(_ctx, _cache, $props, $setup, $data, $options) {
+    function _sfc_render$P(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createBlock(resolveDynamicComponent($props.as), { class: normalizeClass(["acu-text", $setup.variantClass]) }, {
 		default: withCtx(() => [renderSlot(_ctx.$slots, "default", {}, undefined, true)]),
 		_: 3
 	}, 8, ["class"]);
     }
-    var AcuText = /*#__PURE__*/ _export_sfc(_sfc_main$O, [["render", _sfc_render$O], ["__scopeId", "data-v-7abe2621"]]);
+    var AcuText = /*#__PURE__*/ _export_sfc(_sfc_main$P, [["render", _sfc_render$P], ["__scopeId", "data-v-7abe2621"]]);
 
     const DRAWER_LEAVE_MS = 150;
-    var _sfc_main$N = /*@__PURE__*/ defineComponent({
+    var _sfc_main$O = /*@__PURE__*/ defineComponent({
         __name: 'AcuDrawer',
         props: {
             isOpen: { type: Boolean },
@@ -135394,10 +136429,10 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-v2-drawer-layer[data-v-882382df] {\r\n  position: fixed; top: 0; right: 0; bottom: 0; left: 0; inset: 0; z-index: 9200;\r\n  width: 100%; width: 100vw; width: 100dvw;\r\n  height: 100%; height: 100vh; height: 100dvh;\r\n  display: flex; justify-content: flex-end;\r\n  padding: var(--acu-safe-top, 0px) var(--acu-safe-right, 0px) var(--acu-safe-bottom, 0px) var(--acu-safe-left, 0px);\r\n  background: rgba(0, 0, 0, 0.38);\r\n  overflow: hidden;\r\n  animation: acu-drawer-layer-in-882382df 0.18s ease-out both;\n}\n.acu-v2-drawer-layer.is-closing[data-v-882382df] {\r\n  pointer-events: none;\r\n  animation: acu-drawer-layer-out-882382df 0.15s ease-in both;\n}\n.acu-v2-drawer[data-v-882382df] {\r\n  max-width: 100%;\r\n  height: 100%; max-height: 100%;\r\n  display: flex; flex-direction: column;\r\n  background: var(--acu-bg-1);\r\n  border-left: 0;\r\n  box-shadow: var(--acu-shadow);\r\n  min-width: 0; min-height: 0;\r\n  overflow: hidden;\r\n  animation: acu-drawer-panel-in-882382df 0.18s ease-out both;\n}\n.acu-v2-drawer-layer.is-closing .acu-v2-drawer[data-v-882382df] {\r\n  animation: acu-drawer-panel-out-882382df 0.15s ease-in both;\n}\n@supports (max-height: 100dvh) {\n.acu-v2-drawer[data-v-882382df] { max-height: 100%;\n}\n}\n.acu-v2-drawer__header[data-v-882382df] {\r\n  flex: 0 0 auto;\r\n  display: flex; align-items: center; justify-content: space-between;\r\n  min-width: 0;\r\n  gap: var(--acu-panel-gap, 12px); padding: var(--acu-page-gap, 14px) var(--acu-panel-padding, 16px);\r\n  border-bottom: 0;\n}\n.acu-v2-drawer__header-left[data-v-882382df] { display: flex; align-items: center; gap: var(--acu-space-250, 10px); min-width: 0;\n}\n.acu-v2-drawer__header h3[data-v-882382df] { margin: 0; min-width: 0; font-size: var(--acu-font-size-panel-title, 15px); overflow-wrap: anywhere;\n}\n.acu-v2-drawer__body[data-v-882382df] {\r\n  flex: 1; min-height: 0;\r\n  min-width: 0; overflow-y: auto; overflow-x: hidden; padding: var(--acu-panel-padding, 16px);\r\n  display: flex; flex-direction: column; gap: var(--acu-page-gap, 14px);\n}\n@keyframes acu-drawer-layer-in-882382df {\nfrom { opacity: 0;\n}\nto { opacity: 1;\n}\n}\n@keyframes acu-drawer-panel-in-882382df {\nfrom { transform: translateX(100%);\n}\nto { transform: translateX(0);\n}\n}\n@keyframes acu-drawer-layer-out-882382df {\nfrom { opacity: 1;\n}\nto { opacity: 0;\n}\n}\n@keyframes acu-drawer-panel-out-882382df {\nfrom { transform: translateX(0);\n}\nto { transform: translateX(100%);\n}\n}\n@media (max-width: 860px) {\n.acu-v2-drawer[data-v-882382df] { width: 100vw !important; max-width: 100vw; border-left: 0;\n}\n}\r\n", "src/presentation-v2/components/_lib/AcuDrawer.vue#style-0-882382df");
     var AcuDrawer_vue_vue_type_style_index_0_scoped_882382df_lang = null;
 
-    const _hoisted_1$M = { class: "acu-v2-drawer__header" };
-    const _hoisted_2$F = { class: "acu-v2-drawer__header-left" };
-    const _hoisted_3$z = { class: "acu-v2-drawer__body" };
-    function _sfc_render$N(_ctx, _cache, $props, $setup, $data, $options) {
+    const _hoisted_1$N = { class: "acu-v2-drawer__header" };
+    const _hoisted_2$G = { class: "acu-v2-drawer__header-left" };
+    const _hoisted_3$A = { class: "acu-v2-drawer__body" };
+    function _sfc_render$O(_ctx, _cache, $props, $setup, $data, $options) {
 	return $setup.isRendered ? (openBlock(), createElementBlock(
 		"div",
 		{
@@ -135416,7 +136451,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				role: "dialog",
 				onClick: _cache[0] || (_cache[0] = withModifiers(() => {}, ["stop"]))
 			},
-			[createBaseVNode("header", _hoisted_1$M, [createBaseVNode("div", _hoisted_2$F, [$props.showBack ? (openBlock(), createBlock($setup["AcuIconButton"], {
+			[createBaseVNode("header", _hoisted_1$N, [createBaseVNode("div", _hoisted_2$G, [$props.showBack ? (openBlock(), createBlock($setup["AcuIconButton"], {
 				key: 0,
 				icon: "fa-solid fa-arrow-left",
 				title: "返回",
@@ -135432,7 +136467,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				"aria-label": "关闭",
 				title: "关闭",
 				onClick: $setup.requestClose
-			})]), createBaseVNode("div", _hoisted_3$z, [renderSlot(_ctx.$slots, "default", {}, undefined, true)])],
+			})]), createBaseVNode("div", _hoisted_3$A, [renderSlot(_ctx.$slots, "default", {}, undefined, true)])],
 			4
 			/* STYLE */
 		)],
@@ -135440,9 +136475,9 @@ Expected function or array of functions, received type ${typeof value}.`
 		/* CLASS, NEED_HYDRATION */
 	)) : createCommentVNode("v-if", true);
     }
-    var AcuDrawer = /*#__PURE__*/ _export_sfc(_sfc_main$N, [["render", _sfc_render$N], ["__scopeId", "data-v-882382df"]]);
+    var AcuDrawer = /*#__PURE__*/ _export_sfc(_sfc_main$O, [["render", _sfc_render$O], ["__scopeId", "data-v-882382df"]]);
 
-    var _sfc_main$M = /*@__PURE__*/ defineComponent({
+    var _sfc_main$N = /*@__PURE__*/ defineComponent({
         __name: 'AcuRulePairList',
         props: {
             modelValue: {},
@@ -135493,20 +136528,20 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-rule-pair-list--standalone[data-v-c9426b22] {\r\n  display: flex; flex-direction: column; gap: 6px;\n}\n.acu-rule-pair-list__body[data-v-c9426b22] {\r\n  display: flex; flex-direction: column; gap: 6px;\n}\n.acu-rule-pair-list--standalone .acu-rule-pair-list__body[data-v-c9426b22] {\r\n  /* 老接口：未提供 label 时直接展示，无外层 padding */\r\n  border-top: 0;\r\n  padding: 0;\n}\n.acu-rule-pair-list__row[data-v-c9426b22] {\r\n  display: flex; align-items: center; gap: 6px;\n}\n.acu-rule-pair-list__field[data-v-c9426b22] { flex: 1; min-width: 0;\n}\n.acu-rule-pair-list__sep[data-v-c9426b22] {\r\n  flex-shrink: 0; font-size: var(--acu-font-size-caption, 11px); color: var(--acu-text-3);\n}\n.acu-rule-pair-list__empty[data-v-c9426b22] {\r\n  padding: 8px; text-align: center;\r\n  color: var(--acu-text-3); font-size: var(--acu-font-size-caption, 11px);\n}\n.acu-rule-pair-list__add[data-v-c9426b22] {\r\n  align-self: flex-start;\n}\r\n", "src/presentation-v2/components/_lib/AcuRulePairList.vue#style-0-c9426b22");
     var AcuRulePairList_vue_vue_type_style_index_0_scoped_c9426b22_lang = null;
 
-    const _hoisted_1$L = {
+    const _hoisted_1$M = {
 	key: 0,
 	class: "acu-rule-pair-list__empty"
     };
-    const _hoisted_2$E = {
+    const _hoisted_2$F = {
 	key: 1,
 	class: "acu-rule-pair-list acu-rule-pair-list--standalone"
     };
-    const _hoisted_3$y = { class: "acu-rule-pair-list__body" };
-    const _hoisted_4$v = {
+    const _hoisted_3$z = { class: "acu-rule-pair-list__body" };
+    const _hoisted_4$w = {
 	key: 0,
 	class: "acu-rule-pair-list__empty"
     };
-    function _sfc_render$M(_ctx, _cache, $props, $setup, $data, $options) {
+    function _sfc_render$N(_ctx, _cache, $props, $setup, $data, $options) {
 	return $props.label ? (openBlock(), createBlock($setup["AcuDisclosureGroup"], {
 		key: 0,
 		"root-class": "acu-rule-pair-list",
@@ -135572,7 +136607,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				128
 				/* KEYED_FRAGMENT */
 			)),
-			!$props.modelValue.length ? (openBlock(), createElementBlock("div", _hoisted_1$L, " 暂无规则，点击下方按钮添加。 ")) : createCommentVNode("v-if", true),
+			!$props.modelValue.length ? (openBlock(), createElementBlock("div", _hoisted_1$M, " 暂无规则，点击下方按钮添加。 ")) : createCommentVNode("v-if", true),
 			createVNode($setup["AcuButton"], {
 				size: "sm",
 				class: "acu-rule-pair-list__add",
@@ -135597,7 +136632,7 @@ Expected function or array of functions, received type ${typeof value}.`
 		"label",
 		"meta",
 		"expanded"
-	])) : (openBlock(), createElementBlock("div", _hoisted_2$E, [createBaseVNode("div", _hoisted_3$y, [
+	])) : (openBlock(), createElementBlock("div", _hoisted_2$F, [createBaseVNode("div", _hoisted_3$z, [
 		(openBlock(true), createElementBlock(
 			Fragment,
 			null,
@@ -135647,7 +136682,7 @@ Expected function or array of functions, received type ${typeof value}.`
 			128
 			/* KEYED_FRAGMENT */
 		)),
-		!$props.modelValue.length ? (openBlock(), createElementBlock("div", _hoisted_4$v, " 暂无规则，点击下方按钮添加。 ")) : createCommentVNode("v-if", true),
+		!$props.modelValue.length ? (openBlock(), createElementBlock("div", _hoisted_4$w, " 暂无规则，点击下方按钮添加。 ")) : createCommentVNode("v-if", true),
 		createVNode($setup["AcuButton"], {
 			size: "sm",
 			class: "acu-rule-pair-list__add",
@@ -135668,9 +136703,9 @@ Expected function or array of functions, received type ${typeof value}.`
 		})
 	])]));
     }
-    var AcuRulePairList = /*#__PURE__*/ _export_sfc(_sfc_main$M, [["render", _sfc_render$M], ["__scopeId", "data-v-c9426b22"]]);
+    var AcuRulePairList = /*#__PURE__*/ _export_sfc(_sfc_main$N, [["render", _sfc_render$N], ["__scopeId", "data-v-c9426b22"]]);
 
-    var _sfc_main$L = /*@__PURE__*/ defineComponent({
+    var _sfc_main$M = /*@__PURE__*/ defineComponent({
         __name: 'PlotMatchReplaceFields',
         props: {
             rateMain: {},
@@ -135696,11 +136731,11 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-v2-plot-match-fields[data-v-456055ec] {\r\n  margin: 0;\r\n  padding: 0 0 14px;\r\n  border: 0;\r\n  border-bottom: 1px solid\r\n    color-mix(in srgb, var(--acu-text-3) 16%, transparent);\r\n  border-radius: 0;\r\n  background: transparent;\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 10px;\r\n  min-width: 0;\n}\n.acu-v2-plot-match-fields legend[data-v-456055ec] {\r\n  padding: 0;\r\n  color: var(--acu-text-2);\r\n  font-size: var(--acu-font-size-section-title, 12px);\r\n  font-weight: 600;\n}\n.acu-v2-plot-match-fields__grid[data-v-456055ec] {\r\n  display: grid;\r\n  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));\r\n  gap: 10px;\n}\n.acu-v2-plot-match-fields__toggle-row[data-v-456055ec] {\r\n  margin-top: 4px;\n}\r\n", "src/presentation-v2/components/PlotMatchReplaceFields.vue#style-0-456055ec");
     var PlotMatchReplaceFields_vue_vue_type_style_index_0_scoped_456055ec_lang = null;
 
-    const _hoisted_1$K = { class: "acu-v2-plot-match-fields" };
-    const _hoisted_2$D = { class: "acu-v2-plot-match-fields__grid" };
-    const _hoisted_3$x = { class: "acu-v2-plot-match-fields__toggle-row" };
-    function _sfc_render$L(_ctx, _cache, $props, $setup, $data, $options) {
-	return openBlock(), createElementBlock("fieldset", _hoisted_1$K, [
+    const _hoisted_1$L = { class: "acu-v2-plot-match-fields" };
+    const _hoisted_2$E = { class: "acu-v2-plot-match-fields__grid" };
+    const _hoisted_3$y = { class: "acu-v2-plot-match-fields__toggle-row" };
+    function _sfc_render$M(_ctx, _cache, $props, $setup, $data, $options) {
+	return openBlock(), createElementBlock("fieldset", _hoisted_1$L, [
 		_cache[7] || (_cache[7] = createBaseVNode(
 			"legend",
 			null,
@@ -135719,7 +136754,7 @@ Expected function or array of functions, received type ${typeof value}.`
 			)])]),
 			_: 1
 		}),
-		createBaseVNode("div", _hoisted_2$D, [
+		createBaseVNode("div", _hoisted_2$E, [
 			createVNode($setup["AcuFormRow"], { label: "sulv1" }, {
 				default: withCtx(() => [createVNode($setup["AcuInput"], {
 					type: "number",
@@ -135767,7 +136802,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				_: 1
 			})
 		]),
-		createBaseVNode("div", _hoisted_3$x, [createVNode($setup["AcuFormRow"], {
+		createBaseVNode("div", _hoisted_3$y, [createVNode($setup["AcuFormRow"], {
 			label: "纪要不足时本地直出",
 			hint: "开启后，当大纲/纪要条数 ≤ zhaohui + 固定排除数 时跳过 AI 推进请求，直接提取排除最新 N 条后的全部候选编码注入最终提示词，降低延迟并节省 Token。"
 		}, {
@@ -135779,7 +136814,7 @@ Expected function or array of functions, received type ${typeof value}.`
 		})])
 	]);
     }
-    var PlotMatchReplaceFields = /*#__PURE__*/ _export_sfc(_sfc_main$L, [["render", _sfc_render$L], ["__scopeId", "data-v-456055ec"]]);
+    var PlotMatchReplaceFields = /*#__PURE__*/ _export_sfc(_sfc_main$M, [["render", _sfc_render$M], ["__scopeId", "data-v-456055ec"]]);
 
     const DEFAULT_ROLE_OPTIONS = [
         { value: 'SYSTEM', label: 'SYSTEM' },
@@ -135791,7 +136826,7 @@ Expected function or array of functions, received type ${typeof value}.`
         { value: 'A', label: '主插槽 A' },
         { value: 'B', label: '主插槽 B' },
     ];
-    var _sfc_main$K = /*@__PURE__*/ defineComponent({
+    var _sfc_main$L = /*@__PURE__*/ defineComponent({
         __name: 'AcuPromptSegments',
         props: {
             segments: {},
@@ -135819,20 +136854,20 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-prompt-segs[data-v-573cb4fb] { display: flex; flex-direction: column; gap: 10px; min-width: 0; max-width: 100%;\n}\n.acu-prompt-segs__add[data-v-573cb4fb] { display: flex; justify-content: center; min-width: 0; max-width: 100%;\n}\n.acu-prompt-segs__add-btn[data-v-573cb4fb] { max-width: 100%; white-space: normal;\n}\n.acu-prompt-segs__list[data-v-573cb4fb] {\r\n  list-style: none; margin: 0; padding: 0;\r\n  display: flex; flex-direction: column; gap: 10px; min-width: 0; max-width: 100%;\n}\n.acu-prompt-segs__item[data-v-573cb4fb] {\r\n  border: 0; border-bottom: 1px solid color-mix(in srgb, var(--acu-text-3) 16%, transparent);\r\n  border-radius: 0;\r\n  background: transparent; padding: 0 0 12px;\r\n  display: flex; flex-direction: column; gap: 8px;\r\n  min-width: 0; max-width: 100%;\n}\n.acu-prompt-segs__item[data-v-573cb4fb]:last-child {\r\n  padding-bottom: 0;\r\n  border-bottom: 0;\n}\n.acu-prompt-segs__item-head[data-v-573cb4fb] {\r\n  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; max-width: 100%;\n}\n.acu-prompt-segs__index[data-v-573cb4fb] {\r\n  font-size: var(--acu-font-size-caption, 11px); color: var(--acu-text-3);\r\n  min-width: 26px;\r\n  font-family: var(--acu-font-mono);\n}\n.acu-prompt-segs__role[data-v-573cb4fb] { flex: 1 1 110px; min-width: 0; max-width: 180px;\n}\n.acu-prompt-segs__slot[data-v-573cb4fb] { flex: 1 1 120px; min-width: 0; max-width: 200px;\n}\n.acu-prompt-segs__actions[data-v-573cb4fb] {\r\n  margin-left: auto;\r\n  display: flex;\r\n  align-items: center;\r\n  gap: 6px;\r\n  flex-wrap: wrap;\r\n  min-width: 0;\n}\n.acu-prompt-segs[data-v-573cb4fb] .acu-textarea,\r\n.acu-prompt-segs[data-v-573cb4fb] textarea {\r\n  width: 100%;\r\n  min-width: 0;\r\n  max-width: 100%;\r\n  box-sizing: border-box;\n}\n.acu-prompt-segs__empty[data-v-573cb4fb] {\r\n  padding: 10px 0; text-align: center;\r\n  color: var(--acu-text-3); font-size: var(--acu-font-size-body, 12px);\r\n  border-top: 1px solid color-mix(in srgb, var(--acu-text-3) 14%, transparent);\r\n  border-bottom: 1px solid color-mix(in srgb, var(--acu-text-3) 14%, transparent);\r\n  overflow-wrap: anywhere;\n}\n@media (max-width: 480px) {\n.acu-prompt-segs__item-head[data-v-573cb4fb] { align-items: stretch;\n}\n.acu-prompt-segs__index[data-v-573cb4fb] { flex: 0 0 100%;\n}\n.acu-prompt-segs__role[data-v-573cb4fb],\r\n  .acu-prompt-segs__slot[data-v-573cb4fb] { flex-basis: 100%; max-width: 100%;\n}\n.acu-prompt-segs__actions[data-v-573cb4fb] { width: 100%; margin-left: 0; justify-content: flex-end;\n}\n}\r\n", "src/presentation-v2/components/_lib/AcuPromptSegments.vue#style-0-573cb4fb");
     var AcuPromptSegments_vue_vue_type_style_index_0_scoped_573cb4fb_lang = null;
 
-    const _hoisted_1$J = { class: "acu-prompt-segs" };
-    const _hoisted_2$C = { class: "acu-prompt-segs__add" };
-    const _hoisted_3$w = { class: "acu-prompt-segs__list" };
-    const _hoisted_4$u = { class: "acu-prompt-segs__item-head" };
-    const _hoisted_5$o = { class: "acu-prompt-segs__index" };
-    const _hoisted_6$n = { class: "acu-prompt-segs__actions" };
-    const _hoisted_7$k = {
+    const _hoisted_1$K = { class: "acu-prompt-segs" };
+    const _hoisted_2$D = { class: "acu-prompt-segs__add" };
+    const _hoisted_3$x = { class: "acu-prompt-segs__list" };
+    const _hoisted_4$v = { class: "acu-prompt-segs__item-head" };
+    const _hoisted_5$p = { class: "acu-prompt-segs__index" };
+    const _hoisted_6$o = { class: "acu-prompt-segs__actions" };
+    const _hoisted_7$l = {
 	key: 0,
 	class: "acu-prompt-segs__empty"
     };
-    const _hoisted_8$j = { class: "acu-prompt-segs__add" };
-    function _sfc_render$K(_ctx, _cache, $props, $setup, $data, $options) {
-	return openBlock(), createElementBlock("div", _hoisted_1$J, [
-		createBaseVNode("div", _hoisted_2$C, [createVNode($setup["AcuButton"], {
+    const _hoisted_8$k = { class: "acu-prompt-segs__add" };
+    function _sfc_render$L(_ctx, _cache, $props, $setup, $data, $options) {
+	return openBlock(), createElementBlock("div", _hoisted_1$K, [
+		createBaseVNode("div", _hoisted_2$D, [createVNode($setup["AcuButton"], {
 			size: "sm",
 			class: "acu-prompt-segs__add-btn",
 			onClick: _cache[0] || (_cache[0] = ($event) => _ctx.$emit("add", "top"))
@@ -135850,17 +136885,17 @@ Expected function or array of functions, received type ${typeof value}.`
 			)])]),
 			_: 1
 		})]),
-		createBaseVNode("ol", _hoisted_3$w, [(openBlock(true), createElementBlock(
+		createBaseVNode("ol", _hoisted_3$x, [(openBlock(true), createElementBlock(
 			Fragment,
 			null,
 			renderList($props.segments, (seg, index) => {
 				return openBlock(), createElementBlock("li", {
 					key: index,
 					class: "acu-prompt-segs__item"
-				}, [createBaseVNode("header", _hoisted_4$u, [
+				}, [createBaseVNode("header", _hoisted_4$v, [
 					createBaseVNode(
 						"span",
-						_hoisted_5$o,
+						_hoisted_5$p,
 						"#" + toDisplayString(index + 1),
 						1
 						/* TEXT */
@@ -135889,7 +136924,7 @@ Expected function or array of functions, received type ${typeof value}.`
 						"model-value",
 						"onUpdate:modelValue"
 					])) : createCommentVNode("v-if", true),
-					createBaseVNode("div", _hoisted_6$n, [$props.allowMove ? (openBlock(), createElementBlock(
+					createBaseVNode("div", _hoisted_6$o, [$props.allowMove ? (openBlock(), createElementBlock(
 						Fragment,
 						{ key: 0 },
 						[createVNode($setup["AcuIconButton"], {
@@ -135942,12 +136977,12 @@ Expected function or array of functions, received type ${typeof value}.`
 			/* KEYED_FRAGMENT */
 		)), !$props.segments.length ? (openBlock(), createElementBlock(
 			"li",
-			_hoisted_7$k,
+			_hoisted_7$l,
 			toDisplayString($props.emptyText),
 			1
 			/* TEXT */
 		)) : createCommentVNode("v-if", true)]),
-		createBaseVNode("div", _hoisted_8$j, [createVNode($setup["AcuButton"], {
+		createBaseVNode("div", _hoisted_8$k, [createVNode($setup["AcuButton"], {
 			size: "sm",
 			class: "acu-prompt-segs__add-btn",
 			onClick: _cache[1] || (_cache[1] = ($event) => _ctx.$emit("add", "bottom"))
@@ -135967,9 +137002,9 @@ Expected function or array of functions, received type ${typeof value}.`
 		})])
 	]);
     }
-    var AcuPromptSegments = /*#__PURE__*/ _export_sfc(_sfc_main$K, [["render", _sfc_render$K], ["__scopeId", "data-v-573cb4fb"]]);
+    var AcuPromptSegments = /*#__PURE__*/ _export_sfc(_sfc_main$L, [["render", _sfc_render$L], ["__scopeId", "data-v-573cb4fb"]]);
 
-    var _sfc_main$J = /*@__PURE__*/ defineComponent({
+    var _sfc_main$K = /*@__PURE__*/ defineComponent({
         __name: 'PlotPromptSegments',
         props: {
             segments: {}
@@ -135983,7 +137018,7 @@ Expected function or array of functions, received type ${typeof value}.`
         }
     });
 
-    function _sfc_render$J(_ctx, _cache, $props, $setup, $data, $options) {
+    function _sfc_render$K(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createBlock($setup["AcuPromptSegments"], {
 		segments: $props.segments,
 		"show-slot": true,
@@ -135996,9 +137031,9 @@ Expected function or array of functions, received type ${typeof value}.`
 		onUpdate: _cache[3] || (_cache[3] = (i, p) => _ctx.$emit("update", i, p))
 	}, null, 8, ["segments"]);
     }
-    var PlotPromptSegments = /*#__PURE__*/ _export_sfc(_sfc_main$J, [["render", _sfc_render$J]]);
+    var PlotPromptSegments = /*#__PURE__*/ _export_sfc(_sfc_main$K, [["render", _sfc_render$K]]);
 
-    var _sfc_main$I = /*@__PURE__*/ defineComponent({
+    var _sfc_main$J = /*@__PURE__*/ defineComponent({
         __name: 'PlotTaskEditor',
         props: {
             task: {},
@@ -136063,27 +137098,27 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-v2-plot-task-editor[data-v-7b343fef] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 12px;\r\n  min-width: 0;\n}\n.acu-v2-plot-task-editor__section[data-v-7b343fef] {\r\n  margin: 0;\r\n  padding: 0 0 14px;\r\n  border: 0;\r\n  border-bottom: 1px solid\r\n    color-mix(in srgb, var(--acu-text-3) 16%, transparent);\r\n  border-radius: 0;\r\n  background: transparent;\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 10px;\r\n  min-width: 0;\n}\n.acu-v2-plot-task-editor__section[data-v-7b343fef]:last-of-type {\r\n  padding-bottom: 0;\r\n  border-bottom: 0;\n}\n.acu-v2-plot-task-editor__section legend[data-v-7b343fef] {\r\n  padding: 0;\r\n  font-size: var(--acu-font-size-section-title, 12px);\r\n  font-weight: 600;\r\n  color: var(--acu-text-2);\n}\n.acu-v2-plot-task-editor__grid[data-v-7b343fef] {\r\n  display: grid;\r\n  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));\r\n  gap: 10px;\n}\n.acu-v2-plot-task-editor__grid--wide[data-v-7b343fef] {\r\n  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));\n}\n.acu-v2-plot-task-editor__toggles[data-v-7b343fef] {\r\n  display: grid;\r\n  grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr));\r\n  gap: 8px 12px;\r\n  padding: 8px 0;\r\n  min-width: 0;\n}\n.acu-v2-plot-task-editor__toggles[data-v-7b343fef] .acu-toggle {\r\n  align-items: flex-start;\r\n  width: 100%;\r\n  min-width: 0;\r\n  min-height: var(--acu-control-height-sm, 26px);\n}\n.acu-v2-plot-task-editor__toggles[data-v-7b343fef] .acu-toggle__label {\r\n  min-width: 0;\r\n  white-space: normal;\r\n  line-height: var(--acu-line-height-body, 1.45);\r\n  overflow-wrap: anywhere;\n}\n.acu-v2-plot-task-editor__hint[data-v-7b343fef] {\r\n  margin: 0;\r\n  font-size: var(--acu-font-size-caption, 11px);\r\n  color: var(--acu-text-3);\r\n  line-height: var(--acu-line-height-caption, 1.5);\n}\n.acu-v2-plot-task-editor__empty[data-v-7b343fef] {\r\n  padding: 18px 0;\r\n  border: 0;\r\n  border-top: 1px solid color-mix(in srgb, var(--acu-text-3) 14%, transparent);\r\n  border-bottom: 1px solid\r\n    color-mix(in srgb, var(--acu-text-3) 14%, transparent);\r\n  border-radius: 0;\r\n  background: transparent;\r\n  text-align: center;\r\n  color: var(--acu-text-3);\r\n  font-size: var(--acu-font-size-body, 12px);\n}\r\n", "src/presentation-v2/components/PlotTaskEditor.vue#style-0-7b343fef");
     var PlotTaskEditor_vue_vue_type_style_index_0_scoped_7b343fef_lang = null;
 
-    const _hoisted_1$I = {
+    const _hoisted_1$J = {
 	key: 0,
 	class: "acu-v2-plot-task-editor"
     };
-    const _hoisted_2$B = { class: "acu-v2-plot-task-editor__section" };
-    const _hoisted_3$v = { class: "acu-v2-plot-task-editor__grid" };
-    const _hoisted_4$t = { class: "acu-v2-plot-task-editor__grid" };
-    const _hoisted_5$n = { class: "acu-v2-plot-task-editor__section" };
-    const _hoisted_6$m = { class: "acu-v2-plot-task-editor__grid acu-v2-plot-task-editor__grid--wide" };
-    const _hoisted_7$j = { class: "acu-v2-plot-task-editor__toggles" };
-    const _hoisted_8$i = { class: "acu-v2-plot-task-editor__grid" };
-    const _hoisted_9$f = { class: "acu-v2-plot-task-editor__grid acu-v2-plot-task-editor__grid--wide" };
-    const _hoisted_10$e = { class: "acu-v2-plot-task-editor__section" };
-    const _hoisted_11$d = { class: "acu-v2-plot-task-editor__section" };
-    const _hoisted_12$9 = {
+    const _hoisted_2$C = { class: "acu-v2-plot-task-editor__section" };
+    const _hoisted_3$w = { class: "acu-v2-plot-task-editor__grid" };
+    const _hoisted_4$u = { class: "acu-v2-plot-task-editor__grid" };
+    const _hoisted_5$o = { class: "acu-v2-plot-task-editor__section" };
+    const _hoisted_6$n = { class: "acu-v2-plot-task-editor__grid acu-v2-plot-task-editor__grid--wide" };
+    const _hoisted_7$k = { class: "acu-v2-plot-task-editor__toggles" };
+    const _hoisted_8$j = { class: "acu-v2-plot-task-editor__grid" };
+    const _hoisted_9$g = { class: "acu-v2-plot-task-editor__grid acu-v2-plot-task-editor__grid--wide" };
+    const _hoisted_10$f = { class: "acu-v2-plot-task-editor__section" };
+    const _hoisted_11$e = { class: "acu-v2-plot-task-editor__section" };
+    const _hoisted_12$a = {
 	key: 1,
 	class: "acu-v2-plot-task-editor__empty"
     };
-    function _sfc_render$I(_ctx, _cache, $props, $setup, $data, $options) {
-	return $props.task ? (openBlock(), createElementBlock("div", _hoisted_1$I, [
-		createBaseVNode("fieldset", _hoisted_2$B, [
+    function _sfc_render$J(_ctx, _cache, $props, $setup, $data, $options) {
+	return $props.task ? (openBlock(), createElementBlock("div", _hoisted_1$J, [
+		createBaseVNode("fieldset", _hoisted_2$C, [
 			_cache[23] || (_cache[23] = createBaseVNode(
 				"legend",
 				null,
@@ -136091,7 +137126,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				-1
 				/* CACHED */
 			)),
-			createBaseVNode("div", _hoisted_3$v, [
+			createBaseVNode("div", _hoisted_3$w, [
 				createVNode($setup["AcuFormRow"], { label: "任务名称" }, {
 					default: withCtx(() => [createVNode($setup["AcuInput"], {
 						type: "text",
@@ -136133,7 +137168,7 @@ Expected function or array of functions, received type ${typeof value}.`
 					_: 1
 				})
 			]),
-			createBaseVNode("div", _hoisted_4$t, [
+			createBaseVNode("div", _hoisted_4$u, [
 				createVNode($setup["AcuFormRow"], {
 					label: "标签摘取",
 					hint: "例如 recall,supplement，仅作用于本任务"
@@ -136171,7 +137206,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				})
 			])
 		]),
-		createBaseVNode("fieldset", _hoisted_5$n, [
+		createBaseVNode("fieldset", _hoisted_5$o, [
 			_cache[24] || (_cache[24] = createBaseVNode(
 				"legend",
 				null,
@@ -136186,7 +137221,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				-1
 				/* CACHED */
 			)),
-			createBaseVNode("div", _hoisted_6$m, [createVNode($setup["AcuFormRow"], {
+			createBaseVNode("div", _hoisted_6$n, [createVNode($setup["AcuFormRow"], {
 				label: "任务描述",
 				hint: "说明这个推进任务负责什么。留空时不参与 Agent Skill 判断。"
 			}, {
@@ -136213,7 +137248,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				}, null, 8, ["model-value"])]),
 				_: 1
 			})]),
-			createBaseVNode("div", _hoisted_7$j, [
+			createBaseVNode("div", _hoisted_7$k, [
 				createVNode($setup["AcuToggle"], {
 					"model-value": $props.task.agentControl.enabled,
 					label: $props.task.agentControl.enabled ? "Agent 可控制此任务" : "Agent 不控制此任务",
@@ -136240,7 +137275,7 @@ Expected function or array of functions, received type ${typeof value}.`
 					"onUpdate:modelValue": _cache[13] || (_cache[13] = ($event) => $setup.patchAgentControl({ allowParallel: $event }))
 				}, null, 8, ["model-value"])
 			]),
-			createBaseVNode("div", _hoisted_8$i, [createVNode($setup["AcuFormRow"], {
+			createBaseVNode("div", _hoisted_8$j, [createVNode($setup["AcuFormRow"], {
 				label: "偏好阶段",
 				hint: "Agent 排序参考；留空则不指定。"
 			}, {
@@ -136265,7 +137300,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				}, null, 8, ["model-value"])]),
 				_: 1
 			})]),
-			createBaseVNode("div", _hoisted_9$f, [createVNode($setup["AcuFormRow"], {
+			createBaseVNode("div", _hoisted_9$g, [createVNode($setup["AcuFormRow"], {
 				label: "依赖任务 ID",
 				hint: "逗号分隔。Agent 排序时应先执行这些任务；非法或循环依赖会在运行时校验。"
 			}, {
@@ -136289,7 +137324,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				_: 1
 			})])
 		]),
-		createBaseVNode("fieldset", _hoisted_10$e, [_cache[26] || (_cache[26] = createBaseVNode(
+		createBaseVNode("fieldset", _hoisted_10$f, [_cache[26] || (_cache[26] = createBaseVNode(
 			"legend",
 			null,
 			"当前任务使用的 API",
@@ -136307,7 +137342,7 @@ Expected function or array of functions, received type ${typeof value}.`
 			}, null, 8, ["options", "model-value"])]),
 			_: 1
 		})]),
-		createBaseVNode("fieldset", _hoisted_11$d, [_cache[27] || (_cache[27] = createBaseVNode(
+		createBaseVNode("fieldset", _hoisted_11$e, [_cache[27] || (_cache[27] = createBaseVNode(
 			"legend",
 			null,
 			"提示词段（promptGroup）",
@@ -136320,11 +137355,11 @@ Expected function or array of functions, received type ${typeof value}.`
 			onMove: _cache[21] || (_cache[21] = (index, delta) => _ctx.$emit("segment-move", index, delta)),
 			onUpdate: _cache[22] || (_cache[22] = (index, patch) => _ctx.$emit("segment-update", index, patch))
 		}, null, 8, ["segments"])])
-	])) : (openBlock(), createElementBlock("div", _hoisted_12$9, " 请在上方选择一个任务进行编辑。 "));
+	])) : (openBlock(), createElementBlock("div", _hoisted_12$a, " 请在上方选择一个任务进行编辑。 "));
     }
-    var PlotTaskEditor = /*#__PURE__*/ _export_sfc(_sfc_main$I, [["render", _sfc_render$I], ["__scopeId", "data-v-7b343fef"]]);
+    var PlotTaskEditor = /*#__PURE__*/ _export_sfc(_sfc_main$J, [["render", _sfc_render$J], ["__scopeId", "data-v-7b343fef"]]);
 
-    var _sfc_main$H = /*@__PURE__*/ defineComponent({
+    var _sfc_main$I = /*@__PURE__*/ defineComponent({
         __name: 'PlotTaskList',
         props: {
             tasks: {},
@@ -136350,32 +137385,32 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-v2-plot-tasks[data-v-ee3c6f4c] {\r\n  margin: 0; padding: 0 0 14px;\r\n  border: 0; border-bottom: 1px solid color-mix(in srgb, var(--acu-text-3) 16%, transparent);\r\n  border-radius: 0;\r\n  background: transparent;\r\n  display: flex; flex-direction: column; gap: 10px;\r\n  min-width: 0;\n}\n.acu-v2-plot-tasks > legend[data-v-ee3c6f4c] {\r\n  padding: 0;\r\n  font-size: var(--acu-font-size-section-title, 12px); font-weight: 600; color: var(--acu-text-2);\r\n  display: flex; align-items: center; gap: 10px;\n}\n.acu-v2-plot-tasks__toolbar[data-v-ee3c6f4c] { display: inline-flex; gap: 4px;\n}\n.acu-v2-plot-tasks__cards[data-v-ee3c6f4c] {\r\n  display: flex; gap: 8px;\r\n  min-width: 0;\r\n  overflow-x: auto;\n}\n.acu-v2-plot-tasks__card[data-v-ee3c6f4c] {\r\n  flex: 0 0 140px;\r\n  min-height: 100px;\r\n  display: flex; flex-direction: column; gap: 6px;\r\n  padding: 10px 12px;\r\n  border-radius: var(--acu-radius-sm);\r\n  background: var(--acu-bg-2);\r\n  border: 0;\r\n  color: inherit;\r\n  cursor: pointer;\r\n  font: inherit;\r\n  text-align: left;\r\n  transition: box-shadow 0.15s ease, color 0.15s ease, opacity 0.15s ease;\n}\n.acu-v2-plot-tasks__card[data-v-ee3c6f4c]:hover,\r\n.acu-v2-plot-tasks__card[data-v-ee3c6f4c]:focus-visible {\r\n  box-shadow: inset 0 0 0 2px var(--acu-accent-glow);\r\n  outline: none;\n}\n.acu-v2-plot-tasks__card--active[data-v-ee3c6f4c] {\r\n  background: var(--acu-accent);\r\n  color: var(--acu-on-accent);\n}\n.acu-v2-plot-tasks__card--disabled[data-v-ee3c6f4c] {\r\n  opacity: 0.5;\n}\n.acu-v2-plot-tasks__card--disabled.acu-v2-plot-tasks__card--active[data-v-ee3c6f4c] {\r\n  opacity: 0.7;\n}\n.acu-v2-plot-tasks__card--disabled .acu-v2-plot-tasks__name[data-v-ee3c6f4c] {\r\n  text-decoration: line-through;\n}\n.acu-v2-plot-tasks__name[data-v-ee3c6f4c] {\r\n  font-size: var(--acu-font-size-list-title, 13px); color: var(--acu-text-1); font-weight: 500;\r\n  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;\n}\n.acu-v2-plot-tasks__card--active .acu-v2-plot-tasks__name[data-v-ee3c6f4c],\r\n.acu-v2-plot-tasks__card--active .acu-v2-plot-tasks__stage[data-v-ee3c6f4c],\r\n.acu-v2-plot-tasks__card--active .acu-v2-plot-tasks__seg-count[data-v-ee3c6f4c],\r\n.acu-v2-plot-tasks__card--active .acu-v2-plot-tasks__disabled-label[data-v-ee3c6f4c] {\r\n  color: var(--acu-on-accent);\n}\n.acu-v2-plot-tasks__stage[data-v-ee3c6f4c] {\r\n  font-size: var(--acu-font-size-caption, 11px); color: var(--acu-text-3);\r\n  font-family: var(--acu-font-mono);\n}\n.acu-v2-plot-tasks__seg-count[data-v-ee3c6f4c] {\r\n  font-size: var(--acu-font-size-micro, 10px); color: var(--acu-text-3);\r\n  margin-top: auto;\n}\n.acu-v2-plot-tasks__disabled-label[data-v-ee3c6f4c] {\r\n  font-size: var(--acu-font-size-micro, 10px); color: var(--acu-warning);\r\n  font-weight: 500;\n}\n.acu-v2-plot-tasks__empty[data-v-ee3c6f4c] {\r\n  padding: 16px 12px; text-align: center;\r\n  color: var(--acu-text-3); font-size: var(--acu-font-size-body, 12px);\r\n  flex: 1;\n}\r\n", "src/presentation-v2/components/PlotTaskList.vue#style-0-ee3c6f4c");
     var PlotTaskList_vue_vue_type_style_index_0_scoped_ee3c6f4c_lang = null;
 
-    const _hoisted_1$H = { class: "acu-v2-plot-tasks" };
-    const _hoisted_2$A = { class: "acu-v2-plot-tasks__toolbar" };
-    const _hoisted_3$u = { class: "acu-v2-plot-tasks__cards" };
-    const _hoisted_4$s = ["onClick"];
-    const _hoisted_5$m = { class: "acu-v2-plot-tasks__name" };
-    const _hoisted_6$l = {
+    const _hoisted_1$I = { class: "acu-v2-plot-tasks" };
+    const _hoisted_2$B = { class: "acu-v2-plot-tasks__toolbar" };
+    const _hoisted_3$v = { class: "acu-v2-plot-tasks__cards" };
+    const _hoisted_4$t = ["onClick"];
+    const _hoisted_5$n = { class: "acu-v2-plot-tasks__name" };
+    const _hoisted_6$m = {
 	class: "acu-v2-plot-tasks__stage",
 	title: "阶段号 — 同阶段并发，跨阶段串行"
     };
-    const _hoisted_7$i = { class: "acu-v2-plot-tasks__seg-count" };
-    const _hoisted_8$h = {
+    const _hoisted_7$j = { class: "acu-v2-plot-tasks__seg-count" };
+    const _hoisted_8$i = {
 	key: 0,
 	class: "acu-v2-plot-tasks__disabled-label"
     };
-    const _hoisted_9$e = {
+    const _hoisted_9$f = {
 	key: 0,
 	class: "acu-v2-plot-tasks__empty"
     };
-    function _sfc_render$H(_ctx, _cache, $props, $setup, $data, $options) {
-	return openBlock(), createElementBlock("fieldset", _hoisted_1$H, [createBaseVNode("legend", null, [_cache[4] || (_cache[4] = createBaseVNode(
+    function _sfc_render$I(_ctx, _cache, $props, $setup, $data, $options) {
+	return openBlock(), createElementBlock("fieldset", _hoisted_1$I, [createBaseVNode("legend", null, [_cache[4] || (_cache[4] = createBaseVNode(
 		"span",
 		null,
 		"剧情任务列表",
 		-1
 		/* CACHED */
-	)), createBaseVNode("span", _hoisted_2$A, [
+	)), createBaseVNode("span", _hoisted_2$B, [
 		createVNode($setup["AcuIconButton"], {
 			icon: "fa-solid fa-arrow-left",
 			size: "sm",
@@ -136405,7 +137440,7 @@ Expected function or array of functions, received type ${typeof value}.`
 			title: "新增任务",
 			onClick: _cache[3] || (_cache[3] = ($event) => _ctx.$emit("add"))
 		})
-	])]), createBaseVNode("div", _hoisted_3$u, [(openBlock(true), createElementBlock(
+	])]), createBaseVNode("div", _hoisted_3$v, [(openBlock(true), createElementBlock(
 		Fragment,
 		null,
 		renderList($props.tasks, (task) => {
@@ -136420,35 +137455,35 @@ Expected function or array of functions, received type ${typeof value}.`
 			}, [
 				createBaseVNode(
 					"span",
-					_hoisted_5$m,
+					_hoisted_5$n,
 					toDisplayString(task.name),
 					1
 					/* TEXT */
 				),
 				createBaseVNode(
 					"span",
-					_hoisted_6$l,
+					_hoisted_6$m,
 					"阶段 " + toDisplayString(task.stage),
 					1
 					/* TEXT */
 				),
 				createBaseVNode(
 					"span",
-					_hoisted_7$i,
+					_hoisted_7$j,
 					toDisplayString(task.promptGroup.length) + " 段",
 					1
 					/* TEXT */
 				),
-				!task.enabled ? (openBlock(), createElementBlock("span", _hoisted_8$h, "已禁用")) : createCommentVNode("v-if", true)
-			], 10, _hoisted_4$s);
+				!task.enabled ? (openBlock(), createElementBlock("span", _hoisted_8$i, "已禁用")) : createCommentVNode("v-if", true)
+			], 10, _hoisted_4$t);
 		}),
 		128
 		/* KEYED_FRAGMENT */
-	)), !$props.tasks.length ? (openBlock(), createElementBlock("div", _hoisted_9$e, "暂无任务，点击右上 + 新增。")) : createCommentVNode("v-if", true)])]);
+	)), !$props.tasks.length ? (openBlock(), createElementBlock("div", _hoisted_9$f, "暂无任务，点击右上 + 新增。")) : createCommentVNode("v-if", true)])]);
     }
-    var PlotTaskList = /*#__PURE__*/ _export_sfc(_sfc_main$H, [["render", _sfc_render$H], ["__scopeId", "data-v-ee3c6f4c"]]);
+    var PlotTaskList = /*#__PURE__*/ _export_sfc(_sfc_main$I, [["render", _sfc_render$I], ["__scopeId", "data-v-ee3c6f4c"]]);
 
-    var _sfc_main$G = /*@__PURE__*/ defineComponent({
+    var _sfc_main$H = /*@__PURE__*/ defineComponent({
         __name: 'PlotPresetDrawer',
         props: {
             isOpen: { type: Boolean },
@@ -136484,18 +137519,18 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-v2-plot-drawer__create-btn[data-v-d04cefd5] {\r\n  width: 100%;\n}\n.acu-v2-plot-drawer__empty[data-v-d04cefd5] {\r\n  margin-top: 20px;\n}\n.acu-v2-plot-drawer__actions[data-v-d04cefd5] {\r\n  display: flex;\r\n  justify-content: flex-end;\r\n  gap: 8px;\r\n  flex-wrap: wrap;\r\n  padding-top: 12px;\r\n  margin-top: 12px;\n}\r\n\r\n/* manage list */\n.acu-v2-manage-list[data-v-d04cefd5] {\r\n  list-style: none;\r\n  margin: 0;\r\n  padding: 0;\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 6px;\n}\n.acu-v2-manage-item[data-v-d04cefd5] {\r\n  display: flex;\r\n  align-items: center;\r\n  gap: 10px;\r\n  padding: 10px 12px;\r\n  border: 0;\r\n  border-bottom: 1px solid\r\n    color-mix(in srgb, var(--acu-text-3) 14%, transparent);\r\n  border-radius: 0;\r\n  background: transparent;\n}\n.acu-v2-manage-item[data-v-d04cefd5]:last-child {\r\n  border-bottom: 0;\n}\n.acu-v2-manage-item__info[data-v-d04cefd5] {\r\n  flex: 1;\r\n  min-width: 0;\n}\n.acu-v2-manage-item__name[data-v-d04cefd5] {\r\n  display: block;\r\n  font-size: var(--acu-font-size-list-title, 13px);\r\n  line-height: var(--acu-line-height-body, 1.45);\r\n  font-weight: 500;\r\n  color: var(--acu-text-1);\r\n  overflow: hidden;\r\n  text-overflow: ellipsis;\r\n  white-space: nowrap;\n}\n.acu-v2-manage-item__meta[data-v-d04cefd5] {\r\n  display: block;\r\n  margin-top: 2px;\r\n  font-size: var(--acu-font-size-caption, 11px);\r\n  line-height: var(--acu-line-height-caption, 1.5);\r\n  color: var(--acu-text-3);\n}\n.acu-v2-manage-item__actions[data-v-d04cefd5] {\r\n  display: flex;\r\n  gap: 4px;\n}\r\n\r\n/* form */\n.acu-v2-form[data-v-d04cefd5] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 14px;\n}\n.acu-v2-form__section[data-v-d04cefd5] {\r\n  min-width: 0;\r\n  margin: 0;\r\n  padding: 0 0 14px;\r\n  border: 0;\r\n  border-bottom: 1px solid\r\n    color-mix(in srgb, var(--acu-text-3) 16%, transparent);\r\n  border-radius: 0;\r\n  background: transparent;\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 10px;\n}\n.acu-v2-form__section[data-v-d04cefd5]:last-of-type {\r\n  padding-bottom: 0;\r\n  border-bottom: 0;\n}\n.acu-v2-form__section legend[data-v-d04cefd5] {\r\n  padding: 0;\r\n  color: var(--acu-text-2);\r\n  font-size: var(--acu-font-size-section-title, 12px);\r\n  font-weight: 600;\n}\n.acu-v2-plot-drawer__rules[data-v-d04cefd5] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 12px;\r\n  min-width: 0;\n}\n.acu-v2-error[data-v-d04cefd5] {\r\n  padding: 8px 10px;\r\n  background: color-mix(in srgb, var(--acu-danger) 10%, transparent);\r\n  border: 0;\r\n  border-radius: var(--acu-radius-sm);\n}\r\n", "src/presentation-v2/components/PlotPresetDrawer.vue#style-0-d04cefd5");
     var PlotPresetDrawer_vue_vue_type_style_index_0_scoped_d04cefd5_lang = null;
 
-    const _hoisted_1$G = {
+    const _hoisted_1$H = {
 	key: 0,
 	class: "acu-v2-manage-list"
     };
-    const _hoisted_2$z = { class: "acu-v2-manage-item__info" };
-    const _hoisted_3$t = { class: "acu-v2-manage-item__actions" };
-    const _hoisted_4$r = { class: "acu-v2-form__section" };
-    const _hoisted_5$l = { class: "acu-v2-form__section" };
-    const _hoisted_6$k = { class: "acu-v2-plot-drawer__rules" };
-    const _hoisted_7$h = { class: "acu-v2-form__section" };
-    const _hoisted_8$g = { class: "acu-v2-plot-drawer__actions" };
-    function _sfc_render$G(_ctx, _cache, $props, $setup, $data, $options) {
+    const _hoisted_2$A = { class: "acu-v2-manage-item__info" };
+    const _hoisted_3$u = { class: "acu-v2-manage-item__actions" };
+    const _hoisted_4$s = { class: "acu-v2-form__section" };
+    const _hoisted_5$m = { class: "acu-v2-form__section" };
+    const _hoisted_6$l = { class: "acu-v2-plot-drawer__rules" };
+    const _hoisted_7$i = { class: "acu-v2-form__section" };
+    const _hoisted_8$h = { class: "acu-v2-plot-drawer__actions" };
+    function _sfc_render$H(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createBlock($setup["AcuDrawer"], {
 		"is-open": $props.isOpen,
 		title: $props.title,
@@ -136525,14 +137560,14 @@ Expected function or array of functions, received type ${typeof value}.`
 					/* CACHED */
 				)])]),
 				_: 1
-			}), $props.presetMeta.length ? (openBlock(), createElementBlock("ul", _hoisted_1$G, [(openBlock(true), createElementBlock(
+			}), $props.presetMeta.length ? (openBlock(), createElementBlock("ul", _hoisted_1$H, [(openBlock(true), createElementBlock(
 				Fragment,
 				null,
 				renderList($props.presetMeta, (meta) => {
 					return openBlock(), createElementBlock("li", {
 						key: meta.name,
 						class: "acu-v2-manage-item"
-					}, [createBaseVNode("div", _hoisted_2$z, [createVNode(
+					}, [createBaseVNode("div", _hoisted_2$A, [createVNode(
 						$setup["AcuText"],
 						{
 							as: "span",
@@ -136572,7 +137607,7 @@ Expected function or array of functions, received type ${typeof value}.`
 						},
 						1024
 						/* DYNAMIC_SLOTS */
-					)]), createBaseVNode("div", _hoisted_3$t, [
+					)]), createBaseVNode("div", _hoisted_3$u, [
 						createVNode($setup["AcuIconButton"], {
 							icon: meta.name === $props.defaultPresetName ? "fa-solid fa-star" : "fa-regular fa-star",
 							title: "设为全局默认",
@@ -136627,7 +137662,7 @@ Expected function or array of functions, received type ${typeof value}.`
 					onSubmit: _cache[16] || (_cache[16] = withModifiers(($event) => _ctx.$emit("save"), ["prevent"]))
 				},
 				[
-					createBaseVNode("fieldset", _hoisted_4$r, [_cache[21] || (_cache[21] = createBaseVNode(
+					createBaseVNode("fieldset", _hoisted_4$s, [_cache[21] || (_cache[21] = createBaseVNode(
 						"legend",
 						null,
 						"基础信息",
@@ -136642,7 +137677,7 @@ Expected function or array of functions, received type ${typeof value}.`
 						}, null, 8, ["model-value"])]),
 						_: 1
 					})]),
-					createBaseVNode("fieldset", _hoisted_5$l, [
+					createBaseVNode("fieldset", _hoisted_5$m, [
 						_cache[23] || (_cache[23] = createBaseVNode(
 							"legend",
 							null,
@@ -136661,7 +137696,7 @@ Expected function or array of functions, received type ${typeof value}.`
 							)])]),
 							_: 1
 						}),
-						createBaseVNode("div", _hoisted_6$k, [createVNode($setup["AcuRulePairList"], {
+						createBaseVNode("div", _hoisted_6$l, [createVNode($setup["AcuRulePairList"], {
 							label: "提取规则",
 							"model-value": $props.contextRules.extractRules,
 							"start-placeholder": "提取开始边界",
@@ -136723,7 +137758,7 @@ Expected function or array of functions, received type ${typeof value}.`
 						"api-preset-options",
 						"task-api-override"
 					]),
-					createBaseVNode("fieldset", _hoisted_7$h, [
+					createBaseVNode("fieldset", _hoisted_7$i, [
 						_cache[24] || (_cache[24] = createBaseVNode(
 							"legend",
 							null,
@@ -136771,7 +137806,7 @@ Expected function or array of functions, received type ${typeof value}.`
 						)]),
 						_: 1
 					})) : createCommentVNode("v-if", true),
-					createBaseVNode("footer", _hoisted_8$g, [createVNode($setup["AcuButton"], { onClick: _cache[15] || (_cache[15] = ($event) => _ctx.$emit("back")) }, {
+					createBaseVNode("footer", _hoisted_8$h, [createVNode($setup["AcuButton"], { onClick: _cache[15] || (_cache[15] = ($event) => _ctx.$emit("back")) }, {
 						default: withCtx(() => [..._cache[25] || (_cache[25] = [createTextVNode(
 							"关闭",
 							-1
@@ -136804,9 +137839,9 @@ Expected function or array of functions, received type ${typeof value}.`
 		"before-close"
 	]);
     }
-    var PlotPresetDrawer = /*#__PURE__*/ _export_sfc(_sfc_main$G, [["render", _sfc_render$G], ["__scopeId", "data-v-d04cefd5"]]);
+    var PlotPresetDrawer = /*#__PURE__*/ _export_sfc(_sfc_main$H, [["render", _sfc_render$H], ["__scopeId", "data-v-d04cefd5"]]);
 
-    var _sfc_main$F = /*@__PURE__*/ defineComponent({
+    var _sfc_main$G = /*@__PURE__*/ defineComponent({
         __name: 'PlotPresetPanel',
         props: {
             showEdit: { type: Boolean, default: true },
@@ -136933,32 +137968,32 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-plot-preset-panel__status-line[data-v-b4847347] {\r\n  margin: 0 0 10px;\r\n  font-size: var(--acu-font-size-body, 12px);\r\n  line-height: var(--acu-line-height-body, 1.45);\n}\n.acu-plot-preset-panel__select-row[data-v-b4847347] {\r\n  display: grid;\r\n  grid-template-columns: minmax(0, 1fr) repeat(3, max-content);\r\n  gap: 6px;\r\n  align-items: stretch;\r\n  margin-bottom: 12px;\r\n  min-width: 0;\n}\n.acu-plot-preset-panel__context-grid[data-v-b4847347] {\r\n  display: grid;\r\n  grid-template-columns: repeat(2, minmax(0, 1fr));\r\n  gap: 12px;\r\n  margin-top: 12px;\n}\n.acu-plot-preset-panel__context-full[data-v-b4847347] {\r\n  grid-column: 1 / -1;\n}\n.acu-plot-preset-panel__dynamic-preview[data-v-b4847347] {\r\n  margin: 6px 0 0;\r\n  font-size: var(--acu-font-size-caption, 11px);\r\n  color: var(--acu-accent, var(--acu-text-2));\r\n  line-height: 1.4;\n}\n.acu-plot-preset-panel__dynamic-window-card[data-v-b4847347] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 10px;\r\n  padding: 12px;\r\n  border-radius: var(--acu-radius-md, 8px);\r\n  background: var(--acu-bg-1, rgba(255, 255, 255, 0.03));\r\n  border: 1px solid var(--acu-border-1, rgba(255, 255, 255, 0.08));\n}\n.acu-plot-preset-panel__dynamic-window-params[data-v-b4847347] {\r\n  display: grid;\r\n  grid-template-columns: repeat(3, minmax(0, 1fr));\r\n  gap: 10px;\n}\n.acu-plot-preset-panel__dynamic-window-footer[data-v-b4847347] {\r\n  display: flex;\r\n  flex-wrap: wrap;\r\n  align-items: center;\r\n  justify-content: space-between;\r\n  gap: 8px;\n}\n.acu-plot-preset-panel__dynamic-window-status[data-v-b4847347] {\r\n  font-size: var(--acu-font-size-caption, 11px);\r\n  color: var(--acu-text-2);\n}\n.acu-plot-preset-panel__dynamic-window-actions[data-v-b4847347] {\r\n  display: inline-flex;\r\n  flex-wrap: wrap;\r\n  gap: 6px;\n}\n@media (max-width: 640px) {\n.acu-plot-preset-panel__context-grid[data-v-b4847347] {\r\n    grid-template-columns: 1fr;\n}\n.acu-plot-preset-panel__dynamic-window-params[data-v-b4847347] {\r\n    grid-template-columns: 1fr;\n}\n}\r\n", "src/presentation-v2/components/PlotPresetPanel.vue#style-0-b4847347");
     var PlotPresetPanel_vue_vue_type_style_index_0_scoped_b4847347_lang = null;
 
-    const _hoisted_1$F = { class: "acu-text__value" };
-    const _hoisted_2$y = { class: "acu-text__value" };
-    const _hoisted_3$s = { class: "acu-plot-preset-panel__select-row" };
-    const _hoisted_4$q = {
+    const _hoisted_1$G = { class: "acu-text__value" };
+    const _hoisted_2$z = { class: "acu-text__value" };
+    const _hoisted_3$t = { class: "acu-plot-preset-panel__select-row" };
+    const _hoisted_4$r = {
 	key: 1,
 	class: "acu-plot-preset-panel__context-grid"
     };
-    const _hoisted_5$k = {
+    const _hoisted_5$l = {
 	key: 0,
 	class: "acu-plot-preset-panel__dynamic-preview",
 	"data-acu-plot-preview": "recentFixedExclude"
     };
-    const _hoisted_6$j = { class: "acu-plot-preset-panel__context-full acu-plot-preset-panel__dynamic-window-card" };
-    const _hoisted_7$g = {
+    const _hoisted_6$k = { class: "acu-plot-preset-panel__context-full acu-plot-preset-panel__dynamic-window-card" };
+    const _hoisted_7$h = {
 	key: 0,
 	class: "acu-plot-preset-panel__dynamic-preview",
 	"data-acu-plot-status": "tableSnapshotCache"
     };
-    const _hoisted_8$f = { class: "acu-plot-preset-panel__dynamic-window-params" };
-    const _hoisted_9$d = { class: "acu-plot-preset-panel__dynamic-window-footer" };
-    const _hoisted_10$d = {
+    const _hoisted_8$g = { class: "acu-plot-preset-panel__dynamic-window-params" };
+    const _hoisted_9$e = { class: "acu-plot-preset-panel__dynamic-window-footer" };
+    const _hoisted_10$e = {
 	class: "acu-plot-preset-panel__dynamic-window-status",
 	"data-acu-plot-status": "dynamicContextWindow"
     };
-    const _hoisted_11$c = { class: "acu-plot-preset-panel__dynamic-window-actions" };
-    function _sfc_render$F(_ctx, _cache, $props, $setup, $data, $options) {
+    const _hoisted_11$d = { class: "acu-plot-preset-panel__dynamic-window-actions" };
+    function _sfc_render$G(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createBlock($setup["AcuPanel"], {
 		title: $setup.plotCopy.panels.preset.title,
 		description: $setup.plotCopy.panels.preset.description
@@ -136987,7 +138022,7 @@ Expected function or array of functions, received type ${typeof value}.`
 					)),
 					createBaseVNode(
 						"strong",
-						_hoisted_1$F,
+						_hoisted_1$G,
 						toDisplayString($setup.store.activePresetName || "默认预设"),
 						1
 						/* TEXT */
@@ -137001,7 +138036,7 @@ Expected function or array of functions, received type ${typeof value}.`
 							/* CACHED */
 						)), createBaseVNode(
 							"strong",
-							_hoisted_2$y,
+							_hoisted_2$z,
 							toDisplayString($setup.store.defaultPresetName),
 							1
 							/* TEXT */
@@ -137036,7 +138071,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				]),
 				_: 1
 			}),
-			createBaseVNode("div", _hoisted_3$s, [
+			createBaseVNode("div", _hoisted_3$t, [
 				createVNode($setup["AcuPresetDropdown"], {
 					items: $setup.presetDropdownItems,
 					"model-value": $setup.store.activePresetName,
@@ -137092,7 +138127,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				])]),
 				_: 1
 			})) : createCommentVNode("v-if", true),
-			$props.showContextSettings ? (openBlock(), createElementBlock("div", _hoisted_4$q, [
+			$props.showContextSettings ? (openBlock(), createElementBlock("div", _hoisted_4$r, [
 				createVNode($setup["AcuFormRow"], {
 					label: "AI 上下文",
 					hint: "仅统计 AI 最新 N 个楼层回复，不统计用户输入。"
@@ -137137,14 +138172,14 @@ Expected function or array of functions, received type ${typeof value}.`
 						onChange: _cache[6] || (_cache[6] = ($event) => $setup.recentExclude.commit($event))
 					}, null, 8, ["model-value"]), $setup.recentExclude.resolvedExclude.value.mode === "dynamic" ? (openBlock(), createElementBlock(
 						"p",
-						_hoisted_5$k,
+						_hoisted_5$l,
 						" 当前活跃 " + toDisplayString($setup.recentExclude.resolvedExclude.value.activeAiRounds) + " 轮 AI → 表达式 " + toDisplayString($setup.recentExclude.resolvedExclude.value.expression) + " 实际排除最新 " + toDisplayString($setup.recentExclude.resolvedExclude.value.count) + " 条纪要 ",
 						1
 						/* TEXT */
 					)) : createCommentVNode("v-if", true)]),
 					_: 1
 				}),
-				createBaseVNode("div", _hoisted_6$j, [
+				createBaseVNode("div", _hoisted_6$k, [
 					createVNode($setup["AcuFormRow"], {
 						label: "动态上下文窗口（缓存优化）",
 						hint: "活跃 AI 轮数未满 N 时只尾部追加以锁定前缀缓存；超过 N 或空闲超时后仅在提示词组装时批量省略旧楼层（含开场白）保留最新 M 轮，聊天界面 UI 保持全部正常显示。开启后请关闭酒馆原有的「去除远楼层」正则。"
@@ -137169,14 +138204,14 @@ Expected function or array of functions, received type ${typeof value}.`
 							"onUpdate:modelValue": _cache[8] || (_cache[8] = ($event) => $setup.onToggleTableSnapshot($event))
 						}, null, 8, ["model-value", "disabled"]), $setup.dynamicWindow.snapshotStats.value.active ? (openBlock(), createElementBlock(
 							"p",
-							_hoisted_7$g,
+							_hoisted_7$h,
 							toDisplayString($setup.dynamicWindow.snapshotStats.value.initialized ? `快照已锁存（锚点第 ${$setup.dynamicWindow.snapshotStats.value.anchorPromptStartIndex} 层，含 ${$setup.dynamicWindow.snapshotStats.value.snapshotIncludedRowCount} 条拆分/常驻行，当前区间增量召回 ${$setup.dynamicWindow.snapshotStats.value.floorRecallCount} 层）` : `快照待构建（锚点第 ${$setup.dynamicWindow.snapshotStats.value.anchorPromptStartIndex} 层，将在下次生成组装上下文时结合首轮召回构建并锁存，ACU 世界书已旁路）`),
 							1
 							/* TEXT */
 						)) : createCommentVNode("v-if", true)]),
 						_: 1
 					}),
-					createBaseVNode("div", _hoisted_8$f, [
+					createBaseVNode("div", _hoisted_8$g, [
 						createVNode($setup["AcuFormRow"], { label: "触发上限 N（AI 轮数）" }, {
 							default: withCtx(() => [createVNode($setup["AcuInput"], {
 								"model-value": $setup.dynamicWindow.maxAiRounds.value,
@@ -137211,13 +138246,13 @@ Expected function or array of functions, received type ${typeof value}.`
 							_: 1
 						})
 					]),
-					createBaseVNode("div", _hoisted_9$d, [createBaseVNode(
+					createBaseVNode("div", _hoisted_9$e, [createBaseVNode(
 						"span",
-						_hoisted_10$d,
+						_hoisted_10$e,
 						" 当前活跃 " + toDisplayString($setup.dynamicWindow.stats.value.activeAiRounds) + " / " + toDisplayString($setup.dynamicWindow.maxAiRounds.value) + " 轮 AI（共 " + toDisplayString($setup.dynamicWindow.stats.value.activeFloorCount) + " 层，提示词已省略前 " + toDisplayString($setup.dynamicWindow.stats.value.promptExcludedFloorCount) + " 层） ",
 						1
 						/* TEXT */
-					), createBaseVNode("div", _hoisted_11$c, [
+					), createBaseVNode("div", _hoisted_11$d, [
 						createVNode($setup["AcuButton"], {
 							size: "sm",
 							variant: "default",
@@ -137319,9 +138354,9 @@ Expected function or array of functions, received type ${typeof value}.`
 		_: 1
 	}, 8, ["title", "description"]);
     }
-    var PlotPresetPanel = /*#__PURE__*/ _export_sfc(_sfc_main$F, [["render", _sfc_render$F], ["__scopeId", "data-v-b4847347"]]);
+    var PlotPresetPanel = /*#__PURE__*/ _export_sfc(_sfc_main$G, [["render", _sfc_render$G], ["__scopeId", "data-v-b4847347"]]);
 
-    var _sfc_main$E = /*@__PURE__*/ defineComponent({
+    var _sfc_main$F = /*@__PURE__*/ defineComponent({
         __name: 'TablePresetDrawer',
         props: {
             isOpen: { type: Boolean },
@@ -137343,14 +138378,14 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-v2-table-drawer__top-actions[data-v-c3883113] {\r\n  display: flex;\r\n  flex-wrap: wrap;\r\n  gap: 8px;\n}\n.acu-v2-manage-list[data-v-c3883113] {\r\n  list-style: none;\r\n  margin: 0;\r\n  padding: 0;\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 6px;\n}\n.acu-v2-manage-item[data-v-c3883113] {\r\n  display: flex;\r\n  align-items: center;\r\n  gap: 10px;\r\n  padding: 10px 12px;\r\n  border: 0;\r\n  border-bottom: 1px solid color-mix(in srgb, var(--acu-text-3) 14%, transparent);\r\n  border-radius: 0;\r\n  background: transparent;\n}\n.acu-v2-manage-item[data-v-c3883113]:last-child {\r\n  border-bottom: 0;\n}\n.acu-v2-manage-item__info[data-v-c3883113] {\r\n  flex: 1;\r\n  min-width: 0;\n}\n.acu-v2-manage-item__name[data-v-c3883113] {\r\n  display: block;\r\n  font-size: var(--acu-font-size-list-title, 13px);\r\n  line-height: var(--acu-line-height-body, 1.45);\r\n  font-weight: 500;\r\n  color: var(--acu-text-1);\r\n  overflow: hidden;\r\n  text-overflow: ellipsis;\r\n  white-space: nowrap;\n}\n.acu-v2-manage-item__meta[data-v-c3883113] {\r\n  display: block;\r\n  margin-top: 2px;\r\n  font-size: var(--acu-font-size-caption, 11px);\r\n  line-height: var(--acu-line-height-caption, 1.5);\r\n  color: var(--acu-text-3);\n}\n.acu-v2-manage-item__actions[data-v-c3883113] {\r\n  display: flex;\r\n  gap: 4px;\n}\n.acu-v2-table-drawer__empty[data-v-c3883113] {\r\n  margin: 12px 0;\n}\r\n\r\n", "src/presentation-v2/components/TablePresetDrawer.vue#style-0-c3883113");
     var TablePresetDrawer_vue_vue_type_style_index_0_scoped_c3883113_lang = null;
 
-    const _hoisted_1$E = { class: "acu-v2-table-drawer__top-actions" };
-    const _hoisted_2$x = {
+    const _hoisted_1$F = { class: "acu-v2-table-drawer__top-actions" };
+    const _hoisted_2$y = {
 	key: 1,
 	class: "acu-v2-manage-list"
     };
-    const _hoisted_3$r = { class: "acu-v2-manage-item__info" };
-    const _hoisted_4$p = { class: "acu-v2-manage-item__actions" };
-    function _sfc_render$E(_ctx, _cache, $props, $setup, $data, $options) {
+    const _hoisted_3$s = { class: "acu-v2-manage-item__info" };
+    const _hoisted_4$q = { class: "acu-v2-manage-item__actions" };
+    function _sfc_render$F(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createBlock($setup["AcuDrawer"], {
 		"is-open": $props.isOpen,
 		title: $props.title,
@@ -137369,7 +138404,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				)]),
 				_: 1
 			}, 8, ["kind"])) : createCommentVNode("v-if", true),
-			createBaseVNode("div", _hoisted_1$E, [createVNode($setup["AcuButton"], {
+			createBaseVNode("div", _hoisted_1$F, [createVNode($setup["AcuButton"], {
 				variant: "primary",
 				disabled: $props.busy,
 				onClick: _cache[0] || (_cache[0] = ($event) => _ctx.$emit("create-blank"))
@@ -137387,14 +138422,14 @@ Expected function or array of functions, received type ${typeof value}.`
 				)])]),
 				_: 1
 			}, 8, ["disabled"])]),
-			$props.presetMeta.length ? (openBlock(), createElementBlock("ul", _hoisted_2$x, [(openBlock(true), createElementBlock(
+			$props.presetMeta.length ? (openBlock(), createElementBlock("ul", _hoisted_2$y, [(openBlock(true), createElementBlock(
 				Fragment,
 				null,
 				renderList($props.presetMeta, (meta) => {
 					return openBlock(), createElementBlock("li", {
 						key: meta.name,
 						class: "acu-v2-manage-item"
-					}, [createBaseVNode("div", _hoisted_3$r, [createVNode(
+					}, [createBaseVNode("div", _hoisted_3$s, [createVNode(
 						$setup["AcuText"],
 						{
 							as: "span",
@@ -137446,7 +138481,7 @@ Expected function or array of functions, received type ${typeof value}.`
 						},
 						1024
 						/* DYNAMIC_SLOTS */
-					)]), createBaseVNode("div", _hoisted_4$p, [meta.kind === "runtime" ? (openBlock(), createElementBlock(
+					)]), createBaseVNode("div", _hoisted_4$q, [meta.kind === "runtime" ? (openBlock(), createElementBlock(
 						Fragment,
 						{ key: 0 },
 						[createCommentVNode(" 只读 runtime 项：仅导出，不渲染 star/rename/edit/delete "), createVNode($setup["AcuIconButton"], {
@@ -137532,7 +138567,7 @@ Expected function or array of functions, received type ${typeof value}.`
 		_: 1
 	}, 8, ["is-open", "title"]);
     }
-    var TablePresetDrawer = /*#__PURE__*/ _export_sfc(_sfc_main$E, [["render", _sfc_render$E], ["__scopeId", "data-v-c3883113"]]);
+    var TablePresetDrawer = /*#__PURE__*/ _export_sfc(_sfc_main$F, [["render", _sfc_render$F], ["__scopeId", "data-v-c3883113"]]);
 
     /**
      * root-shell-store — 顶层外壳状态（开关、挂载次数）
@@ -139571,7 +140606,7 @@ Expected function or array of functions, received type ${typeof value}.`
         },
     };
 
-    var _sfc_main$D = /*@__PURE__*/ defineComponent({
+    var _sfc_main$E = /*@__PURE__*/ defineComponent({
         __name: 'TableTemplatePresetPanel',
         setup(__props, { expose: __expose }) {
             __expose();
@@ -139593,11 +140628,11 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-table-template-panel__status-line[data-v-c1d089c4] {\r\n  margin: 0 0 10px;\r\n  font-size: var(--acu-font-size-body, 12px);\r\n  line-height: var(--acu-line-height-body, 1.45);\n}\n.acu-table-template-panel__preset-row[data-v-c1d089c4] {\r\n  display: grid;\r\n  grid-template-columns: minmax(0, 1fr) repeat(4, max-content);\r\n  gap: 6px;\r\n  align-items: stretch;\r\n  min-width: 0;\n}\n.acu-table-template-panel__action-area[data-v-c1d089c4] {\r\n  margin-top: 10px;\n}\n.acu-table-template-panel__visualizer-button[data-v-c1d089c4] {\r\n  width: 100%;\n}\r\n\r\n", "src/presentation-v2/components/TableTemplatePresetPanel.vue#style-0-c1d089c4");
     var TableTemplatePresetPanel_vue_vue_type_style_index_0_scoped_c1d089c4_lang = null;
 
-    const _hoisted_1$D = { class: "acu-text__value" };
-    const _hoisted_2$w = { class: "acu-text__value" };
-    const _hoisted_3$q = { class: "acu-table-template-panel__preset-row" };
-    const _hoisted_4$o = { class: "acu-table-template-panel__action-area" };
-    function _sfc_render$D(_ctx, _cache, $props, $setup, $data, $options) {
+    const _hoisted_1$E = { class: "acu-text__value" };
+    const _hoisted_2$x = { class: "acu-text__value" };
+    const _hoisted_3$r = { class: "acu-table-template-panel__preset-row" };
+    const _hoisted_4$p = { class: "acu-table-template-panel__action-area" };
+    function _sfc_render$E(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createBlock($setup["AcuPanel"], {
 		title: $setup.tableCopy.panels.templatePreset.title,
 		description: $setup.tableCopy.panels.templatePreset.description
@@ -139637,7 +140672,7 @@ Expected function or array of functions, received type ${typeof value}.`
 					)),
 					createBaseVNode(
 						"strong",
-						_hoisted_1$D,
+						_hoisted_1$E,
 						toDisplayString($setup.templates.selectedChatPresetLabel.value),
 						1
 						/* TEXT */
@@ -139651,7 +140686,7 @@ Expected function or array of functions, received type ${typeof value}.`
 							/* CACHED */
 						)), createBaseVNode(
 							"strong",
-							_hoisted_2$w,
+							_hoisted_2$x,
 							toDisplayString($setup.templates.selectedGlobalPreset.value),
 							1
 							/* TEXT */
@@ -139697,7 +140732,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				]),
 				_: 1
 			}),
-			createBaseVNode("div", _hoisted_3$q, [
+			createBaseVNode("div", _hoisted_3$r, [
 				createVNode($setup["AcuPresetDropdown"], {
 					items: $setup.templates.chatPresetItems.value,
 					"model-value": $setup.templates.selectedChatPreset.value,
@@ -139747,7 +140782,7 @@ Expected function or array of functions, received type ${typeof value}.`
 					onClick: $setup.management.openManage
 				}, null, 8, ["disabled", "onClick"])
 			]),
-			createBaseVNode("div", _hoisted_4$o, [createVNode($setup["AcuButton"], {
+			createBaseVNode("div", _hoisted_4$p, [createVNode($setup["AcuButton"], {
 				variant: "primary",
 				class: "acu-table-template-panel__visualizer-button",
 				title: "打开可视化表格编辑器",
@@ -139795,7 +140830,7 @@ Expected function or array of functions, received type ${typeof value}.`
 		_: 1
 	}, 8, ["title", "description"]);
     }
-    var TableTemplatePresetPanel = /*#__PURE__*/ _export_sfc(_sfc_main$D, [["render", _sfc_render$D], ["__scopeId", "data-v-c1d089c4"]]);
+    var TableTemplatePresetPanel = /*#__PURE__*/ _export_sfc(_sfc_main$E, [["render", _sfc_render$E], ["__scopeId", "data-v-c1d089c4"]]);
 
     const basicConfigCopy = {
         nav: {
@@ -139806,7 +140841,7 @@ Expected function or array of functions, received type ${typeof value}.`
         },
     };
 
-    var _sfc_main$C = /*@__PURE__*/ defineComponent({
+    var _sfc_main$D = /*@__PURE__*/ defineComponent({
         __name: 'BasicConfigPage',
         setup(__props, { expose: __expose }) {
             __expose();
@@ -139825,9 +140860,9 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-v2-basic-config-page[data-v-f7cbbc38] {\r\n  min-height: 100%;\r\n  min-width: 0;\r\n  padding: 20px;\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 18px;\n}\n.acu-v2-basic-config-page__grid[data-v-f7cbbc38] {\r\n  grid-template-areas:\r\n    \"api update\"\r\n    \"api table\"\r\n    \"api plot\";\n}\n.acu-v2-basic-config-page__api[data-v-f7cbbc38] {\r\n  grid-area: api;\n}\n.acu-v2-basic-config-page__update[data-v-f7cbbc38] {\r\n  grid-area: update;\n}\n.acu-v2-basic-config-page__table[data-v-f7cbbc38] {\r\n  grid-area: table;\n}\n.acu-v2-basic-config-page__plot[data-v-f7cbbc38] {\r\n  grid-area: plot;\n}\n@media (max-width: 860px) {\n.acu-v2-basic-config-page[data-v-f7cbbc38] {\r\n    padding: 14px;\n}\n.acu-v2-basic-config-page__grid[data-v-f7cbbc38] {\r\n    grid-template-areas:\r\n      \"api\"\r\n      \"update\"\r\n      \"table\"\r\n      \"plot\";\n}\n}\r\n", "src/presentation-v2/pages/BasicConfigPage.vue#style-0-f7cbbc38");
     var BasicConfigPage_vue_vue_type_style_index_0_scoped_f7cbbc38_lang = null;
 
-    const _hoisted_1$C = { class: "acu-v2-basic-config-page" };
-    function _sfc_render$C(_ctx, _cache, $props, $setup, $data, $options) {
-	return openBlock(), createElementBlock("section", _hoisted_1$C, [createVNode($setup["AcuMobilePanelNav"], { items: $setup.panelNavItems }), createVNode($setup["AcuPanelGrid"], { class: "acu-v2-basic-config-page__grid" }, {
+    const _hoisted_1$D = { class: "acu-v2-basic-config-page" };
+    function _sfc_render$D(_ctx, _cache, $props, $setup, $data, $options) {
+	return openBlock(), createElementBlock("section", _hoisted_1$D, [createVNode($setup["AcuMobilePanelNav"], { items: $setup.panelNavItems }), createVNode($setup["AcuPanelGrid"], { class: "acu-v2-basic-config-page__grid" }, {
 		default: withCtx(() => [
 			createVNode($setup["ApiConfigPanel"], {
 				id: "basic-config-api-panel",
@@ -139850,7 +140885,7 @@ Expected function or array of functions, received type ${typeof value}.`
 		_: 1
 	})]);
     }
-    var BasicConfigPage = /*#__PURE__*/ _export_sfc(_sfc_main$C, [["render", _sfc_render$C], ["__scopeId", "data-v-f7cbbc38"]]);
+    var BasicConfigPage = /*#__PURE__*/ _export_sfc(_sfc_main$D, [["render", _sfc_render$D], ["__scopeId", "data-v-f7cbbc38"]]);
 
     const dashboardCopy = {
         pageTitle: "仪表盘",
@@ -140108,7 +141143,7 @@ Expected function or array of functions, received type ${typeof value}.`
         },
     };
 
-    var _sfc_main$B = /*@__PURE__*/ defineComponent({
+    var _sfc_main$C = /*@__PURE__*/ defineComponent({
         __name: 'DashboardStorageModeSection',
         props: {
             options: {},
@@ -140144,28 +141179,28 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-dashboard-storage-mode[data-v-12a63c98] {\r\n  min-width: 0;\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 6px;\n}\n.acu-dashboard-storage-mode__head[data-v-12a63c98] {\r\n  min-width: 0;\r\n  display: flex;\r\n  align-items: center;\r\n  justify-content: space-between;\r\n  gap: 12px;\n}\n.acu-dashboard-storage-mode__label[data-v-12a63c98] {\r\n  min-width: 0;\r\n  color: var(--acu-text-1);\r\n  font-size: var(--acu-font-size-body-lg, 13px);\r\n  font-weight: 500;\n}\n.acu-dashboard-storage-mode__desc-main[data-v-12a63c98] {\r\n  margin: 0;\r\n  color: var(--acu-text-3);\r\n  font-size: var(--acu-font-size-caption, 11px);\r\n  line-height: 1.5;\n}\n.acu-dashboard-storage-mode__switch[data-v-12a63c98] {\r\n  flex: 0 0 auto;\r\n  width: 92px;\n}\n.acu-dashboard-storage-mode__cards[data-v-12a63c98] {\r\n  min-width: 0;\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 4px;\r\n  margin-top: 4px;\n}\n.acu-dashboard-storage-mode__card[data-v-12a63c98] {\r\n  position: relative;\r\n  min-width: 0;\r\n  padding: 5px 0 5px 8px;\r\n  border: 0;\r\n  border-radius: var(--acu-radius-sm);\r\n  background: transparent;\r\n  display: grid;\r\n  grid-template-columns: 26px minmax(0, 1fr);\r\n  gap: 8px;\r\n  align-items: center;\r\n  transition:\r\n    background 0.15s ease,\r\n    box-shadow 0.15s ease;\n}\n.acu-dashboard-storage-mode__card--active[data-v-12a63c98] {\r\n  background: color-mix(in srgb, var(--acu-accent) 8%, transparent);\r\n  box-shadow:\r\n    inset 0 0 0 1px\r\n    color-mix(in srgb, var(--acu-accent) 30%, transparent);\n}\n.acu-dashboard-storage-mode__icon[data-v-12a63c98] {\r\n  width: 26px;\r\n  height: 26px;\r\n  border-radius: var(--acu-radius-sm);\r\n  background: transparent;\r\n  color: var(--acu-text-3);\r\n  display: inline-flex;\r\n  align-items: center;\r\n  justify-content: center;\r\n  font-size: 15px;\n}\n.acu-dashboard-storage-mode__card--active .acu-dashboard-storage-mode__icon[data-v-12a63c98] {\r\n  color: var(--acu-accent);\r\n  background: transparent;\n}\n.acu-dashboard-storage-mode__body[data-v-12a63c98] {\r\n  min-width: 0;\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 4px;\n}\n.acu-dashboard-storage-mode__card-head[data-v-12a63c98] {\r\n  min-width: 0;\r\n  display: flex;\r\n  align-items: center;\r\n  flex-wrap: wrap;\r\n  gap: 6px;\n}\n.acu-dashboard-storage-mode__name[data-v-12a63c98] {\r\n  min-width: 0;\r\n  color: var(--acu-text-1);\r\n  font-size: var(--acu-font-size-body, 12px);\r\n  font-weight: 600;\r\n  line-height: 1.25;\n}\n.acu-dashboard-storage-mode__badge[data-v-12a63c98] {\r\n  display: inline-flex;\r\n  align-items: center;\r\n  min-height: 18px;\r\n  padding: 1px 6px;\r\n  border-radius: var(--acu-radius-sm);\r\n  background: color-mix(in srgb, var(--acu-text-3) 16%, transparent);\r\n  color: var(--acu-text-2);\r\n  font-size: var(--acu-font-size-micro, 10px);\r\n  line-height: 1.2;\r\n  white-space: nowrap;\n}\n.acu-dashboard-storage-mode__card--active .acu-dashboard-storage-mode__badge[data-v-12a63c98] {\r\n  background: color-mix(in srgb, var(--acu-accent) 16%, transparent);\r\n  color: var(--acu-accent);\n}\n.acu-dashboard-storage-mode__desc[data-v-12a63c98] {\r\n  color: var(--acu-text-3);\r\n  font-size: var(--acu-font-size-caption, 11px);\r\n  line-height: 1.5;\n}\n@media (max-width: 640px) {\n.acu-dashboard-storage-mode__head[data-v-12a63c98] {\r\n    align-items: center;\n}\n.acu-dashboard-storage-mode__switch[data-v-12a63c98] {\r\n    width: 88px;\n}\n.acu-dashboard-storage-mode__card[data-v-12a63c98] {\r\n    grid-template-columns: minmax(0, 1fr);\n}\n.acu-dashboard-storage-mode__icon[data-v-12a63c98] {\r\n    display: none;\n}\n}\r\n", "src/presentation-v2/components/DashboardStorageModeSection.vue#style-0-12a63c98");
     var DashboardStorageModeSection_vue_vue_type_style_index_0_scoped_12a63c98_lang = null;
 
-    const _hoisted_1$B = ["aria-label"];
-    const _hoisted_2$v = { class: "acu-dashboard-storage-mode__head" };
-    const _hoisted_3$p = { class: "acu-dashboard-storage-mode__label" };
-    const _hoisted_4$n = { class: "acu-dashboard-storage-mode__desc-main" };
-    const _hoisted_5$j = { class: "acu-dashboard-storage-mode__cards" };
-    const _hoisted_6$i = {
+    const _hoisted_1$C = ["aria-label"];
+    const _hoisted_2$w = { class: "acu-dashboard-storage-mode__head" };
+    const _hoisted_3$q = { class: "acu-dashboard-storage-mode__label" };
+    const _hoisted_4$o = { class: "acu-dashboard-storage-mode__desc-main" };
+    const _hoisted_5$k = { class: "acu-dashboard-storage-mode__cards" };
+    const _hoisted_6$j = {
 	class: "acu-dashboard-storage-mode__icon",
 	"aria-hidden": "true"
     };
-    const _hoisted_7$f = { class: "acu-dashboard-storage-mode__body" };
-    const _hoisted_8$e = { class: "acu-dashboard-storage-mode__card-head" };
-    const _hoisted_9$c = { class: "acu-dashboard-storage-mode__name" };
-    const _hoisted_10$c = { class: "acu-dashboard-storage-mode__badge" };
-    const _hoisted_11$b = { class: "acu-dashboard-storage-mode__desc" };
-    function _sfc_render$B(_ctx, _cache, $props, $setup, $data, $options) {
+    const _hoisted_7$g = { class: "acu-dashboard-storage-mode__body" };
+    const _hoisted_8$f = { class: "acu-dashboard-storage-mode__card-head" };
+    const _hoisted_9$d = { class: "acu-dashboard-storage-mode__name" };
+    const _hoisted_10$d = { class: "acu-dashboard-storage-mode__badge" };
+    const _hoisted_11$c = { class: "acu-dashboard-storage-mode__desc" };
+    function _sfc_render$C(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createElementBlock("section", {
 		class: "acu-dashboard-storage-mode",
 		"aria-label": $setup.dashboardCopy.storage.sectionLabel
 	}, [
-		createBaseVNode("div", _hoisted_2$v, [createBaseVNode(
+		createBaseVNode("div", _hoisted_2$w, [createBaseVNode(
 			"span",
-			_hoisted_3$p,
+			_hoisted_3$q,
 			toDisplayString($setup.dashboardCopy.storage.sectionLabel),
 			1
 			/* TEXT */
@@ -140183,12 +141218,12 @@ Expected function or array of functions, received type ${typeof value}.`
 		])]),
 		createBaseVNode(
 			"p",
-			_hoisted_4$n,
+			_hoisted_4$o,
 			toDisplayString($setup.dashboardCopy.storage.description),
 			1
 			/* TEXT */
 		),
-		createBaseVNode("div", _hoisted_5$j, [(openBlock(true), createElementBlock(
+		createBaseVNode("div", _hoisted_5$k, [(openBlock(true), createElementBlock(
 			Fragment,
 			null,
 			renderList($setup.decoratedOptions, (option) => {
@@ -140198,27 +141233,27 @@ Expected function or array of functions, received type ${typeof value}.`
 						key: option.value,
 						class: normalizeClass(["acu-dashboard-storage-mode__card", { "acu-dashboard-storage-mode__card--active": option.value === $props.modelValue }])
 					},
-					[createBaseVNode("span", _hoisted_6$i, [createBaseVNode(
+					[createBaseVNode("span", _hoisted_6$j, [createBaseVNode(
 						"i",
 						{ class: normalizeClass(option.iconClass) },
 						null,
 						2
 						/* CLASS */
-					)]), createBaseVNode("span", _hoisted_7$f, [createBaseVNode("span", _hoisted_8$e, [createBaseVNode(
+					)]), createBaseVNode("span", _hoisted_7$g, [createBaseVNode("span", _hoisted_8$f, [createBaseVNode(
 						"span",
-						_hoisted_9$c,
+						_hoisted_9$d,
 						toDisplayString(option.label),
 						1
 						/* TEXT */
 					), createBaseVNode(
 						"span",
-						_hoisted_10$c,
+						_hoisted_10$d,
 						toDisplayString(option.badge),
 						1
 						/* TEXT */
 					)]), createBaseVNode(
 						"span",
-						_hoisted_11$b,
+						_hoisted_11$c,
 						toDisplayString(option.description),
 						1
 						/* TEXT */
@@ -140230,11 +141265,11 @@ Expected function or array of functions, received type ${typeof value}.`
 			128
 			/* KEYED_FRAGMENT */
 		))])
-	], 8, _hoisted_1$B);
+	], 8, _hoisted_1$C);
     }
-    var DashboardStorageModeSection = /*#__PURE__*/ _export_sfc(_sfc_main$B, [["render", _sfc_render$B], ["__scopeId", "data-v-12a63c98"]]);
+    var DashboardStorageModeSection = /*#__PURE__*/ _export_sfc(_sfc_main$C, [["render", _sfc_render$C], ["__scopeId", "data-v-12a63c98"]]);
 
-    var _sfc_main$A = /*@__PURE__*/ defineComponent({
+    var _sfc_main$B = /*@__PURE__*/ defineComponent({
         __name: 'DashboardToggleRow',
         props: {
             item: {}
@@ -140258,17 +141293,17 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-dashboard-toggle-row[data-v-b8c9bc26] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 4px;\n}\n.acu-dashboard-toggle-row__head[data-v-b8c9bc26] {\r\n  display: flex;\r\n  align-items: center;\r\n  justify-content: space-between;\r\n  gap: 12px;\n}\n.acu-dashboard-toggle-row__label[data-v-b8c9bc26] {\r\n  font-size: var(--acu-font-size-body-lg, 13px);\r\n  font-weight: 500;\r\n  color: var(--acu-text-1);\r\n  min-width: 0;\n}\n.acu-dashboard-toggle-row__desc[data-v-b8c9bc26] {\r\n  margin: 0;\r\n  font-size: var(--acu-font-size-caption, 11px);\r\n  line-height: 1.5;\r\n  color: var(--acu-text-3);\n}\r\n", "src/presentation-v2/components/DashboardToggleRow.vue#style-0-b8c9bc26");
     var DashboardToggleRow_vue_vue_type_style_index_0_scoped_b8c9bc26_lang = null;
 
-    const _hoisted_1$A = { class: "acu-dashboard-toggle-row" };
-    const _hoisted_2$u = { class: "acu-dashboard-toggle-row__head" };
-    const _hoisted_3$o = { class: "acu-dashboard-toggle-row__label" };
-    const _hoisted_4$m = {
+    const _hoisted_1$B = { class: "acu-dashboard-toggle-row" };
+    const _hoisted_2$v = { class: "acu-dashboard-toggle-row__head" };
+    const _hoisted_3$p = { class: "acu-dashboard-toggle-row__label" };
+    const _hoisted_4$n = {
 	key: 0,
 	class: "acu-dashboard-toggle-row__desc"
     };
-    function _sfc_render$A(_ctx, _cache, $props, $setup, $data, $options) {
-	return openBlock(), createElementBlock("div", _hoisted_1$A, [createBaseVNode("div", _hoisted_2$u, [createBaseVNode(
+    function _sfc_render$B(_ctx, _cache, $props, $setup, $data, $options) {
+	return openBlock(), createElementBlock("div", _hoisted_1$B, [createBaseVNode("div", _hoisted_2$v, [createBaseVNode(
 		"span",
-		_hoisted_3$o,
+		_hoisted_3$p,
 		toDisplayString($props.item.label),
 		1
 		/* TEXT */
@@ -140285,13 +141320,13 @@ Expected function or array of functions, received type ${typeof value}.`
 		"disabled"
 	])]), $props.item.description ? (openBlock(), createElementBlock(
 		"p",
-		_hoisted_4$m,
+		_hoisted_4$n,
 		toDisplayString($props.item.description),
 		1
 		/* TEXT */
 	)) : createCommentVNode("v-if", true)]);
     }
-    var ToggleRow = /*#__PURE__*/ _export_sfc(_sfc_main$A, [["render", _sfc_render$A], ["__scopeId", "data-v-b8c9bc26"]]);
+    var ToggleRow = /*#__PURE__*/ _export_sfc(_sfc_main$B, [["render", _sfc_render$B], ["__scopeId", "data-v-b8c9bc26"]]);
 
     const FLIGHT_MODE_BIG_SUMMARY_ENTRY_PLACEMENT_ACU = {
         position: 'at_depth_as_system',
@@ -141433,7 +142468,7 @@ Expected function or array of functions, received type ${typeof value}.`
         }
     }
 
-    var _sfc_main$z = /*@__PURE__*/ defineComponent({
+    var _sfc_main$A = /*@__PURE__*/ defineComponent({
         __name: 'DashboardPage',
         setup(__props, { expose: __expose }) {
             __expose();
@@ -141537,23 +142572,23 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-v2-dashboard-page[data-v-8ff0640c] {\r\n  min-height: 100%;\r\n  min-width: 0;\r\n  padding: 20px;\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 18px;\n}\n.acu-v2-dashboard-page__toggle-list[data-v-8ff0640c] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 14px;\r\n  margin-top: 14px;\n}\n.acu-v2-dashboard-page__health-list[data-v-8ff0640c] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 10px;\r\n  min-width: 0;\n}\n.acu-v2-dashboard-page__health-item[data-v-8ff0640c] {\r\n  min-width: 0;\r\n  display: grid;\r\n  grid-template-columns: 30px minmax(0, 1fr) max-content;\r\n  column-gap: 10px;\r\n  row-gap: 8px;\r\n  align-items: center;\r\n  padding: 10px;\r\n  border: 1px solid var(--acu-border);\r\n  border-radius: var(--acu-radius-md);\r\n  background: var(--acu-bg-1);\r\n  transition:\r\n    border-color 0.15s ease,\r\n    background 0.15s ease;\n}\n.acu-v2-dashboard-page__health-item--error[data-v-8ff0640c] {\r\n  border-color: color-mix(in srgb, var(--acu-danger) 38%, var(--acu-border));\n}\n.acu-v2-dashboard-page__health-icon[data-v-8ff0640c] {\r\n  width: 30px;\r\n  height: 30px;\r\n  display: inline-flex;\r\n  align-items: center;\r\n  justify-content: center;\r\n  border-radius: var(--acu-radius-sm);\r\n  background: var(--acu-bg-2);\r\n  color: var(--acu-text-2);\n}\n.acu-v2-dashboard-page__health-item--ok .acu-v2-dashboard-page__health-icon[data-v-8ff0640c] {\r\n  color: var(--acu-success);\r\n  background: color-mix(in srgb, var(--acu-success) 10%, transparent);\n}\n.acu-v2-dashboard-page__health-item--warning\r\n  .acu-v2-dashboard-page__health-icon[data-v-8ff0640c] {\r\n  color: var(--acu-warning);\r\n  background: color-mix(in srgb, var(--acu-warning) 12%, transparent);\n}\n.acu-v2-dashboard-page__health-item--error .acu-v2-dashboard-page__health-icon[data-v-8ff0640c] {\r\n  color: var(--acu-danger);\r\n  background: color-mix(in srgb, var(--acu-danger) 12%, transparent);\n}\n.acu-v2-dashboard-page__health-body[data-v-8ff0640c] {\r\n  min-width: 0;\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 4px;\n}\n.acu-v2-dashboard-page__health-heading[data-v-8ff0640c] {\r\n  min-width: 0;\n}\n.acu-v2-dashboard-page__health-heading strong[data-v-8ff0640c] {\r\n  min-width: 0;\r\n  color: var(--acu-text-1);\r\n  font-size: var(--acu-font-size-body-lg, 13px);\r\n  font-weight: 650;\r\n  overflow: hidden;\r\n  text-overflow: ellipsis;\r\n  white-space: nowrap;\n}\n.acu-v2-dashboard-page__health-body p[data-v-8ff0640c] {\r\n  margin: 0;\r\n  color: var(--acu-text-2);\r\n  font-size: var(--acu-font-size-body, 12px);\r\n  line-height: 1.55;\n}\n.acu-v2-dashboard-page__health-side[data-v-8ff0640c] {\r\n  min-width: 0;\r\n  display: flex;\r\n  flex-direction: column;\r\n  align-items: flex-end;\r\n  gap: 8px;\r\n  justify-self: end;\n}\n.acu-v2-dashboard-page__health-action[data-v-8ff0640c] {\r\n  white-space: nowrap;\n}\n@media (max-width: 860px) {\n.acu-v2-dashboard-page[data-v-8ff0640c] {\r\n    padding: 14px;\n}\n.acu-v2-dashboard-page__health-item[data-v-8ff0640c] {\r\n    grid-template-columns: 30px minmax(0, 1fr);\r\n    align-items: center;\n}\n.acu-v2-dashboard-page__health-side[data-v-8ff0640c] {\r\n    grid-column: 2;\r\n    align-items: flex-start;\r\n    justify-self: start;\r\n    flex-direction: row;\r\n    flex-wrap: wrap;\n}\n.acu-v2-dashboard-page__health-action[data-v-8ff0640c] {\r\n    justify-self: start;\n}\n}\r\n", "src/presentation-v2/pages/DashboardPage.vue#style-0-8ff0640c");
     var DashboardPage_vue_vue_type_style_index_0_scoped_8ff0640c_lang = null;
 
-    const _hoisted_1$z = { class: "acu-v2-dashboard-page" };
-    const _hoisted_2$t = { class: "acu-v2-dashboard-page__health-list" };
-    const _hoisted_3$n = {
+    const _hoisted_1$A = { class: "acu-v2-dashboard-page" };
+    const _hoisted_2$u = { class: "acu-v2-dashboard-page__health-list" };
+    const _hoisted_3$o = {
 	class: "acu-v2-dashboard-page__health-icon",
 	"aria-hidden": "true"
     };
-    const _hoisted_4$l = { class: "acu-v2-dashboard-page__health-body" };
-    const _hoisted_5$i = { class: "acu-v2-dashboard-page__health-heading" };
-    const _hoisted_6$h = { class: "acu-v2-dashboard-page__health-side" };
-    const _hoisted_7$e = ["data-acu-toggle-group"];
-    function _sfc_render$z(_ctx, _cache, $props, $setup, $data, $options) {
-	return openBlock(), createElementBlock("section", _hoisted_1$z, [createVNode($setup["AcuPanelGrid"], { class: "acu-v2-dashboard-page__grid" }, {
+    const _hoisted_4$m = { class: "acu-v2-dashboard-page__health-body" };
+    const _hoisted_5$j = { class: "acu-v2-dashboard-page__health-heading" };
+    const _hoisted_6$i = { class: "acu-v2-dashboard-page__health-side" };
+    const _hoisted_7$f = ["data-acu-toggle-group"];
+    function _sfc_render$A(_ctx, _cache, $props, $setup, $data, $options) {
+	return openBlock(), createElementBlock("section", _hoisted_1$A, [createVNode($setup["AcuPanelGrid"], { class: "acu-v2-dashboard-page__grid" }, {
 		default: withCtx(() => [createVNode($setup["AcuPanel"], {
 			title: $setup.dashboardCopy.panels.healthTitle,
 			description: $setup.dashboardCopy.panels.healthDescription
 		}, {
-			default: withCtx(() => [createBaseVNode("div", _hoisted_2$t, [(openBlock(true), createElementBlock(
+			default: withCtx(() => [createBaseVNode("div", _hoisted_2$u, [(openBlock(true), createElementBlock(
 				Fragment,
 				null,
 				renderList($setup.dashboard.healthItems.value, (item) => {
@@ -141564,14 +142599,14 @@ Expected function or array of functions, received type ${typeof value}.`
 							class: normalizeClass(["acu-v2-dashboard-page__health-item", `acu-v2-dashboard-page__health-item--${item.kind}`])
 						},
 						[
-							createBaseVNode("div", _hoisted_3$n, [createBaseVNode(
+							createBaseVNode("div", _hoisted_3$o, [createBaseVNode(
 								"i",
 								{ class: normalizeClass(item.iconClass) },
 								null,
 								2
 								/* CLASS */
 							)]),
-							createBaseVNode("div", _hoisted_4$l, [createBaseVNode("div", _hoisted_5$i, [createBaseVNode(
+							createBaseVNode("div", _hoisted_4$m, [createBaseVNode("div", _hoisted_5$j, [createBaseVNode(
 								"strong",
 								null,
 								toDisplayString(item.title),
@@ -141584,7 +142619,7 @@ Expected function or array of functions, received type ${typeof value}.`
 								1
 								/* TEXT */
 							)]),
-							createBaseVNode("div", _hoisted_6$h, [createVNode($setup["AcuBadge"], { variant: item.badgeVariant }, {
+							createBaseVNode("div", _hoisted_6$i, [createVNode($setup["AcuBadge"], { variant: item.badgeVariant }, {
 								default: withCtx(() => [createTextVNode(
 									toDisplayString(item.badge),
 									1
@@ -141680,15 +142715,15 @@ Expected function or array of functions, received type ${typeof value}.`
 				],
 				64
 				/* STABLE_FRAGMENT */
-			))], 8, _hoisted_7$e)]),
+			))], 8, _hoisted_7$f)]),
 			_: 1
 		}, 8, ["title", "description"])]),
 		_: 1
 	})]);
     }
-    var DashboardPage = /*#__PURE__*/ _export_sfc(_sfc_main$z, [["render", _sfc_render$z], ["__scopeId", "data-v-8ff0640c"]]);
+    var DashboardPage = /*#__PURE__*/ _export_sfc(_sfc_main$A, [["render", _sfc_render$A], ["__scopeId", "data-v-8ff0640c"]]);
 
-    var _sfc_main$y = /*@__PURE__*/ defineComponent({
+    var _sfc_main$z = /*@__PURE__*/ defineComponent({
         __name: 'TableSelector',
         props: {
             sheetKeys: {},
@@ -141726,29 +142761,29 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-v2-table-selector[data-v-d188b9fa] { display: flex; flex-direction: column; gap: 8px; min-width: 0;\n}\n.acu-v2-table-selector__empty[data-v-d188b9fa] {\r\n  padding: 10px 0; color: var(--acu-text-3); font-size: var(--acu-font-size-body, 12px);\r\n  border: 0;\r\n  border-top: 1px solid color-mix(in srgb, var(--acu-text-3) 14%, transparent);\r\n  border-bottom: 1px solid color-mix(in srgb, var(--acu-text-3) 14%, transparent);\r\n  border-radius: 0;\r\n  background: transparent;\n}\n.acu-v2-table-selector__actions[data-v-d188b9fa] { display: flex; align-items: center; gap: 8px; flex-wrap: wrap;\n}\n.acu-v2-table-selector__count[data-v-d188b9fa] { color: var(--acu-text-3); font-size: var(--acu-font-size-body, 12px);\n}\n.acu-v2-table-selector__grid[data-v-d188b9fa] {\r\n  display: grid; gap: 6px;\r\n  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));\r\n  max-height: 240px; overflow: auto;\r\n  padding: 0;\r\n  border: 0; border-radius: 0;\r\n  background: transparent;\n}\n.acu-v2-table-selector__item[data-v-d188b9fa] {\r\n  padding: 8px 10px;\r\n  border: 0; border-radius: var(--acu-radius-sm);\r\n  background: transparent; min-width: 0;\n}\r\n", "src/presentation-v2/components/TableSelector.vue#style-0-d188b9fa");
     var TableSelector_vue_vue_type_style_index_0_scoped_d188b9fa_lang = null;
 
-    const _hoisted_1$y = { class: "acu-v2-table-selector" };
-    const _hoisted_2$s = {
+    const _hoisted_1$z = { class: "acu-v2-table-selector" };
+    const _hoisted_2$t = {
 	key: 0,
 	class: "acu-v2-table-selector__empty"
     };
-    const _hoisted_3$m = { class: "acu-v2-table-selector__actions" };
-    const _hoisted_4$k = { class: "acu-v2-table-selector__count" };
-    const _hoisted_5$h = {
+    const _hoisted_3$n = { class: "acu-v2-table-selector__actions" };
+    const _hoisted_4$l = { class: "acu-v2-table-selector__count" };
+    const _hoisted_5$i = {
 	key: 0,
 	class: "acu-v2-table-selector__readonly-hint"
     };
-    const _hoisted_6$g = { class: "acu-v2-table-selector__grid" };
-    function _sfc_render$y(_ctx, _cache, $props, $setup, $data, $options) {
-	return openBlock(), createElementBlock("div", _hoisted_1$y, [!$props.sheetKeys.length ? (openBlock(), createElementBlock(
+    const _hoisted_6$h = { class: "acu-v2-table-selector__grid" };
+    function _sfc_render$z(_ctx, _cache, $props, $setup, $data, $options) {
+	return openBlock(), createElementBlock("div", _hoisted_1$z, [!$props.sheetKeys.length ? (openBlock(), createElementBlock(
 		"div",
-		_hoisted_2$s,
+		_hoisted_2$t,
 		toDisplayString($setup.emptyText),
 		1
 		/* TEXT */
 	)) : (openBlock(), createElementBlock(
 		Fragment,
 		{ key: 1 },
-		[createBaseVNode("div", _hoisted_3$m, [
+		[createBaseVNode("div", _hoisted_3$n, [
 			createVNode($setup["AcuButton"], {
 				size: "sm",
 				disabled: $props.disabled,
@@ -141775,13 +142810,13 @@ Expected function or array of functions, received type ${typeof value}.`
 			}, 8, ["disabled"]),
 			createBaseVNode(
 				"span",
-				_hoisted_4$k,
+				_hoisted_4$l,
 				"已选 " + toDisplayString($props.selectedKeys.length) + " / " + toDisplayString($props.sheetKeys.length),
 				1
 				/* TEXT */
 			),
-			$props.disabled ? (openBlock(), createElementBlock("span", _hoisted_5$h, "仅展示模板：数据库运行时未加载，暂不可选择执行目标")) : createCommentVNode("v-if", true)
-		]), createBaseVNode("div", _hoisted_6$g, [(openBlock(true), createElementBlock(
+			$props.disabled ? (openBlock(), createElementBlock("span", _hoisted_5$i, "仅展示模板：数据库运行时未加载，暂不可选择执行目标")) : createCommentVNode("v-if", true)
+		]), createBaseVNode("div", _hoisted_6$h, [(openBlock(true), createElementBlock(
 			Fragment,
 			null,
 			renderList($props.sheetKeys, (key) => {
@@ -141807,7 +142842,7 @@ Expected function or array of functions, received type ${typeof value}.`
 		/* STABLE_FRAGMENT */
 	))]);
     }
-    var TableSelector = /*#__PURE__*/ _export_sfc(_sfc_main$y, [["render", _sfc_render$y], ["__scopeId", "data-v-d188b9fa"]]);
+    var TableSelector = /*#__PURE__*/ _export_sfc(_sfc_main$z, [["render", _sfc_render$z], ["__scopeId", "data-v-d188b9fa"]]);
 
     function currentSheetKeys() {
         try {
@@ -142417,7 +143452,7 @@ Expected function or array of functions, received type ${typeof value}.`
         };
     }
 
-    var _sfc_main$x = /*@__PURE__*/ defineComponent({
+    var _sfc_main$y = /*@__PURE__*/ defineComponent({
         __name: 'FormFillPage',
         setup(__props, { expose: __expose }) {
             __expose();
@@ -142451,19 +143486,19 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-v2-form-fill-page[data-v-10dc4831] {\r\n  min-height: 100%;\r\n  min-width: 0;\r\n  padding: 20px;\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 18px;\n}\n.acu-v2-form-fill-page__grid[data-v-10dc4831] {\r\n  grid-template-areas:\r\n    \"status update\"\r\n    \"manual template\"\r\n    \"manual template\";\n}\n.acu-v2-form-fill-page__panel--status[data-v-10dc4831] {\r\n  grid-area: status;\n}\n.acu-v2-form-fill-page__panel--update[data-v-10dc4831] {\r\n  grid-area: update;\n}\n.acu-v2-form-fill-page__panel--template[data-v-10dc4831] {\r\n  grid-area: template;\n}\n.acu-v2-form-fill-page__panel--manual[data-v-10dc4831] {\r\n  grid-area: manual;\n}\n.acu-v2-form-fill-page__manual-number-grid[data-v-10dc4831] {\r\n  display: grid;\r\n  grid-template-columns: repeat(2, minmax(0, 1fr));\r\n  gap: 10px;\n}\n.acu-v2-form-fill-page__status-line[data-v-10dc4831] {\r\n  margin: 0 0 10px;\r\n  font-size: var(--acu-font-size-body, 12px);\r\n  line-height: var(--acu-line-height-body, 1.45);\n}\n.acu-v2-form-fill-page__status-chat[data-v-10dc4831] {\r\n  max-width: min(42ch, 100%);\r\n  overflow: hidden;\r\n  text-overflow: ellipsis;\r\n  white-space: nowrap;\n}\n.acu-v2-form-fill-page__checkpoint-label[data-v-10dc4831] {\r\n  color: var(--acu-accent);\n}\n.acu-v2-form-fill-page__manual-extra[data-v-10dc4831] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 8px;\n}\n.acu-v2-form-fill-page__checkpoint-risk[data-v-10dc4831] {\r\n  color: var(--acu-danger);\r\n  font-weight: 700;\n}\n.acu-v2-form-fill-page__table-wrap[data-v-10dc4831] {\r\n  min-width: 0;\r\n  overflow: auto;\r\n  border: 0;\r\n  border-radius: var(--acu-radius-sm);\r\n  background: var(--acu-bg-0);\n}\n.acu-v2-form-fill-page__status-table[data-v-10dc4831] {\r\n  width: 100%;\r\n  border-collapse: collapse;\r\n  min-width: 560px;\r\n  font-size: var(--acu-font-size-body, 12px);\n}\n.acu-v2-form-fill-page__status-table th[data-v-10dc4831],\r\n.acu-v2-form-fill-page__status-table td[data-v-10dc4831] {\r\n  padding: 8px 10px;\r\n  border-bottom: 1px solid var(--acu-border-2);\r\n  text-align: left;\n}\n.acu-v2-form-fill-page__status-table th[data-v-10dc4831] {\r\n  color: var(--acu-text-3);\r\n  font-weight: 600;\r\n  background: var(--acu-bg-1);\n}\n.acu-v2-form-fill-page__status-table td[data-v-10dc4831] {\r\n  color: var(--acu-text-2);\n}\n.acu-v2-form-fill-page__status-table tr:last-child td[data-v-10dc4831] {\r\n  border-bottom: 0;\n}\n.acu-v2-form-fill-page__status-row--ready td[data-v-10dc4831] {\r\n  color: var(--acu-text-1);\n}\n.acu-v2-form-fill-page__empty[data-v-10dc4831] {\r\n  text-align: center !important;\r\n  color: var(--acu-text-3) !important;\n}\n.acu-v2-form-fill-page__actions[data-v-10dc4831] {\r\n  display: flex;\r\n  justify-content: flex-end;\r\n  gap: 8px;\r\n  padding-top: 12px;\r\n  margin-top: 4px;\n}\n@media (max-width: 860px) {\n.acu-v2-form-fill-page[data-v-10dc4831] {\r\n    padding: 14px;\n}\n.acu-v2-form-fill-page__grid[data-v-10dc4831] {\r\n    grid-template-areas:\r\n      \"status\"\r\n      \"update\"\r\n      \"manual\"\r\n      \"template\";\n}\n.acu-v2-form-fill-page__manual-number-grid[data-v-10dc4831] {\r\n    grid-template-columns: 1fr;\n}\n}\r\n", "src/presentation-v2/pages/FormFillPage.vue#style-0-10dc4831");
     var FormFillPage_vue_vue_type_style_index_0_scoped_10dc4831_lang = null;
 
-    const _hoisted_1$x = { class: "acu-v2-form-fill-page" };
-    const _hoisted_2$r = ["title"];
-    const _hoisted_3$l = { class: "acu-text__value" };
-    const _hoisted_4$j = { class: "acu-text__value acu-v2-form-fill-page__checkpoint-label" };
-    const _hoisted_5$g = { class: "acu-v2-form-fill-page__table-wrap" };
-    const _hoisted_6$f = { class: "acu-v2-form-fill-page__status-table" };
-    const _hoisted_7$d = { key: 0 };
-    const _hoisted_8$d = { key: 1 };
-    const _hoisted_9$b = { class: "acu-v2-form-fill-page__manual-number-grid" };
-    const _hoisted_10$b = { class: "acu-v2-form-fill-page__manual-extra" };
-    const _hoisted_11$a = { class: "acu-v2-form-fill-page__actions" };
-    function _sfc_render$x(_ctx, _cache, $props, $setup, $data, $options) {
-	return openBlock(), createElementBlock("section", _hoisted_1$x, [createVNode($setup["AcuMobilePanelNav"], { items: $setup.panelNavItems }), createVNode($setup["AcuPanelGrid"], { class: "acu-v2-form-fill-page__grid" }, {
+    const _hoisted_1$y = { class: "acu-v2-form-fill-page" };
+    const _hoisted_2$s = ["title"];
+    const _hoisted_3$m = { class: "acu-text__value" };
+    const _hoisted_4$k = { class: "acu-text__value acu-v2-form-fill-page__checkpoint-label" };
+    const _hoisted_5$h = { class: "acu-v2-form-fill-page__table-wrap" };
+    const _hoisted_6$g = { class: "acu-v2-form-fill-page__status-table" };
+    const _hoisted_7$e = { key: 0 };
+    const _hoisted_8$e = { key: 1 };
+    const _hoisted_9$c = { class: "acu-v2-form-fill-page__manual-number-grid" };
+    const _hoisted_10$c = { class: "acu-v2-form-fill-page__manual-extra" };
+    const _hoisted_11$b = { class: "acu-v2-form-fill-page__actions" };
+    function _sfc_render$y(_ctx, _cache, $props, $setup, $data, $options) {
+	return openBlock(), createElementBlock("section", _hoisted_1$y, [createVNode($setup["AcuMobilePanelNav"], { items: $setup.panelNavItems }), createVNode($setup["AcuPanelGrid"], { class: "acu-v2-form-fill-page__grid" }, {
 		default: withCtx(() => [
 			createVNode($setup["AcuPanel"], {
 				id: "form-fill-status-panel",
@@ -142486,7 +143521,7 @@ Expected function or array of functions, received type ${typeof value}.`
 							createBaseVNode("strong", {
 								class: "acu-text__value acu-v2-form-fill-page__status-chat",
 								title: $setup.dashboard.chatFileIdentifier.value || "未初始化"
-							}, toDisplayString($setup.dashboard.chatFileIdentifier.value || "未初始化"), 9, _hoisted_2$r),
+							}, toDisplayString($setup.dashboard.chatFileIdentifier.value || "未初始化"), 9, _hoisted_2$s),
 							_cache[5] || (_cache[5] = createTextVNode(
 								" · AI回复累计层数: ",
 								-1
@@ -142494,7 +143529,7 @@ Expected function or array of functions, received type ${typeof value}.`
 							)),
 							createBaseVNode(
 								"strong",
-								_hoisted_3$l,
+								_hoisted_3$m,
 								toDisplayString($setup.dashboard.aiMessageCount.value),
 								1
 								/* TEXT */
@@ -142506,7 +143541,7 @@ Expected function or array of functions, received type ${typeof value}.`
 							)),
 							createBaseVNode(
 								"strong",
-								_hoisted_4$j,
+								_hoisted_4$k,
 								toDisplayString($setup.manualUpdate.checkpointFloorsLabel.value),
 								1
 								/* TEXT */
@@ -142533,7 +143568,7 @@ Expected function or array of functions, received type ${typeof value}.`
 						)])]),
 						_: 1
 					})) : createCommentVNode("v-if", true),
-					createBaseVNode("div", _hoisted_5$g, [createBaseVNode("table", _hoisted_6$f, [_cache[10] || (_cache[10] = createBaseVNode(
+					createBaseVNode("div", _hoisted_5$h, [createBaseVNode("table", _hoisted_6$g, [_cache[10] || (_cache[10] = createBaseVNode(
 						"thead",
 						null,
 						[createBaseVNode("tr", null, [
@@ -142545,7 +143580,7 @@ Expected function or array of functions, received type ${typeof value}.`
 						])],
 						-1
 						/* CACHED */
-					)), createBaseVNode("tbody", null, [!$setup.dashboard.tableRows.value.length ? (openBlock(), createElementBlock("tr", _hoisted_7$d, [..._cache[8] || (_cache[8] = [createBaseVNode(
+					)), createBaseVNode("tbody", null, [!$setup.dashboard.tableRows.value.length ? (openBlock(), createElementBlock("tr", _hoisted_7$e, [..._cache[8] || (_cache[8] = [createBaseVNode(
 						"td",
 						{
 							colspan: "5",
@@ -142605,7 +143640,7 @@ Expected function or array of functions, received type ${typeof value}.`
 										_: 1
 									})) : (openBlock(), createElementBlock(
 										"span",
-										_hoisted_8$d,
+										_hoisted_8$e,
 										toDisplayString(row.nextTriggerLabel),
 										1
 										/* TEXT */
@@ -142636,7 +143671,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				description: $setup.formFillCopy.panels.manual.description
 			}, {
 				default: withCtx(() => [
-					createBaseVNode("div", _hoisted_9$b, [createVNode($setup["AcuFormRow"], {
+					createBaseVNode("div", _hoisted_9$c, [createVNode($setup["AcuFormRow"], {
 						label: "手动处理最近 N 层",
 						hint: "从可用 AI 回复中取最近 N 层执行手动填表。"
 					}, {
@@ -142686,7 +143721,7 @@ Expected function or array of functions, received type ${typeof value}.`
 						"onSelectAll",
 						"onSelectNone"
 					]),
-					createBaseVNode("div", _hoisted_10$b, [createVNode($setup["AcuFormRow"], {
+					createBaseVNode("div", _hoisted_10$c, [createVNode($setup["AcuFormRow"], {
 						label: "本次填表附加要求",
 						hint: "留空时不会给本次手动填表追加额外要求。"
 					}, {
@@ -142717,7 +143752,7 @@ Expected function or array of functions, received type ${typeof value}.`
 						)]),
 						_: 1
 					}),
-					createBaseVNode("div", _hoisted_11$a, [createVNode($setup["AcuButton"], {
+					createBaseVNode("div", _hoisted_11$b, [createVNode($setup["AcuButton"], {
 						variant: "secondary",
 						disabled: $setup.manualUpdate.manualUpdateBusy.value || $setup.manualUpdate.catchUpBusy.value || !$setup.manualUpdate.selectedManualTableKeys.value.length,
 						onClick: $setup.manualUpdate.runManualCatchUp
@@ -142747,9 +143782,9 @@ Expected function or array of functions, received type ${typeof value}.`
 		_: 1
 	})]);
     }
-    var FormFillPage = /*#__PURE__*/ _export_sfc(_sfc_main$x, [["render", _sfc_render$x], ["__scopeId", "data-v-10dc4831"]]);
+    var FormFillPage = /*#__PURE__*/ _export_sfc(_sfc_main$y, [["render", _sfc_render$y], ["__scopeId", "data-v-10dc4831"]]);
 
-    var _sfc_main$w = /*@__PURE__*/ defineComponent({
+    var _sfc_main$x = /*@__PURE__*/ defineComponent({
         __name: 'FormFillPromptDrawer',
         props: {
             isOpen: { type: Boolean },
@@ -142786,9 +143821,9 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-form-fill-prompt-drawer__toolbar[data-v-2d4e260e] {\r\n  display: flex;\r\n  flex-wrap: wrap;\r\n  gap: 8px;\n}\n.acu-form-fill-prompt-drawer__actions[data-v-2d4e260e] {\r\n  position: sticky;\r\n  bottom: -16px;\r\n  display: flex;\r\n  justify-content: flex-end;\r\n  gap: 8px;\r\n  padding: 12px 0 0;\r\n  background: var(--acu-bg-1);\n}\r\n", "src/presentation-v2/components/FormFillPromptDrawer.vue#style-0-2d4e260e");
     var FormFillPromptDrawer_vue_vue_type_style_index_0_scoped_2d4e260e_lang = null;
 
-    const _hoisted_1$w = { class: "acu-form-fill-prompt-drawer__toolbar" };
-    const _hoisted_2$q = { class: "acu-form-fill-prompt-drawer__actions" };
-    function _sfc_render$w(_ctx, _cache, $props, $setup, $data, $options) {
+    const _hoisted_1$x = { class: "acu-form-fill-prompt-drawer__toolbar" };
+    const _hoisted_2$r = { class: "acu-form-fill-prompt-drawer__actions" };
+    function _sfc_render$x(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createBlock($setup["AcuDrawer"], {
 		"is-open": $props.isOpen,
 		title: "编辑填表提示词",
@@ -142808,7 +143843,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				)]),
 				_: 1
 			}, 8, ["kind"])) : createCommentVNode("v-if", true),
-			createBaseVNode("div", _hoisted_1$w, [
+			createBaseVNode("div", _hoisted_1$x, [
 				createVNode($setup["AcuFileButton"], {
 					size: "sm",
 					accept: "application/json,.json",
@@ -142863,7 +143898,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				onDelete: _cache[4] || (_cache[4] = ($event) => _ctx.$emit("delete", $event)),
 				onUpdate: _cache[5] || (_cache[5] = (index, patch) => _ctx.$emit("update", index, patch))
 			}, null, 8, ["segments"]),
-			createBaseVNode("footer", _hoisted_2$q, [createVNode($setup["AcuButton"], { onClick: $setup.requestClose }, {
+			createBaseVNode("footer", _hoisted_2$r, [createVNode($setup["AcuButton"], { onClick: $setup.requestClose }, {
 				default: withCtx(() => [..._cache[11] || (_cache[11] = [createTextVNode(
 					"关闭",
 					-1
@@ -142886,9 +143921,9 @@ Expected function or array of functions, received type ${typeof value}.`
 		_: 1
 	}, 8, ["is-open"]);
     }
-    var FormFillPromptDrawer = /*#__PURE__*/ _export_sfc(_sfc_main$w, [["render", _sfc_render$w], ["__scopeId", "data-v-2d4e260e"]]);
+    var FormFillPromptDrawer = /*#__PURE__*/ _export_sfc(_sfc_main$x, [["render", _sfc_render$x], ["__scopeId", "data-v-2d4e260e"]]);
 
-    var _sfc_main$v = /*@__PURE__*/ defineComponent({
+    var _sfc_main$w = /*@__PURE__*/ defineComponent({
         __name: 'WorldbookSelector',
         props: {
             modelValue: {},
@@ -142934,9 +143969,9 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-v2-wb-selector[data-v-3ed3b837] { display: flex; flex-direction: column; gap: 10px; min-width: 0;\n}\r\n", "src/presentation-v2/components/WorldbookSelector.vue#style-0-3ed3b837");
     var WorldbookSelector_vue_vue_type_style_index_0_scoped_3ed3b837_lang = null;
 
-    const _hoisted_1$v = { class: "acu-v2-wb-selector" };
-    function _sfc_render$v(_ctx, _cache, $props, $setup, $data, $options) {
-	return openBlock(), createElementBlock("div", _hoisted_1$v, [
+    const _hoisted_1$w = { class: "acu-v2-wb-selector" };
+    function _sfc_render$w(_ctx, _cache, $props, $setup, $data, $options) {
+	return openBlock(), createElementBlock("div", _hoisted_1$w, [
 		$props.filterable ? (openBlock(), createBlock($setup["AcuFormRow"], {
 			key: 0,
 			label: "筛选"
@@ -142977,9 +144012,9 @@ Expected function or array of functions, received type ${typeof value}.`
 		})) : createCommentVNode("v-if", true)
 	]);
     }
-    var WorldbookSelector = /*#__PURE__*/ _export_sfc(_sfc_main$v, [["render", _sfc_render$v], ["__scopeId", "data-v-3ed3b837"]]);
+    var WorldbookSelector = /*#__PURE__*/ _export_sfc(_sfc_main$w, [["render", _sfc_render$w], ["__scopeId", "data-v-3ed3b837"]]);
 
-    var _sfc_main$u = /*@__PURE__*/ defineComponent({
+    var _sfc_main$v = /*@__PURE__*/ defineComponent({
         __name: 'WorldbookSourcePicker',
         props: {
             source: {},
@@ -143018,19 +144053,19 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-v2-wb-source-picker[data-v-3bd327f1] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 10px;\r\n  min-width: 0;\n}\n.acu-v2-wb-source-picker__list[data-v-3bd327f1] {\r\n  min-width: 0;\r\n  max-height: 180px;\r\n  overflow-y: auto;\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 8px;\r\n  padding: 8px;\r\n  border-radius: var(--acu-radius-sm);\r\n  background: var(--acu-bg-2);\n}\n.acu-v2-wb-source-picker__list--disabled[data-v-3bd327f1] {\r\n  opacity: 0.65;\n}\n.acu-v2-wb-source-picker__item[data-v-3bd327f1] {\r\n  width: 100%;\r\n  min-width: 0;\r\n  min-height: 32px;\r\n  display: flex;\r\n  align-items: center;\r\n  justify-content: space-between;\r\n  gap: 10px;\r\n  margin: 0;\r\n  padding: 7px 9px;\r\n  border: 0;\r\n  border-radius: var(--acu-radius-sm);\r\n  background: transparent;\r\n  color: var(--acu-text-2);\r\n  font: inherit;\r\n  font-size: var(--acu-font-size-body, 12px);\r\n  line-height: 1.4;\r\n  text-align: left;\r\n  cursor: pointer;\r\n  transition: background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;\n}\n.acu-v2-wb-source-picker__item[data-v-3bd327f1]:hover:not(:disabled) {\r\n  background: var(--acu-hover-overlay);\r\n  color: var(--acu-text-1);\n}\n.acu-v2-wb-source-picker__item[data-v-3bd327f1]:disabled {\r\n  cursor: not-allowed;\n}\n.acu-v2-wb-source-picker__item[data-v-3bd327f1]:focus-visible {\r\n  outline: none;\r\n  box-shadow: 0 0 0 2px var(--acu-accent-glow);\n}\n.acu-v2-wb-source-picker__item--selected[data-v-3bd327f1] {\r\n  background: color-mix(in srgb, var(--acu-accent) 14%, transparent);\r\n  color: var(--acu-text-1);\r\n  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--acu-accent) 42%, transparent);\n}\n.acu-v2-wb-source-picker__item--selected[data-v-3bd327f1]:hover:not(:disabled) {\r\n  background: color-mix(in srgb, var(--acu-accent) 20%, transparent);\r\n  color: var(--acu-text-1);\r\n  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--acu-accent) 54%, transparent);\n}\n.acu-v2-wb-source-picker__item-label[data-v-3bd327f1] {\r\n  min-width: 0;\r\n  overflow: hidden;\r\n  text-overflow: ellipsis;\r\n  white-space: nowrap;\n}\n.acu-v2-wb-source-picker__item-check[data-v-3bd327f1] {\r\n  flex-shrink: 0;\r\n  font-size: var(--acu-font-size-caption, 11px);\r\n  color: var(--acu-accent);\r\n  opacity: 0;\r\n  transform: scale(0.86);\r\n  transition: opacity 0.15s ease, transform 0.15s ease;\n}\n.acu-v2-wb-source-picker__item--selected .acu-v2-wb-source-picker__item-check[data-v-3bd327f1] {\r\n  opacity: 1;\r\n  transform: scale(1);\n}\n.acu-v2-wb-source-picker__empty[data-v-3bd327f1] {\r\n  padding: 8px 2px;\r\n  color: var(--acu-text-3);\r\n  font-size: var(--acu-font-size-body, 12px);\r\n  text-align: center;\n}\n.acu-v2-wb-source-picker__error[data-v-3bd327f1] {\r\n  margin: 0;\n}\r\n", "src/presentation-v2/components/WorldbookSourcePicker.vue#style-0-3bd327f1");
     var WorldbookSourcePicker_vue_vue_type_style_index_0_scoped_3bd327f1_lang = null;
 
-    const _hoisted_1$u = { class: "acu-v2-wb-source-picker" };
-    const _hoisted_2$p = [
+    const _hoisted_1$v = { class: "acu-v2-wb-source-picker" };
+    const _hoisted_2$q = [
 	"aria-checked",
 	"disabled",
 	"onClick"
     ];
-    const _hoisted_3$k = { class: "acu-v2-wb-source-picker__item-label" };
-    const _hoisted_4$i = {
+    const _hoisted_3$l = { class: "acu-v2-wb-source-picker__item-label" };
+    const _hoisted_4$j = {
 	key: 0,
 	class: "acu-v2-wb-source-picker__empty"
     };
-    function _sfc_render$u(_ctx, _cache, $props, $setup, $data, $options) {
-	return openBlock(), createElementBlock("div", _hoisted_1$u, [
+    function _sfc_render$v(_ctx, _cache, $props, $setup, $data, $options) {
+	return openBlock(), createElementBlock("div", _hoisted_1$v, [
 		createVNode($setup["AcuFormRow"], { label: "来源" }, {
 			default: withCtx(() => [createVNode($setup["AcuSegmentedControl"], {
 				"model-value": $props.source,
@@ -143071,7 +144106,7 @@ Expected function or array of functions, received type ${typeof value}.`
 							onClick: ($event) => _ctx.$emit("toggle-book", name, !$setup.selectedSet.has(name))
 						}, [createBaseVNode(
 							"span",
-							_hoisted_3$k,
+							_hoisted_3$l,
 							toDisplayString(name),
 							1
 							/* TEXT */
@@ -143084,13 +144119,13 @@ Expected function or array of functions, received type ${typeof value}.`
 							null,
 							-1
 							/* CACHED */
-						))], 10, _hoisted_2$p);
+						))], 10, _hoisted_2$q);
 					}),
 					128
 					/* KEYED_FRAGMENT */
 				)), !$setup.filteredNames.length ? (openBlock(), createElementBlock(
 					"div",
-					_hoisted_4$i,
+					_hoisted_4$j,
 					toDisplayString($props.status === "loading" ? "正在加载世界书..." : "无可选世界书"),
 					1
 					/* TEXT */
@@ -143115,9 +144150,9 @@ Expected function or array of functions, received type ${typeof value}.`
 		})) : createCommentVNode("v-if", true)
 	]);
     }
-    var WorldbookSourcePicker = /*#__PURE__*/ _export_sfc(_sfc_main$u, [["render", _sfc_render$u], ["__scopeId", "data-v-3bd327f1"]]);
+    var WorldbookSourcePicker = /*#__PURE__*/ _export_sfc(_sfc_main$v, [["render", _sfc_render$v], ["__scopeId", "data-v-3bd327f1"]]);
 
-    var _sfc_main$t = /*@__PURE__*/ defineComponent({
+    var _sfc_main$u = /*@__PURE__*/ defineComponent({
         __name: 'WorldbookEntryList',
         props: {
             groups: {},
@@ -143223,52 +144258,52 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-v2-wb-entries[data-v-c56bd63a] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 6px;\n}\n.acu-v2-wb-entries__status[data-v-c56bd63a] {\r\n  padding: 8px 0;\r\n  color: var(--acu-text-3);\r\n  font-size: var(--acu-font-size-body, 12px);\n}\n.acu-v2-wb-entries__status--error[data-v-c56bd63a] { color: var(--acu-danger);\n}\n.acu-v2-wb-entry-item[data-v-c56bd63a] {\r\n  display: grid;\r\n  grid-template-columns: minmax(0, 1fr) auto;\r\n  gap: 6px 8px;\r\n  align-items: center;\r\n  padding: 3px 10px;\r\n  transition: background 0.08s ease;\n}\n.acu-v2-wb-entry-item[data-v-c56bd63a]:hover { background: var(--acu-hover-overlay);\n}\n.acu-v2-wb-entry-item--disabled[data-v-c56bd63a] {\r\n  opacity: 0.5;\n}\n.acu-v2-wb-entry-item__actions[data-v-c56bd63a] {\r\n  display: inline-flex;\r\n  align-items: center;\r\n  gap: 6px;\n}\n.acu-v2-wb-entry-item__label[data-v-c56bd63a] {\r\n  min-width: 0;\r\n  color: var(--acu-text-1);\r\n  font-size: var(--acu-font-size-body, 12px);\r\n  overflow-wrap: anywhere;\r\n  display: -webkit-box;\r\n  -webkit-line-clamp: 2;\r\n  -webkit-box-orient: vertical;\r\n  overflow: hidden;\n}\r\n\r\n/* 剧情页 / 填表页走 AcuCheckbox 分支；:deep 把夹断锁在本列表内，避免改动全局组件 */\n.acu-v2-wb-entry-item[data-v-c56bd63a] .acu-checkbox__label {\r\n  min-width: 0;\r\n  overflow-wrap: anywhere;\r\n  display: -webkit-box;\r\n  -webkit-line-clamp: 2;\r\n  -webkit-box-orient: vertical;\r\n  overflow: hidden;\n}\n.acu-v2-wb-entry-item__skill-badge[data-v-c56bd63a] {\r\n  border-radius: 999px;\r\n  padding: 1px 6px;\r\n  background: color-mix(in srgb, var(--acu-accent) 14%, transparent);\r\n  color: var(--acu-accent);\r\n  font-size: var(--acu-font-size-caption, 11px);\r\n  line-height: 1.5;\n}\n.acu-v2-wb-entry-item__state-badge[data-v-c56bd63a] {\r\n  border-radius: 999px;\r\n  padding: 1px 6px;\r\n  background: color-mix(in srgb, var(--acu-warning) 14%, transparent);\r\n  color: var(--acu-warning);\r\n  font-size: var(--acu-font-size-caption, 11px);\r\n  line-height: 1.5;\n}\n.acu-v2-wb-entry-skill[data-v-c56bd63a] {\r\n  grid-column: 1 / -1;\r\n  display: grid;\r\n  gap: 8px;\r\n  margin: 4px 0 6px 24px;\r\n  padding: 8px;\r\n  border: 1px solid var(--acu-border-1);\r\n  border-radius: var(--acu-radius-sm);\r\n  background: var(--acu-bg-1);\n}\n.acu-v2-wb-entry-skill__actions[data-v-c56bd63a] {\r\n  display: flex;\r\n  justify-content: flex-end;\r\n  gap: 8px;\r\n  flex-wrap: wrap;\n}\n@media (max-width: 640px) {\n.acu-v2-wb-entry-item[data-v-c56bd63a] {\r\n    grid-template-columns: 1fr;\n}\n.acu-v2-wb-entry-item__actions[data-v-c56bd63a] {\r\n    justify-content: flex-start;\r\n    padding-left: 24px;\n}\n.acu-v2-wb-entry-skill[data-v-c56bd63a] {\r\n    margin-left: 0;\n}\n}\r\n", "src/presentation-v2/components/WorldbookEntryList.vue#style-0-c56bd63a");
     var WorldbookEntryList_vue_vue_type_style_index_0_scoped_c56bd63a_lang = null;
 
-    const _hoisted_1$t = { class: "acu-v2-wb-entries" };
-    const _hoisted_2$o = {
+    const _hoisted_1$u = { class: "acu-v2-wb-entries" };
+    const _hoisted_2$p = {
 	key: 0,
 	class: "acu-v2-wb-entries__status"
     };
-    const _hoisted_3$j = {
+    const _hoisted_3$k = {
 	key: 1,
 	class: "acu-v2-wb-entries__status acu-v2-wb-entries__status--error",
 	role: "alert"
     };
-    const _hoisted_4$h = {
+    const _hoisted_4$i = {
 	key: 2,
 	class: "acu-v2-wb-entries__status"
     };
-    const _hoisted_5$f = ["title"];
-    const _hoisted_6$e = {
+    const _hoisted_5$g = ["title"];
+    const _hoisted_6$f = {
 	key: 2,
 	class: "acu-v2-wb-entry-item__actions"
     };
-    const _hoisted_7$c = {
+    const _hoisted_7$d = {
 	key: 0,
 	class: "acu-v2-wb-entry-item__skill-badge"
     };
-    const _hoisted_8$c = {
+    const _hoisted_8$d = {
 	key: 1,
 	class: "acu-v2-wb-entry-item__state-badge"
     };
-    const _hoisted_9$a = {
+    const _hoisted_9$b = {
 	key: 2,
 	class: "acu-v2-wb-entry-item__state-badge"
     };
-    const _hoisted_10$a = {
+    const _hoisted_10$b = {
 	key: 3,
 	class: "acu-v2-wb-entry-skill"
     };
-    const _hoisted_11$9 = { class: "acu-v2-wb-entry-skill__actions" };
-    function _sfc_render$t(_ctx, _cache, $props, $setup, $data, $options) {
-	return openBlock(), createElementBlock("div", _hoisted_1$t, [$props.loading ? (openBlock(), createElementBlock("div", _hoisted_2$o, "正在加载条目...")) : $props.status === "error" ? (openBlock(), createElementBlock(
+    const _hoisted_11$a = { class: "acu-v2-wb-entry-skill__actions" };
+    function _sfc_render$u(_ctx, _cache, $props, $setup, $data, $options) {
+	return openBlock(), createElementBlock("div", _hoisted_1$u, [$props.loading ? (openBlock(), createElementBlock("div", _hoisted_2$p, "正在加载条目...")) : $props.status === "error" ? (openBlock(), createElementBlock(
 		"div",
-		_hoisted_3$j,
+		_hoisted_3$k,
 		toDisplayString($props.error || "加载条目失败"),
 		1
 		/* TEXT */
 	)) : $props.groups.length === 0 ? (openBlock(), createElementBlock(
 		"div",
-		_hoisted_4$h,
+		_hoisted_4$i,
 		toDisplayString($props.emptyText),
 		1
 		/* TEXT */
@@ -143320,13 +144355,13 @@ Expected function or array of functions, received type ${typeof value}.`
 									key: 1,
 									class: "acu-v2-wb-entry-item__label",
 									title: entry.label
-								}, toDisplayString(entry.label), 9, _hoisted_5$f)),
-								$props.showSkillifyControls || entry.isConstant || $props.showAgentTakeoverState && $setup.formatAgentTakeoverState(entry) ? (openBlock(), createElementBlock("div", _hoisted_6$e, [
-									$props.showSkillifyControls && entry.skillMeta ? (openBlock(), createElementBlock("span", _hoisted_7$c, "Skill")) : createCommentVNode("v-if", true),
-									entry.isConstant ? (openBlock(), createElementBlock("span", _hoisted_8$c, "常量")) : createCommentVNode("v-if", true),
+								}, toDisplayString(entry.label), 9, _hoisted_5$g)),
+								$props.showSkillifyControls || entry.isConstant || $props.showAgentTakeoverState && $setup.formatAgentTakeoverState(entry) ? (openBlock(), createElementBlock("div", _hoisted_6$f, [
+									$props.showSkillifyControls && entry.skillMeta ? (openBlock(), createElementBlock("span", _hoisted_7$d, "Skill")) : createCommentVNode("v-if", true),
+									entry.isConstant ? (openBlock(), createElementBlock("span", _hoisted_8$d, "常量")) : createCommentVNode("v-if", true),
 									$props.showAgentTakeoverState && $setup.formatAgentTakeoverState(entry) ? (openBlock(), createElementBlock(
 										"span",
-										_hoisted_9$a,
+										_hoisted_9$b,
 										toDisplayString($setup.formatAgentTakeoverState(entry)),
 										1
 										/* TEXT */
@@ -143355,7 +144390,7 @@ Expected function or array of functions, received type ${typeof value}.`
 										_: 2
 									}, 1032, ["onClick"])) : createCommentVNode("v-if", true)
 								])) : createCommentVNode("v-if", true),
-								$props.showSkillEditor && $setup.isSkillEditorOpen(entry) ? (openBlock(), createElementBlock("div", _hoisted_10$a, [
+								$props.showSkillEditor && $setup.isSkillEditorOpen(entry) ? (openBlock(), createElementBlock("div", _hoisted_10$b, [
 									createVNode($setup["AcuTextarea"], {
 										"model-value": $setup.getSkillDraft(entry).description,
 										label: "Skill 描述",
@@ -143374,7 +144409,7 @@ Expected function or array of functions, received type ${typeof value}.`
 										"auto-resize": "",
 										"onUpdate:modelValue": ($event) => $setup.patchSkillDraft(entry, { triggerWhen: String($event) })
 									}, null, 8, ["model-value", "onUpdate:modelValue"]),
-									createBaseVNode("div", _hoisted_11$9, [createVNode($setup["AcuButton"], {
+									createBaseVNode("div", _hoisted_11$a, [createVNode($setup["AcuButton"], {
 										size: "sm",
 										variant: "primary",
 										onClick: ($event) => $setup.saveSkill(entry)
@@ -143419,9 +144454,9 @@ Expected function or array of functions, received type ${typeof value}.`
 		/* KEYED_FRAGMENT */
 	))]);
     }
-    var WorldbookEntryList = /*#__PURE__*/ _export_sfc(_sfc_main$t, [["render", _sfc_render$t], ["__scopeId", "data-v-c56bd63a"]]);
+    var WorldbookEntryList = /*#__PURE__*/ _export_sfc(_sfc_main$u, [["render", _sfc_render$u], ["__scopeId", "data-v-c56bd63a"]]);
 
-    var _sfc_main$s = /*@__PURE__*/ defineComponent({
+    var _sfc_main$t = /*@__PURE__*/ defineComponent({
         __name: 'WorldbookEntryToolbar',
         props: {
             filter: {},
@@ -143440,9 +144475,9 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-v2-wb-entry-toolbar[data-v-7cc3dea8] {\r\n  display: flex;\r\n  align-items: center;\r\n  gap: 6px;\r\n  margin-top: 10px;\r\n  padding-top: 10px;\r\n  flex-wrap: wrap;\n}\n.acu-v2-wb-entry-toolbar__filter[data-v-7cc3dea8] {\r\n  flex: 1;\r\n  min-width: 160px;\n}\r\n", "src/presentation-v2/components/WorldbookEntryToolbar.vue#style-0-7cc3dea8");
     var WorldbookEntryToolbar_vue_vue_type_style_index_0_scoped_7cc3dea8_lang = null;
 
-    const _hoisted_1$s = { class: "acu-v2-wb-entry-toolbar" };
-    function _sfc_render$s(_ctx, _cache, $props, $setup, $data, $options) {
-	return openBlock(), createElementBlock("div", _hoisted_1$s, [
+    const _hoisted_1$t = { class: "acu-v2-wb-entry-toolbar" };
+    function _sfc_render$t(_ctx, _cache, $props, $setup, $data, $options) {
+	return openBlock(), createElementBlock("div", _hoisted_1$t, [
 		$props.showEntrySelectionControls ? (openBlock(), createElementBlock(
 			Fragment,
 			{ key: 0 },
@@ -143510,9 +144545,9 @@ Expected function or array of functions, received type ${typeof value}.`
 		})
 	]);
     }
-    var WorldbookEntryToolbar = /*#__PURE__*/ _export_sfc(_sfc_main$s, [["render", _sfc_render$s], ["__scopeId", "data-v-7cc3dea8"]]);
+    var WorldbookEntryToolbar = /*#__PURE__*/ _export_sfc(_sfc_main$t, [["render", _sfc_render$t], ["__scopeId", "data-v-7cc3dea8"]]);
 
-    var _sfc_main$r = /*@__PURE__*/ defineComponent({
+    var _sfc_main$s = /*@__PURE__*/ defineComponent({
         __name: 'WorldbookEntryPickerBody',
         props: {
             source: {},
@@ -143541,10 +144576,10 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-v2-wb-entry-picker[data-v-648a8ff3] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 12px;\r\n  min-width: 0;\n}\n.acu-v2-wb-entry-picker__hint[data-v-648a8ff3] {\r\n  margin: 0;\r\n  font-size: var(--acu-font-size-caption, 11px);\r\n  color: var(--acu-text-3);\n}\n.acu-v2-wb-entry-picker__hint strong[data-v-648a8ff3] {\r\n  color: var(--acu-text-1);\r\n  font-weight: 500;\n}\r\n\r\n\r\n", "src/presentation-v2/components/WorldbookEntryPickerBody.vue#style-0-648a8ff3");
     var WorldbookEntryPickerBody_vue_vue_type_style_index_0_scoped_648a8ff3_lang = null;
 
-    const _hoisted_1$r = { class: "acu-v2-wb-entry-picker" };
-    const _hoisted_2$n = { class: "acu-v2-wb-entry-picker__hint" };
-    function _sfc_render$r(_ctx, _cache, $props, $setup, $data, $options) {
-	return openBlock(), createElementBlock("div", _hoisted_1$r, [
+    const _hoisted_1$s = { class: "acu-v2-wb-entry-picker" };
+    const _hoisted_2$o = { class: "acu-v2-wb-entry-picker__hint" };
+    function _sfc_render$s(_ctx, _cache, $props, $setup, $data, $options) {
+	return openBlock(), createElementBlock("div", _hoisted_1$s, [
 		createVNode($setup["WorldbookSourcePicker"], {
 			source: $props.source,
 			"selected-names": $props.selectedNames,
@@ -143562,7 +144597,7 @@ Expected function or array of functions, received type ${typeof value}.`
 			"error",
 			"filterable"
 		]),
-		createBaseVNode("p", _hoisted_2$n, [_cache[7] || (_cache[7] = createTextVNode(
+		createBaseVNode("p", _hoisted_2$o, [_cache[7] || (_cache[7] = createTextVNode(
 			" 目前已选: ",
 			-1
 			/* CACHED */
@@ -143602,7 +144637,7 @@ Expected function or array of functions, received type ${typeof value}.`
 		])
 	]);
     }
-    var WorldbookEntryPickerBody = /*#__PURE__*/ _export_sfc(_sfc_main$r, [["render", _sfc_render$r], ["__scopeId", "data-v-648a8ff3"]]);
+    var WorldbookEntryPickerBody = /*#__PURE__*/ _export_sfc(_sfc_main$s, [["render", _sfc_render$s], ["__scopeId", "data-v-648a8ff3"]]);
 
     /**
      * useFormFillInjectionTarget — 填表"注入目标世界书"（Component A，§4.2）
@@ -144051,7 +145086,7 @@ Expected function or array of functions, received type ${typeof value}.`
         return { names, charPrimary, status, error, refresh };
     }
 
-    var _sfc_main$q = /*@__PURE__*/ defineComponent({
+    var _sfc_main$r = /*@__PURE__*/ defineComponent({
         __name: 'TablePage',
         setup(__props, { expose: __expose }) {
             __expose();
@@ -144159,21 +145194,21 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-v2-table-page[data-v-7cb55cc9] {\r\n  min-height: 100%;\r\n  min-width: 0;\r\n  padding: 20px;\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 18px;\n}\n.acu-v2-table-page__col[data-v-7cb55cc9] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 16px;\r\n  min-width: 0;\n}\n.acu-v2-table-page__filter[data-v-7cb55cc9] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 14px;\n}\n.acu-v2-table-page__toggle-row[data-v-7cb55cc9] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 4px;\n}\n.acu-v2-table-page__toggle-head[data-v-7cb55cc9] {\r\n  min-width: 0;\r\n  display: flex;\r\n  align-items: center;\r\n  justify-content: space-between;\r\n  gap: 12px;\n}\n.acu-v2-table-page__toggle-label[data-v-7cb55cc9] {\r\n  min-width: 0;\r\n  color: var(--acu-text-1);\r\n  font-size: var(--acu-font-size-body-lg, 13px);\r\n  font-weight: 500;\r\n  line-height: 1.35;\n}\n.acu-v2-table-page__toggle-desc[data-v-7cb55cc9] {\r\n  margin: 0;\r\n  color: var(--acu-text-3);\r\n  font-size: var(--acu-font-size-caption, 11px);\r\n  line-height: 1.5;\n}\n.acu-v2-table-page__actions[data-v-7cb55cc9] {\r\n  display: flex;\r\n  justify-content: flex-end;\r\n  gap: 8px;\r\n  padding-top: 12px;\r\n  margin-top: 4px;\n}\n.acu-v2-table-page__status-line[data-v-7cb55cc9] {\r\n  margin: 0 0 10px;\r\n  font-size: var(--acu-font-size-body, 12px);\r\n  color: var(--acu-text-3);\r\n  display: flex;\r\n  align-items: center;\r\n  gap: 8px;\r\n  flex-wrap: wrap;\n}\n.acu-v2-table-page__status-line strong[data-v-7cb55cc9] {\r\n  color: var(--acu-text-1);\r\n  font-weight: 500;\n}\n.acu-v2-table-page__preset-row[data-v-7cb55cc9] {\r\n  display: grid;\r\n  grid-template-columns: minmax(0, 1fr) repeat(3, max-content);\r\n  gap: 6px;\r\n  align-items: stretch;\r\n  min-width: 0;\n}\n.acu-v2-table-page__badge[data-v-7cb55cc9] {\r\n  display: inline-flex;\r\n  align-items: center;\r\n  padding: 2px 8px;\r\n  border-radius: var(--acu-radius-sm);\r\n  font-size: var(--acu-font-size-caption, 11px);\r\n  font-weight: 500;\n}\n.acu-v2-table-page__badge--inherit[data-v-7cb55cc9] {\r\n  background: color-mix(in srgb, var(--acu-text-3) 16%, transparent);\r\n  color: var(--acu-text-2);\n}\n.acu-v2-table-page__badge--override[data-v-7cb55cc9] {\r\n  background: var(--acu-accent);\r\n  color: var(--acu-on-accent);\n}\n.acu-v2-table-page__hint[data-v-7cb55cc9] {\r\n  margin: 0;\r\n  font-size: var(--acu-font-size-body, 12px);\r\n  color: var(--acu-text-3);\n}\n.acu-v2-table-page__hint strong[data-v-7cb55cc9] {\r\n  color: var(--acu-text-1);\r\n  font-weight: 500;\n}\n@media (max-width: 860px) {\n.acu-v2-table-page[data-v-7cb55cc9] {\r\n    padding: 14px;\n}\n}\r\n", "src/presentation-v2/pages/TablePage.vue#style-0-7cb55cc9");
     var TablePage_vue_vue_type_style_index_0_scoped_7cb55cc9_lang = null;
 
-    const _hoisted_1$q = { class: "acu-v2-table-page" };
-    const _hoisted_2$m = { class: "acu-v2-table-page__col" };
-    const _hoisted_3$i = { class: "acu-v2-table-page__actions" };
-    const _hoisted_4$g = { class: "acu-v2-table-page__col" };
-    const _hoisted_5$e = { class: "acu-v2-table-page__filter" };
-    const _hoisted_6$d = { class: "acu-v2-table-page__toggle-row" };
-    const _hoisted_7$b = { class: "acu-v2-table-page__toggle-head" };
-    const _hoisted_8$b = { class: "acu-v2-table-page__toggle-row" };
-    const _hoisted_9$9 = { class: "acu-v2-table-page__toggle-head" };
-    const _hoisted_10$9 = { class: "acu-v2-table-page__hint" };
-    function _sfc_render$q(_ctx, _cache, $props, $setup, $data, $options) {
-	return openBlock(), createElementBlock("section", _hoisted_1$q, [
+    const _hoisted_1$r = { class: "acu-v2-table-page" };
+    const _hoisted_2$n = { class: "acu-v2-table-page__col" };
+    const _hoisted_3$j = { class: "acu-v2-table-page__actions" };
+    const _hoisted_4$h = { class: "acu-v2-table-page__col" };
+    const _hoisted_5$f = { class: "acu-v2-table-page__filter" };
+    const _hoisted_6$e = { class: "acu-v2-table-page__toggle-row" };
+    const _hoisted_7$c = { class: "acu-v2-table-page__toggle-head" };
+    const _hoisted_8$c = { class: "acu-v2-table-page__toggle-row" };
+    const _hoisted_9$a = { class: "acu-v2-table-page__toggle-head" };
+    const _hoisted_10$a = { class: "acu-v2-table-page__hint" };
+    function _sfc_render$r(_ctx, _cache, $props, $setup, $data, $options) {
+	return openBlock(), createElementBlock("section", _hoisted_1$r, [
 		createVNode($setup["AcuMobilePanelNav"], { items: $setup.panelNavItems }),
 		createVNode($setup["AcuPanelGrid"], { class: "acu-v2-table-page__grid" }, {
-			default: withCtx(() => [createBaseVNode("div", _hoisted_2$m, [createVNode($setup["AcuPanel"], {
+			default: withCtx(() => [createBaseVNode("div", _hoisted_2$n, [createVNode($setup["AcuPanel"], {
 				id: "table-entries-panel",
 				title: $setup.tableCopy.panels.entries.title,
 				description: $setup.tableCopy.panels.entries.description
@@ -144232,7 +145267,7 @@ Expected function or array of functions, received type ${typeof value}.`
 						/* CACHED */
 					)])]),
 					_: 1
-				})) : createCommentVNode("v-if", true), createBaseVNode("div", _hoisted_3$i, [createVNode($setup["AcuButton"], {
+				})) : createCommentVNode("v-if", true), createBaseVNode("div", _hoisted_3$j, [createVNode($setup["AcuButton"], {
 					variant: "primary",
 					onClick: _cache[6] || (_cache[6] = ($event) => $setup.promptDrawerOpen = true)
 				}, {
@@ -144244,13 +145279,13 @@ Expected function or array of functions, received type ${typeof value}.`
 					_: 1
 				})])]),
 				_: 1
-			}, 8, ["title", "description"])]), createBaseVNode("div", _hoisted_4$g, [createVNode($setup["AcuPanel"], {
+			}, 8, ["title", "description"])]), createBaseVNode("div", _hoisted_4$h, [createVNode($setup["AcuPanel"], {
 				id: "table-filter-panel",
 				title: $setup.formFillCopy.panels.filter.title,
 				description: $setup.formFillCopy.panels.filter.description
 			}, {
-				default: withCtx(() => [createBaseVNode("div", _hoisted_5$e, [
-					createBaseVNode("div", _hoisted_6$d, [createBaseVNode("div", _hoisted_7$b, [_cache[18] || (_cache[18] = createBaseVNode(
+				default: withCtx(() => [createBaseVNode("div", _hoisted_5$f, [
+					createBaseVNode("div", _hoisted_6$e, [createBaseVNode("div", _hoisted_7$c, [_cache[18] || (_cache[18] = createBaseVNode(
 						"span",
 						{ class: "acu-v2-table-page__toggle-label" },
 						" 丢弃纯越权 SQL 语句 ",
@@ -144268,7 +145303,7 @@ Expected function or array of functions, received type ${typeof value}.`
 						-1
 						/* CACHED */
 					))]),
-					createBaseVNode("div", _hoisted_8$b, [createBaseVNode("div", _hoisted_9$9, [_cache[20] || (_cache[20] = createBaseVNode(
+					createBaseVNode("div", _hoisted_8$c, [createBaseVNode("div", _hoisted_9$a, [_cache[20] || (_cache[20] = createBaseVNode(
 						"span",
 						{ class: "acu-v2-table-page__toggle-label" },
 						" 仅识别最后一对 <tableEdit> 标签 ",
@@ -144325,7 +145360,7 @@ Expected function or array of functions, received type ${typeof value}.`
 					"char-primary",
 					"status",
 					"error"
-				]), createBaseVNode("p", _hoisted_10$9, [_cache[22] || (_cache[22] = createTextVNode(
+				]), createBaseVNode("p", _hoisted_10$a, [_cache[22] || (_cache[22] = createTextVNode(
 					" 目前已选: ",
 					-1
 					/* CACHED */
@@ -144364,9 +145399,9 @@ Expected function or array of functions, received type ${typeof value}.`
 		])
 	]);
     }
-    var TablePage = /*#__PURE__*/ _export_sfc(_sfc_main$q, [["render", _sfc_render$q], ["__scopeId", "data-v-7cb55cc9"]]);
+    var TablePage = /*#__PURE__*/ _export_sfc(_sfc_main$r, [["render", _sfc_render$r], ["__scopeId", "data-v-7cb55cc9"]]);
 
-    var _sfc_main$p = /*@__PURE__*/ defineComponent({
+    var _sfc_main$q = /*@__PURE__*/ defineComponent({
         __name: 'ApiPage',
         setup(__props, { expose: __expose }) {
             __expose();
@@ -144379,9 +145414,9 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-v2-api-page[data-v-5b9b27d1] {\r\n  min-height: 100%;\r\n  min-width: 0;\r\n  padding: 20px;\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 18px;\n}\n.acu-v2-api-page__spacer[data-v-5b9b27d1] {\r\n  min-width: 0;\n}\n@media (max-width: 860px) {\n.acu-v2-api-page[data-v-5b9b27d1] {\r\n    padding: 14px;\n}\n.acu-v2-api-page__spacer[data-v-5b9b27d1] {\r\n    display: none;\n}\n}\r\n", "src/presentation-v2/pages/ApiPage.vue#style-0-5b9b27d1");
     var ApiPage_vue_vue_type_style_index_0_scoped_5b9b27d1_lang = null;
 
-    const _hoisted_1$p = { class: "acu-v2-api-page" };
-    function _sfc_render$p(_ctx, _cache, $props, $setup, $data, $options) {
-	return openBlock(), createElementBlock("section", _hoisted_1$p, [createVNode($setup["AcuPanelGrid"], { class: "acu-v2-api-page__grid" }, {
+    const _hoisted_1$q = { class: "acu-v2-api-page" };
+    function _sfc_render$q(_ctx, _cache, $props, $setup, $data, $options) {
+	return openBlock(), createElementBlock("section", _hoisted_1$q, [createVNode($setup["AcuPanelGrid"], { class: "acu-v2-api-page__grid" }, {
 		default: withCtx(() => [createVNode($setup["ApiConfigPanel"]), _cache[0] || (_cache[0] = createBaseVNode(
 			"div",
 			{
@@ -144395,7 +145430,7 @@ Expected function or array of functions, received type ${typeof value}.`
 		_: 1
 	})]);
     }
-    var ApiPage = /*#__PURE__*/ _export_sfc(_sfc_main$p, [["render", _sfc_render$p], ["__scopeId", "data-v-5b9b27d1"]]);
+    var ApiPage = /*#__PURE__*/ _export_sfc(_sfc_main$q, [["render", _sfc_render$q], ["__scopeId", "data-v-5b9b27d1"]]);
 
     /**
      * usePlotWorldbookConfig — 剧情推进世界书配置（D23.1）
@@ -144659,7 +145694,7 @@ Expected function or array of functions, received type ${typeof value}.`
         };
     }
 
-    var _sfc_main$o = /*@__PURE__*/ defineComponent({
+    var _sfc_main$p = /*@__PURE__*/ defineComponent({
         __name: 'PlotPage',
         setup(__props, { expose: __expose }) {
             __expose();
@@ -144722,9 +145757,9 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-v2-plot-page[data-v-1d3498f9] { min-height: 100%; min-width: 0; padding: 20px; display: flex; flex-direction: column; gap: 18px;\n}\n@media (max-width: 860px) {\n.acu-v2-plot-page[data-v-1d3498f9] { padding: 14px;\n}\n}\r\n", "src/presentation-v2/pages/PlotPage.vue#style-0-1d3498f9");
     var PlotPage_vue_vue_type_style_index_0_scoped_1d3498f9_lang = null;
 
-    const _hoisted_1$o = { class: "acu-v2-plot-page" };
-    function _sfc_render$o(_ctx, _cache, $props, $setup, $data, $options) {
-	return openBlock(), createElementBlock("section", _hoisted_1$o, [createVNode($setup["AcuPanelGrid"], { class: "acu-v2-plot-page__grid" }, {
+    const _hoisted_1$p = { class: "acu-v2-plot-page" };
+    function _sfc_render$p(_ctx, _cache, $props, $setup, $data, $options) {
+	return openBlock(), createElementBlock("section", _hoisted_1$p, [createVNode($setup["AcuPanelGrid"], { class: "acu-v2-plot-page__grid" }, {
 		default: withCtx(() => [
 			createVNode($setup["PlotPresetPanel"], { "show-context-settings": true }),
 			createCommentVNode(" 世界书选择 "),
@@ -144772,9 +145807,9 @@ Expected function or array of functions, received type ${typeof value}.`
 		_: 1
 	})]);
     }
-    var PlotPage = /*#__PURE__*/ _export_sfc(_sfc_main$o, [["render", _sfc_render$o], ["__scopeId", "data-v-1d3498f9"]]);
+    var PlotPage = /*#__PURE__*/ _export_sfc(_sfc_main$p, [["render", _sfc_render$p], ["__scopeId", "data-v-1d3498f9"]]);
 
-    var _sfc_main$n = /*@__PURE__*/ defineComponent({
+    var _sfc_main$o = /*@__PURE__*/ defineComponent({
         __name: 'WorldbookAgentAdvancedPanel',
         props: {
             open: { type: Boolean },
@@ -144964,25 +145999,25 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-agent-advanced[data-v-3b704071] { display: flex; flex-direction: column; gap: 16px; min-width: 0; max-width: 100%;\n}\n.acu-agent-advanced__section[data-v-3b704071] { display: flex; flex-direction: column; gap: 12px; min-width: 0; max-width: 100%; padding: 12px; border-radius: var(--acu-radius-sm); background: var(--acu-bg-2);\n}\n.acu-agent-advanced__section-head[data-v-3b704071] { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; min-width: 0; max-width: 100%;\n}\n.acu-agent-advanced__section-head > div[data-v-3b704071] { min-width: 0;\n}\n.acu-agent-advanced__section-head h4[data-v-3b704071],\r\n.acu-agent-advanced__prompt-head h5[data-v-3b704071] { margin: 0; min-width: 0; color: var(--acu-text-1); overflow-wrap: anywhere;\n}\n.acu-agent-advanced__section-head p[data-v-3b704071] { margin: 4px 0 0; color: var(--acu-text-3); font-size: var(--acu-font-size-caption, 11px); line-height: 1.5; overflow-wrap: anywhere;\n}\n.acu-agent-advanced__grid[data-v-3b704071] { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; min-width: 0; max-width: 100%;\n}\n.acu-agent-advanced__prompt-head[data-v-3b704071] { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-width: 0; max-width: 100%; margin-top: 4px;\n}\n.acu-agent-advanced[data-v-3b704071] .acu-form-row,\r\n.acu-agent-advanced[data-v-3b704071] .acu-form-row__control,\r\n.acu-agent-advanced[data-v-3b704071] .acu-input,\r\n.acu-agent-advanced[data-v-3b704071] .acu-segmented,\r\n.acu-agent-advanced[data-v-3b704071] .acu-prompt-segs {\r\n  min-width: 0;\r\n  max-width: 100%;\n}\n@media (max-width: 720px) {\n.acu-agent-advanced[data-v-3b704071] { gap: 12px;\n}\n.acu-agent-advanced__section[data-v-3b704071] { gap: 10px; padding: 10px;\n}\n.acu-agent-advanced__grid[data-v-3b704071] { grid-template-columns: minmax(0, 1fr);\n}\n.acu-agent-advanced__section-head[data-v-3b704071],\r\n  .acu-agent-advanced__prompt-head[data-v-3b704071] { flex-direction: column; align-items: stretch;\n}\n}\n@media (max-width: 420px) {\n.acu-agent-advanced__section[data-v-3b704071] { padding: 8px;\n}\n}\r\n", "src/presentation-v2/components/WorldbookAgentAdvancedPanel.vue#style-0-3b704071");
     var WorldbookAgentAdvancedPanel_vue_vue_type_style_index_0_scoped_3b704071_lang = null;
 
-    const _hoisted_1$n = { class: "acu-agent-advanced" };
-    const _hoisted_2$l = { class: "acu-agent-advanced__section" };
-    const _hoisted_3$h = { class: "acu-agent-advanced__section-head" };
-    const _hoisted_4$f = { class: "acu-agent-advanced__section" };
-    const _hoisted_5$d = { class: "acu-agent-advanced__section-head" };
-    const _hoisted_6$c = { class: "acu-agent-advanced__grid" };
-    const _hoisted_7$a = { class: "acu-agent-advanced__section" };
-    const _hoisted_8$a = { class: "acu-agent-advanced__section-head" };
-    const _hoisted_9$8 = { class: "acu-agent-advanced__grid" };
-    const _hoisted_10$8 = { class: "acu-agent-advanced__section" };
-    const _hoisted_11$8 = { class: "acu-agent-advanced__section-head" };
-    const _hoisted_12$8 = { class: "acu-agent-advanced__grid" };
-    const _hoisted_13$7 = { class: "acu-agent-advanced__section" };
-    const _hoisted_14$7 = { class: "acu-agent-advanced__section-head" };
-    const _hoisted_15$7 = { class: "acu-agent-advanced__prompt-scope" };
-    const _hoisted_16$7 = { class: "acu-agent-advanced__prompt-actions" };
-    const _hoisted_17$7 = { class: "acu-agent-advanced__prompt-head" };
-    const _hoisted_18$7 = { class: "acu-agent-advanced__prompt-head" };
-    function _sfc_render$n(_ctx, _cache, $props, $setup, $data, $options) {
+    const _hoisted_1$o = { class: "acu-agent-advanced" };
+    const _hoisted_2$m = { class: "acu-agent-advanced__section" };
+    const _hoisted_3$i = { class: "acu-agent-advanced__section-head" };
+    const _hoisted_4$g = { class: "acu-agent-advanced__section" };
+    const _hoisted_5$e = { class: "acu-agent-advanced__section-head" };
+    const _hoisted_6$d = { class: "acu-agent-advanced__grid" };
+    const _hoisted_7$b = { class: "acu-agent-advanced__section" };
+    const _hoisted_8$b = { class: "acu-agent-advanced__section-head" };
+    const _hoisted_9$9 = { class: "acu-agent-advanced__grid" };
+    const _hoisted_10$9 = { class: "acu-agent-advanced__section" };
+    const _hoisted_11$9 = { class: "acu-agent-advanced__section-head" };
+    const _hoisted_12$9 = { class: "acu-agent-advanced__grid" };
+    const _hoisted_13$8 = { class: "acu-agent-advanced__section" };
+    const _hoisted_14$8 = { class: "acu-agent-advanced__section-head" };
+    const _hoisted_15$8 = { class: "acu-agent-advanced__prompt-scope" };
+    const _hoisted_16$8 = { class: "acu-agent-advanced__prompt-actions" };
+    const _hoisted_17$8 = { class: "acu-agent-advanced__prompt-head" };
+    const _hoisted_18$8 = { class: "acu-agent-advanced__prompt-head" };
+    function _sfc_render$o(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createBlock($setup["AcuDrawer"], {
 		"is-open": $props.open,
 		title: $setup.plotCopy.agentControl.advanced.title,
@@ -144990,7 +146025,7 @@ Expected function or array of functions, received type ${typeof value}.`
 		"before-close": $setup.confirmClose,
 		onClose: _cache[10] || (_cache[10] = ($event) => _ctx.$emit("close"))
 	}, {
-		default: withCtx(() => [createBaseVNode("div", _hoisted_1$n, [
+		default: withCtx(() => [createBaseVNode("div", _hoisted_1$o, [
 			createVNode($setup["AcuMessage"], { kind: "info" }, {
 				default: withCtx(() => [createTextVNode(
 					toDisplayString($setup.plotCopy.agentControl.advanced.description),
@@ -144999,7 +146034,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				)]),
 				_: 1
 			}),
-			createBaseVNode("section", _hoisted_2$l, [createBaseVNode("header", _hoisted_3$h, [createBaseVNode("div", null, [createBaseVNode(
+			createBaseVNode("section", _hoisted_2$m, [createBaseVNode("header", _hoisted_3$i, [createBaseVNode("div", null, [createBaseVNode(
 				"h4",
 				null,
 				toDisplayString($setup.plotCopy.agentControl.executionMode.label),
@@ -145019,7 +146054,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				disabled: !$setup.agentControl.isReady.value,
 				"onUpdate:modelValue": $setup.onExecutionModeChange
 			}, null, 8, ["model-value", "disabled"])]),
-			createBaseVNode("section", _hoisted_4$f, [createBaseVNode("header", _hoisted_5$d, [createBaseVNode("div", null, [createBaseVNode(
+			createBaseVNode("section", _hoisted_4$g, [createBaseVNode("header", _hoisted_5$e, [createBaseVNode("div", null, [createBaseVNode(
 				"h4",
 				null,
 				toDisplayString($setup.plotCopy.agentControl.contextSettings.title),
@@ -145042,7 +146077,7 @@ Expected function or array of functions, received type ${typeof value}.`
 					/* TEXT */
 				)]),
 				_: 1
-			}, 8, ["disabled"])]), createBaseVNode("div", _hoisted_6$c, [(openBlock(true), createElementBlock(
+			}, 8, ["disabled"])]), createBaseVNode("div", _hoisted_6$d, [(openBlock(true), createElementBlock(
 				Fragment,
 				null,
 				renderList($setup.contextFields, (field) => {
@@ -145072,7 +146107,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				128
 				/* KEYED_FRAGMENT */
 			))])]),
-			createBaseVNode("section", _hoisted_7$a, [createBaseVNode("header", _hoisted_8$a, [createBaseVNode("div", null, [createBaseVNode(
+			createBaseVNode("section", _hoisted_7$b, [createBaseVNode("header", _hoisted_8$b, [createBaseVNode("div", null, [createBaseVNode(
 				"h4",
 				null,
 				toDisplayString($setup.plotCopy.agentControl.decisionSettings.title),
@@ -145084,7 +146119,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				toDisplayString($setup.plotCopy.agentControl.decisionSettings.description),
 				1
 				/* TEXT */
-			)])]), createBaseVNode("div", _hoisted_9$8, [createVNode($setup["AcuFormRow"], {
+			)])]), createBaseVNode("div", _hoisted_9$9, [createVNode($setup["AcuFormRow"], {
 				label: $setup.plotCopy.agentControl.decisionSettings.concurrency.label,
 				hint: $setup.plotCopy.agentControl.decisionSettings.concurrency.hint
 			}, {
@@ -145099,7 +146134,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				}, null, 8, ["model-value", "disabled"])]),
 				_: 1
 			}, 8, ["label", "hint"])])]),
-			createBaseVNode("section", _hoisted_10$8, [createBaseVNode("header", _hoisted_11$8, [createBaseVNode("div", null, [createBaseVNode(
+			createBaseVNode("section", _hoisted_10$9, [createBaseVNode("header", _hoisted_11$9, [createBaseVNode("div", null, [createBaseVNode(
 				"h4",
 				null,
 				toDisplayString($setup.plotCopy.agentControl.skillifySettings.title),
@@ -145111,7 +146146,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				toDisplayString($setup.plotCopy.agentControl.skillifySettings.description),
 				1
 				/* TEXT */
-			)])]), createBaseVNode("div", _hoisted_12$8, [createVNode($setup["AcuFormRow"], {
+			)])]), createBaseVNode("div", _hoisted_12$9, [createVNode($setup["AcuFormRow"], {
 				label: $setup.plotCopy.agentControl.skillifySettings.maxConcurrency.label,
 				hint: $setup.plotCopy.agentControl.skillifySettings.maxConcurrency.hint
 			}, {
@@ -145126,8 +146161,8 @@ Expected function or array of functions, received type ${typeof value}.`
 				}, null, 8, ["model-value", "disabled"])]),
 				_: 1
 			}, 8, ["label", "hint"])])]),
-			createBaseVNode("section", _hoisted_13$7, [
-				createBaseVNode("header", _hoisted_14$7, [createBaseVNode("div", null, [
+			createBaseVNode("section", _hoisted_13$8, [
+				createBaseVNode("header", _hoisted_14$8, [createBaseVNode("div", null, [
 					createBaseVNode(
 						"h4",
 						null,
@@ -145144,12 +146179,12 @@ Expected function or array of functions, received type ${typeof value}.`
 					),
 					createBaseVNode(
 						"p",
-						_hoisted_15$7,
+						_hoisted_15$8,
 						toDisplayString($setup.plotCopy.agentControl.prompts.scopeHint),
 						1
 						/* TEXT */
 					)
-				]), createBaseVNode("div", _hoisted_16$7, [createVNode($setup["AcuButton"], {
+				]), createBaseVNode("div", _hoisted_16$8, [createVNode($setup["AcuButton"], {
 					size: "sm",
 					disabled: !$setup.canSavePrompts,
 					onClick: $setup.savePromptsToCurrentWorldbook
@@ -145222,7 +146257,7 @@ Expected function or array of functions, received type ${typeof value}.`
 					Fragment,
 					{ key: 1 },
 					[
-						createBaseVNode("div", _hoisted_17$7, [createBaseVNode(
+						createBaseVNode("div", _hoisted_17$8, [createBaseVNode(
 							"h5",
 							null,
 							toDisplayString($setup.plotCopy.agentControl.prompts.decisionTitle),
@@ -145251,7 +146286,7 @@ Expected function or array of functions, received type ${typeof value}.`
 							onMove: _cache[3] || (_cache[3] = (index, delta) => $setup.movePromptSegment("decision", index, delta)),
 							onUpdate: _cache[4] || (_cache[4] = (index, patch) => $setup.updatePromptSegment("decision", index, patch))
 						}, null, 8, ["segments", "empty-text"]),
-						createBaseVNode("div", _hoisted_18$7, [createBaseVNode(
+						createBaseVNode("div", _hoisted_18$8, [createBaseVNode(
 							"h5",
 							null,
 							toDisplayString($setup.plotCopy.agentControl.prompts.skillifyTitle),
@@ -145289,9 +146324,9 @@ Expected function or array of functions, received type ${typeof value}.`
 		_: 1
 	}, 8, ["is-open", "title"]);
     }
-    var WorldbookAgentAdvancedPanel = /*#__PURE__*/ _export_sfc(_sfc_main$n, [["render", _sfc_render$n], ["__scopeId", "data-v-3b704071"]]);
+    var WorldbookAgentAdvancedPanel = /*#__PURE__*/ _export_sfc(_sfc_main$o, [["render", _sfc_render$o], ["__scopeId", "data-v-3b704071"]]);
 
-    var _sfc_main$m = /*@__PURE__*/ defineComponent({
+    var _sfc_main$n = /*@__PURE__*/ defineComponent({
         __name: 'WorldbookAgentControlBar',
         props: {
             agentControl: {}
@@ -145337,25 +146372,25 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-v2-agent-wb-control[data-v-d7a31c7e] { display: flex; flex-direction: column; gap: 10px; min-width: 0; max-width: 100%; box-sizing: border-box; padding: 10px; border-radius: var(--acu-radius-sm); background: var(--acu-bg-2);\n}\n.acu-v2-agent-wb-control__head[data-v-d7a31c7e] { display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; min-width: 0; max-width: 100%;\n}\n.acu-v2-agent-wb-control__title[data-v-d7a31c7e] { font-size: var(--acu-font-size-body-lg, 13px); font-weight: 600; color: var(--acu-text-1);\n}\n.acu-v2-agent-wb-control__desc[data-v-d7a31c7e] { margin: 3px 0 0; font-size: var(--acu-font-size-caption, 11px); color: var(--acu-text-3); line-height: 1.5;\n}\n.acu-v2-agent-wb-control__body[data-v-d7a31c7e] { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; min-width: 0; max-width: 100%;\n}\n.acu-v2-agent-wb-control__config-source[data-v-d7a31c7e] { flex: 1 1 100%; min-width: 0; margin: 0; font-size: var(--acu-font-size-caption, 11px); color: var(--acu-text-3); line-height: 1.5; overflow-wrap: anywhere;\n}\n.acu-v2-agent-wb-control__api-selects[data-v-d7a31c7e] { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; flex: 1 1 380px; min-width: 0; max-width: 100%;\n}\n.acu-v2-agent-wb-control__actions[data-v-d7a31c7e] { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; max-width: 100%;\n}\n@media (max-width: 720px) {\n.acu-v2-agent-wb-control__api-selects[data-v-d7a31c7e] { flex-basis: 100%; grid-template-columns: minmax(0, 1fr);\n}\n}\n@media (max-width: 480px) {\n.acu-v2-agent-wb-control__actions[data-v-d7a31c7e] { width: 100%;\n}\n.acu-v2-agent-wb-control__actions[data-v-d7a31c7e] .acu-btn { flex: 1 1 100%;\n}\n}\r\n", "src/presentation-v2/components/WorldbookAgentControlBar.vue#style-0-d7a31c7e");
     var WorldbookAgentControlBar_vue_vue_type_style_index_0_scoped_d7a31c7e_lang = null;
 
-    const _hoisted_1$m = { class: "acu-v2-agent-wb-control" };
-    const _hoisted_2$k = { class: "acu-v2-agent-wb-control__head" };
-    const _hoisted_3$g = { class: "acu-v2-agent-wb-control__title" };
-    const _hoisted_4$e = { class: "acu-v2-agent-wb-control__desc" };
-    const _hoisted_5$c = { class: "acu-v2-agent-wb-control__body" };
-    const _hoisted_6$b = { class: "acu-v2-agent-wb-control__config-source" };
-    const _hoisted_7$9 = { class: "acu-v2-agent-wb-control__api-selects" };
-    const _hoisted_8$9 = { class: "acu-v2-agent-wb-control__actions" };
-    function _sfc_render$m(_ctx, _cache, $props, $setup, $data, $options) {
-	return openBlock(), createElementBlock("section", _hoisted_1$m, [
-		createBaseVNode("div", _hoisted_2$k, [createBaseVNode("div", null, [createBaseVNode(
+    const _hoisted_1$n = { class: "acu-v2-agent-wb-control" };
+    const _hoisted_2$l = { class: "acu-v2-agent-wb-control__head" };
+    const _hoisted_3$h = { class: "acu-v2-agent-wb-control__title" };
+    const _hoisted_4$f = { class: "acu-v2-agent-wb-control__desc" };
+    const _hoisted_5$d = { class: "acu-v2-agent-wb-control__body" };
+    const _hoisted_6$c = { class: "acu-v2-agent-wb-control__config-source" };
+    const _hoisted_7$a = { class: "acu-v2-agent-wb-control__api-selects" };
+    const _hoisted_8$a = { class: "acu-v2-agent-wb-control__actions" };
+    function _sfc_render$n(_ctx, _cache, $props, $setup, $data, $options) {
+	return openBlock(), createElementBlock("section", _hoisted_1$n, [
+		createBaseVNode("div", _hoisted_2$l, [createBaseVNode("div", null, [createBaseVNode(
 			"div",
-			_hoisted_3$g,
+			_hoisted_3$h,
 			toDisplayString($setup.plotCopy.agentControl.title),
 			1
 			/* TEXT */
 		), createBaseVNode(
 			"p",
-			_hoisted_4$e,
+			_hoisted_4$f,
 			toDisplayString($setup.plotCopy.agentControl.description),
 			1
 			/* TEXT */
@@ -145367,10 +146402,10 @@ Expected function or array of functions, received type ${typeof value}.`
 			)]),
 			_: 1
 		}, 8, ["variant"])]),
-		createBaseVNode("div", _hoisted_5$c, [
+		createBaseVNode("div", _hoisted_5$d, [
 			createBaseVNode(
 				"p",
-				_hoisted_6$b,
+				_hoisted_6$c,
 				toDisplayString($setup.agentControl.configStatusText.value),
 				1
 				/* TEXT */
@@ -145382,7 +146417,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				"aria-label": "Agent 世界书模式",
 				"onUpdate:modelValue": $setup.onModeChange
 			}, null, 8, ["model-value"]),
-			createBaseVNode("div", _hoisted_7$9, [createVNode($setup["AcuFormRow"], {
+			createBaseVNode("div", _hoisted_7$a, [createVNode($setup["AcuFormRow"], {
 				label: $setup.plotCopy.agentControl.apiPresets.decisionLabel,
 				hint: $setup.plotCopy.agentControl.apiPresets.decisionHint
 			}, {
@@ -145417,7 +146452,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				])]),
 				_: 1
 			}, 8, ["label", "hint"])]),
-			createBaseVNode("div", _hoisted_8$9, [
+			createBaseVNode("div", _hoisted_8$a, [
 				createVNode($setup["AcuButton"], {
 					size: "sm",
 					onClick: _cache[0] || (_cache[0] = ($event) => $setup.advancedOpen = true)
@@ -145481,7 +146516,7 @@ Expected function or array of functions, received type ${typeof value}.`
 		}, null, 8, ["open", "agent-control"])
 	]);
     }
-    var WorldbookAgentControlBar = /*#__PURE__*/ _export_sfc(_sfc_main$m, [["render", _sfc_render$m], ["__scopeId", "data-v-d7a31c7e"]]);
+    var WorldbookAgentControlBar = /*#__PURE__*/ _export_sfc(_sfc_main$n, [["render", _sfc_render$n], ["__scopeId", "data-v-d7a31c7e"]]);
 
     function getEntryLabel_ACU(entry) {
         return buildWorldbookEntryDisplayLabel_ACU(String(entry?.comment || entry?.name || ''), entry?.uid);
@@ -146238,7 +147273,7 @@ Expected function or array of functions, received type ${typeof value}.`
         };
     }
 
-    var _sfc_main$l = /*@__PURE__*/ defineComponent({
+    var _sfc_main$m = /*@__PURE__*/ defineComponent({
         __name: 'AgentPage',
         setup(__props, { expose: __expose }) {
             __expose();
@@ -146298,10 +147333,10 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-v2-agent-page[data-v-ba3c93cd] { min-height: 100%; min-width: 0; padding: 20px; display: flex; flex-direction: column; gap: 18px;\n}\n.acu-v2-agent-page__hint[data-v-ba3c93cd] { margin: 12px 0 0; color: var(--acu-text-3); font-size: var(--acu-font-size-caption, 11px);\n}\n.acu-v2-agent-page__hint strong[data-v-ba3c93cd] { color: var(--acu-text-1); font-weight: 500;\n}\n@media (max-width: 860px) {\n.acu-v2-agent-page[data-v-ba3c93cd] { padding: 14px;\n}\n}\r\n", "src/presentation-v2/pages/AgentPage.vue#style-0-ba3c93cd");
     var AgentPage_vue_vue_type_style_index_0_scoped_ba3c93cd_lang = null;
 
-    const _hoisted_1$l = { class: "acu-v2-agent-page" };
-    const _hoisted_2$j = { class: "acu-v2-agent-page__hint" };
-    function _sfc_render$l(_ctx, _cache, $props, $setup, $data, $options) {
-	return openBlock(), createElementBlock("section", _hoisted_1$l, [createVNode($setup["AcuPanelGrid"], { class: "acu-v2-agent-page__grid" }, {
+    const _hoisted_1$m = { class: "acu-v2-agent-page" };
+    const _hoisted_2$k = { class: "acu-v2-agent-page__hint" };
+    function _sfc_render$m(_ctx, _cache, $props, $setup, $data, $options) {
+	return openBlock(), createElementBlock("section", _hoisted_1$m, [createVNode($setup["AcuPanelGrid"], { class: "acu-v2-agent-page__grid" }, {
 		default: withCtx(() => [createVNode($setup["AcuPanel"], {
 			title: "Agent 世界书",
 			description: "独立管理 Agent 的世界书范围、Skill 元数据和接管状态。"
@@ -146326,7 +147361,7 @@ Expected function or array of functions, received type ${typeof value}.`
 					"status",
 					"error"
 				]),
-				createBaseVNode("p", _hoisted_2$j, [_cache[5] || (_cache[5] = createTextVNode(
+				createBaseVNode("p", _hoisted_2$k, [_cache[5] || (_cache[5] = createTextVNode(
 					"当前范围: ",
 					-1
 					/* CACHED */
@@ -146368,7 +147403,7 @@ Expected function or array of functions, received type ${typeof value}.`
 		_: 1
 	})]);
     }
-    var AgentPage = /*#__PURE__*/ _export_sfc(_sfc_main$l, [["render", _sfc_render$l], ["__scopeId", "data-v-ba3c93cd"]]);
+    var AgentPage = /*#__PURE__*/ _export_sfc(_sfc_main$m, [["render", _sfc_render$m], ["__scopeId", "data-v-ba3c93cd"]]);
 
     /**
      * useImportFlow — 外部导入页业务流编排（阶段 2 / D21.4）
@@ -146760,7 +147795,7 @@ Expected function or array of functions, received type ${typeof value}.`
         },
     };
 
-    var _sfc_main$k = /*@__PURE__*/ defineComponent({
+    var _sfc_main$l = /*@__PURE__*/ defineComponent({
         __name: 'ImportPage',
         setup(__props, { expose: __expose }) {
             __expose();
@@ -146824,10 +147859,10 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-v2-import-page[data-v-edb6577d] {\r\n  min-height: 100%;\r\n  min-width: 0;\r\n  padding: 20px;\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 18px;\n}\n.acu-v2-import-page__action-grid[data-v-edb6577d] {\r\n  display: grid;\r\n  grid-template-columns: repeat(2, minmax(0, 1fr));\r\n  gap: 8px;\r\n  padding-top: 12px;\r\n  margin-top: 4px;\n}\n.acu-v2-import-page__action-grid[data-v-edb6577d] .acu-file-button,\r\n.acu-v2-import-page__action-grid[data-v-edb6577d] .acu-btn {\r\n  width: 100%;\r\n  min-width: 0;\n}\n@media (max-width: 860px) {\n.acu-v2-import-page[data-v-edb6577d] {\r\n    padding: 14px;\n}\n}\n@media (max-width: 560px) {\n.acu-v2-import-page__action-grid[data-v-edb6577d] {\r\n    grid-template-columns: 1fr;\n}\n}\r\n", "src/presentation-v2/pages/ImportPage.vue#style-0-edb6577d");
     var ImportPage_vue_vue_type_style_index_0_scoped_edb6577d_lang = null;
 
-    const _hoisted_1$k = { class: "acu-v2-import-page" };
-    const _hoisted_2$i = { class: "acu-v2-import-page__action-grid" };
-    function _sfc_render$k(_ctx, _cache, $props, $setup, $data, $options) {
-	return openBlock(), createElementBlock("section", _hoisted_1$k, [createVNode($setup["AcuPanelGrid"], { class: "acu-v2-import-page__grid" }, {
+    const _hoisted_1$l = { class: "acu-v2-import-page" };
+    const _hoisted_2$j = { class: "acu-v2-import-page__action-grid" };
+    function _sfc_render$l(_ctx, _cache, $props, $setup, $data, $options) {
+	return openBlock(), createElementBlock("section", _hoisted_1$l, [createVNode($setup["AcuPanelGrid"], { class: "acu-v2-import-page__grid" }, {
 		default: withCtx(() => [
 			createVNode($setup["AcuPanel"], {
 				title: $setup.importCopy.panels.worldbookTarget.title,
@@ -146905,7 +147940,7 @@ Expected function or array of functions, received type ${typeof value}.`
 						/* TEXT */
 					)]),
 					_: 1
-				}, 8, ["kind"]), createBaseVNode("div", _hoisted_2$i, [
+				}, 8, ["kind"]), createBaseVNode("div", _hoisted_2$j, [
 					createVNode($setup["AcuFileButton"], {
 						variant: "primary",
 						block: "",
@@ -146970,9 +148005,9 @@ Expected function or array of functions, received type ${typeof value}.`
 		_: 1
 	})]);
     }
-    var ImportPage = /*#__PURE__*/ _export_sfc(_sfc_main$k, [["render", _sfc_render$k], ["__scopeId", "data-v-edb6577d"]]);
+    var ImportPage = /*#__PURE__*/ _export_sfc(_sfc_main$l, [["render", _sfc_render$l], ["__scopeId", "data-v-edb6577d"]]);
 
-    var _sfc_main$j = /*@__PURE__*/ defineComponent({
+    var _sfc_main$k = /*@__PURE__*/ defineComponent({
         __name: 'AcuStatsList',
         props: {
             items: {},
@@ -146989,8 +148024,8 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-stats[data-v-249ee71c] {\r\n  margin: 0;\r\n  padding: 2px 0 0;\r\n  background: transparent;\r\n  border-radius: 0;\r\n  display: grid; grid-template-columns: repeat(2, 1fr); gap: 0 16px;\n}\n.acu-stats__item[data-v-249ee71c] {\r\n  min-width: 0;\r\n  padding: 8px 0;\r\n  border-bottom: 1px solid color-mix(in srgb, var(--acu-text-3) 14%, transparent);\n}\n.acu-stats dt[data-v-249ee71c] {\r\n  margin: 0 0 2px; font-size: var(--acu-font-size-caption, 11px); color: var(--acu-text-3);\n}\n.acu-stats dd[data-v-249ee71c] {\r\n  margin: 0; font-size: var(--acu-font-size-body, 12px); color: var(--acu-text-1); word-break: break-all;\n}\n.acu-stats--mono code[data-v-249ee71c] {\r\n  display: inline-block; max-width: 100%;\r\n  font-family: var(--acu-font-mono); font-size: var(--acu-font-size-body, 12px);\r\n  background: transparent; color: var(--acu-text-1);\r\n  padding: 0; border-radius: 0;\n}\n@media (max-width: 720px) {\n.acu-stats[data-v-249ee71c] { grid-template-columns: 1fr;\n}\n}\r\n", "src/presentation-v2/components/_lib/AcuStatsList.vue#style-0-249ee71c");
     var AcuStatsList_vue_vue_type_style_index_0_scoped_249ee71c_lang = null;
 
-    const _hoisted_1$j = { key: 0 };
-    function _sfc_render$j(_ctx, _cache, $props, $setup, $data, $options) {
+    const _hoisted_1$k = { key: 0 };
+    function _sfc_render$k(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createElementBlock(
 		"dl",
 		{ class: normalizeClass(["acu-stats", { "acu-stats--mono": $props.mono }]) },
@@ -147009,7 +148044,7 @@ Expected function or array of functions, received type ${typeof value}.`
 					/* TEXT */
 				), createBaseVNode("dd", null, [renderSlot(_ctx.$slots, item.key ?? item.label, { item }, () => [$props.mono ? (openBlock(), createElementBlock(
 					"code",
-					_hoisted_1$j,
+					_hoisted_1$k,
 					toDisplayString(item.value ?? "—"),
 					1
 					/* TEXT */
@@ -147032,9 +148067,9 @@ Expected function or array of functions, received type ${typeof value}.`
 		/* CLASS */
 	);
     }
-    var AcuStatsList = /*#__PURE__*/ _export_sfc(_sfc_main$j, [["render", _sfc_render$j], ["__scopeId", "data-v-249ee71c"]]);
+    var AcuStatsList = /*#__PURE__*/ _export_sfc(_sfc_main$k, [["render", _sfc_render$k], ["__scopeId", "data-v-249ee71c"]]);
 
-    var _sfc_main$i = /*@__PURE__*/ defineComponent({
+    var _sfc_main$j = /*@__PURE__*/ defineComponent({
         __name: 'VectorIndexPromptDrawer',
         props: {
             isOpen: { type: Boolean },
@@ -147072,9 +148107,9 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-vector-prompt-drawer__toolbar[data-v-75f9cd80] {\r\n  display: flex;\r\n  flex-wrap: wrap;\r\n  gap: 8px;\n}\n.acu-vector-prompt-drawer__actions[data-v-75f9cd80] {\r\n  position: sticky;\r\n  bottom: -16px;\r\n  display: flex;\r\n  justify-content: flex-end;\r\n  gap: 8px;\r\n  padding: 12px 0 0;\r\n  background: var(--acu-bg-1);\n}\r\n", "src/presentation-v2/components/VectorIndexPromptDrawer.vue#style-0-75f9cd80");
     var VectorIndexPromptDrawer_vue_vue_type_style_index_0_scoped_75f9cd80_lang = null;
 
-    const _hoisted_1$i = { class: "acu-vector-prompt-drawer__toolbar" };
-    const _hoisted_2$h = { class: "acu-vector-prompt-drawer__actions" };
-    function _sfc_render$i(_ctx, _cache, $props, $setup, $data, $options) {
+    const _hoisted_1$j = { class: "acu-vector-prompt-drawer__toolbar" };
+    const _hoisted_2$i = { class: "acu-vector-prompt-drawer__actions" };
+    function _sfc_render$j(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createBlock($setup["AcuDrawer"], {
 		"is-open": $props.isOpen,
 		title: "编辑关键词生成提示词",
@@ -147094,7 +148129,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				)]),
 				_: 1
 			}, 8, ["kind"])) : createCommentVNode("v-if", true),
-			createBaseVNode("div", _hoisted_1$i, [createVNode($setup["AcuButton"], {
+			createBaseVNode("div", _hoisted_1$j, [createVNode($setup["AcuButton"], {
 				size: "sm",
 				onClick: _cache[0] || (_cache[0] = ($event) => _ctx.$emit("reset"))
 			}, {
@@ -147115,7 +148150,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				onDelete: _cache[2] || (_cache[2] = ($event) => _ctx.$emit("delete", $event)),
 				onUpdate: _cache[3] || (_cache[3] = (index, patch) => _ctx.$emit("update", index, patch))
 			}, null, 8, ["segments", "role-options"]),
-			createBaseVNode("footer", _hoisted_2$h, [createVNode($setup["AcuButton"], { onClick: $setup.requestClose }, {
+			createBaseVNode("footer", _hoisted_2$i, [createVNode($setup["AcuButton"], { onClick: $setup.requestClose }, {
 				default: withCtx(() => [..._cache[7] || (_cache[7] = [createTextVNode(
 					"关闭",
 					-1
@@ -147138,7 +148173,7 @@ Expected function or array of functions, received type ${typeof value}.`
 		_: 1
 	}, 8, ["is-open"]);
     }
-    var VectorIndexPromptDrawer = /*#__PURE__*/ _export_sfc(_sfc_main$i, [["render", _sfc_render$i], ["__scopeId", "data-v-75f9cd80"]]);
+    var VectorIndexPromptDrawer = /*#__PURE__*/ _export_sfc(_sfc_main$j, [["render", _sfc_render$j], ["__scopeId", "data-v-75f9cd80"]]);
 
     function createEmptyForm$1() {
         return {
@@ -147913,7 +148948,7 @@ Expected function or array of functions, received type ${typeof value}.`
      * 与保留策略不变。
      */
     const SHOW_LEGACY_VECTOR_MAINTENANCE_UI = false;
-    var _sfc_main$h = /*@__PURE__*/ defineComponent({
+    var _sfc_main$i = /*@__PURE__*/ defineComponent({
         __name: 'VectorIndexPage',
         setup(__props, { expose: __expose }) {
             __expose();
@@ -148031,47 +149066,47 @@ Expected function or array of functions, received type ${typeof value}.`
     injectSfcStyle("\n.acu-v2-vector-index-page[data-v-daa96f2b] {\r\n  min-height: 100%;\r\n  min-width: 0;\r\n  padding: 20px;\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 18px;\n}\n.acu-v2-vector-index-page__panel-stack[data-v-daa96f2b] {\r\n  min-width: 0;\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 16px;\n}\n.acu-v2-vector-index-page__number-grid[data-v-daa96f2b] {\r\n  display: grid;\r\n  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));\r\n  gap: 10px;\n}\n.acu-v2-vector-api-form[data-v-daa96f2b] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 14px;\n}\n.acu-v2-vector-api-form__section[data-v-daa96f2b] {\r\n  min-width: 0;\r\n  margin: 0;\r\n  padding: 0 0 18px;\r\n  border: 0;\r\n  border-bottom: 1px solid\r\n    color-mix(in srgb, var(--acu-text-3) 16%, transparent);\r\n  border-radius: 0;\r\n  background: transparent;\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 12px;\n}\n.acu-v2-vector-api-form__section[data-v-daa96f2b]:last-of-type {\r\n  padding-bottom: 0;\r\n  border-bottom: 0;\n}\n.acu-v2-vector-api-form__section + .acu-v2-vector-api-form__section[data-v-daa96f2b] {\r\n  padding-top: 2px;\n}\n.acu-v2-vector-api-form__section legend[data-v-daa96f2b] {\r\n  width: 100%;\r\n  margin: 0 0 2px;\r\n  padding: 0;\r\n  color: var(--acu-text-1);\r\n  font-size: var(--acu-font-size-body, 12px);\r\n  font-weight: 700;\r\n  line-height: 1.35;\n}\n.acu-v2-vector-api-form__actions[data-v-daa96f2b] {\r\n  display: flex;\r\n  justify-content: flex-end;\r\n  gap: 8px;\r\n  padding-top: 12px;\r\n  margin-top: 4px;\n}\n.acu-v2-vector-index-page__hint[data-v-daa96f2b] {\r\n  margin: 0;\r\n  font-size: var(--acu-font-size-body, 12px);\r\n  color: var(--acu-text-3);\r\n  line-height: 1.55;\n}\n.acu-v2-vector-index-page__subconfig[data-v-daa96f2b] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 10px;\r\n  padding-top: 8px;\n}\n.acu-v2-vector-index-page__section-title[data-v-daa96f2b] {\r\n  font-size: var(--acu-font-size-body, 12px);\r\n  font-weight: 700;\r\n  color: var(--acu-text-1);\n}\n.acu-v2-vector-index-page__checkbox-group[data-v-daa96f2b] {\r\n  display: flex;\r\n  flex-wrap: wrap;\r\n  gap: 10px 16px;\n}\n.acu-v2-vector-api-form__inline-action[data-v-daa96f2b] {\r\n  display: flex;\r\n  align-items: center;\r\n  gap: 10px;\r\n  flex-wrap: wrap;\n}\n.acu-v2-vector-api-form__muted[data-v-daa96f2b] {\r\n  font-size: var(--acu-font-size-body, 12px);\r\n  color: var(--acu-text-3);\n}\n.acu-v2-vector-api-form__danger[data-v-daa96f2b] {\r\n  font-size: var(--acu-font-size-body, 12px);\r\n  color: var(--acu-danger, #ef4444);\n}\n.acu-v2-vector-index-page__maintenance-spacer[data-v-daa96f2b] {\r\n  flex: 1 1 auto;\r\n  min-height: 0;\n}\n.acu-v2-vector-index-page__actions[data-v-daa96f2b] {\r\n  display: flex;\r\n  justify-content: flex-end;\r\n  flex-wrap: wrap;\r\n  gap: 8px;\r\n  padding-top: 12px;\r\n  margin-top: 4px;\n}\n.acu-v2-vector-index-page__prompt-actions[data-v-daa96f2b] {\r\n  display: flex;\r\n  justify-content: flex-end;\r\n  gap: 8px;\r\n  padding-top: 12px;\r\n  margin-top: 4px;\n}\n@media (max-width: 860px) {\n.acu-v2-vector-index-page[data-v-daa96f2b] {\r\n    padding: 14px;\n}\n}\n.acu-v2-vector-api-form__instruction-textarea[data-v-daa96f2b] {\r\n  width: 100%;\r\n  min-height: 60px;\r\n  padding: 6px 8px;\r\n  border: 1px solid color-mix(in srgb, var(--acu-text-3) 24%, transparent);\r\n  border-radius: 4px;\r\n  background: var(--acu-bg-2, transparent);\r\n  color: var(--acu-text-1);\r\n  font-size: var(--acu-font-size-body, 12px);\r\n  line-height: 1.5;\r\n  resize: vertical;\n}\n.acu-v2-vector-index-page__scope-allowlist[data-v-daa96f2b] {\r\n  width: 100%;\r\n  min-height: 72px;\r\n  padding: 6px 8px;\r\n  border: 1px solid color-mix(in srgb, var(--acu-text-3) 24%, transparent);\r\n  border-radius: 4px;\r\n  background: var(--acu-bg-2, transparent);\r\n  color: var(--acu-text-1);\r\n  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;\r\n  font-size: var(--acu-font-size-small, 11px);\r\n  line-height: 1.5;\r\n  resize: vertical;\n}\n.acu-v2-vector-diag__toolbar[data-v-daa96f2b] {\r\n  display: flex;\r\n  flex-wrap: wrap;\r\n  gap: 8px;\r\n  align-items: center;\n}\n.acu-v2-vector-diag__toolbar[data-v-daa96f2b] > :first-child {\r\n  flex: 1 1 280px;\n}\n.acu-v2-vector-diag__body[data-v-daa96f2b] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 12px;\r\n  margin-top: 10px;\n}\n.acu-v2-vector-diag__meta[data-v-daa96f2b] {\r\n  display: flex;\r\n  flex-wrap: wrap;\r\n  gap: 8px 18px;\r\n  font-size: var(--acu-font-size-body, 12px);\r\n  color: var(--acu-text-2, var(--acu-text-1));\n}\n.acu-v2-vector-diag__warn[data-v-daa96f2b] {\r\n  padding: 8px 10px;\r\n  border-radius: 4px;\r\n  border: 1px solid color-mix(in srgb, var(--acu-warning, #f59e0b) 45%, transparent);\r\n  color: var(--acu-warning, #f59e0b);\r\n  font-size: var(--acu-font-size-body, 12px);\n}\n.acu-v2-vector-diag__block[data-v-daa96f2b] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 6px;\n}\n.acu-v2-vector-diag__query-box[data-v-daa96f2b] {\r\n  margin: 0;\r\n  padding: 10px;\r\n  border-radius: 4px;\r\n  border: 1px solid color-mix(in srgb, var(--acu-text-3) 22%, transparent);\r\n  background: color-mix(in srgb, var(--acu-bg-2, #111) 60%, transparent);\r\n  color: var(--acu-text-1);\r\n  font-size: var(--acu-font-size-body, 12px);\r\n  line-height: 1.55;\r\n  white-space: pre-wrap;\r\n  word-break: break-word;\r\n  max-height: 220px;\r\n  overflow-y: auto;\n}\n.acu-v2-vector-diag__items[data-v-daa96f2b] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 8px;\r\n  max-height: 360px;\r\n  overflow-y: auto;\n}\n.acu-v2-vector-diag__item[data-v-daa96f2b] {\r\n  padding: 8px 10px;\r\n  border-radius: 4px;\r\n  border: 1px solid color-mix(in srgb, var(--acu-text-3) 20%, transparent);\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 4px;\n}\n.acu-v2-vector-diag__item-head[data-v-daa96f2b] {\r\n  display: flex;\r\n  flex-wrap: wrap;\r\n  align-items: center;\r\n  gap: 8px;\n}\n.acu-v2-vector-diag__kind[data-v-daa96f2b] {\r\n  font-size: var(--acu-font-size-small, 11px);\r\n  color: var(--acu-text-3);\n}\n.acu-v2-vector-diag__scores[data-v-daa96f2b] {\r\n  font-size: var(--acu-font-size-small, 11px);\r\n  color: var(--acu-accent, #6ee7b7);\r\n  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;\n}\n.acu-v2-vector-diag__summary[data-v-daa96f2b] {\r\n  font-size: var(--acu-font-size-body, 12px);\r\n  color: var(--acu-text-1);\r\n  line-height: 1.45;\n}\n.acu-v2-vector-diag__chunk[data-v-daa96f2b] {\r\n  font-size: var(--acu-font-size-small, 11px);\r\n  color: var(--acu-text-3);\r\n  line-height: 1.45;\n}\r\n", "src/presentation-v2/pages/VectorIndexPage.vue#style-0-daa96f2b");
     var VectorIndexPage_vue_vue_type_style_index_0_scoped_daa96f2b_lang = null;
 
-    const _hoisted_1$h = { class: "acu-v2-vector-index-page" };
-    const _hoisted_2$g = { class: "acu-v2-vector-index-page__panel-stack" };
-    const _hoisted_3$f = { class: "acu-v2-vector-index-page__subconfig" };
-    const _hoisted_4$d = { class: "acu-v2-vector-index-page__checkbox-group" };
-    const _hoisted_5$b = { class: "acu-v2-vector-index-page__checkbox-group" };
-    const _hoisted_6$a = {
+    const _hoisted_1$i = { class: "acu-v2-vector-index-page" };
+    const _hoisted_2$h = { class: "acu-v2-vector-index-page__panel-stack" };
+    const _hoisted_3$g = { class: "acu-v2-vector-index-page__subconfig" };
+    const _hoisted_4$e = { class: "acu-v2-vector-index-page__checkbox-group" };
+    const _hoisted_5$c = { class: "acu-v2-vector-index-page__checkbox-group" };
+    const _hoisted_6$b = {
 	key: 0,
 	class: "acu-v2-vector-index-page__number-grid"
     };
-    const _hoisted_7$8 = { class: "acu-v2-vector-index-page__actions" };
-    const _hoisted_8$8 = { class: "acu-v2-vector-index-page__subconfig" };
-    const _hoisted_9$7 = ["value"];
-    const _hoisted_10$7 = { class: "acu-v2-vector-index-page__number-grid" };
-    const _hoisted_11$7 = { class: "acu-v2-vector-index-page__panel-stack" };
-    const _hoisted_12$7 = { class: "acu-v2-vector-api-form__section" };
-    const _hoisted_13$6 = { class: "acu-v2-vector-api-form__inline-action" };
-    const _hoisted_14$6 = {
+    const _hoisted_7$9 = { class: "acu-v2-vector-index-page__actions" };
+    const _hoisted_8$9 = { class: "acu-v2-vector-index-page__subconfig" };
+    const _hoisted_9$8 = ["value"];
+    const _hoisted_10$8 = { class: "acu-v2-vector-index-page__number-grid" };
+    const _hoisted_11$8 = { class: "acu-v2-vector-index-page__panel-stack" };
+    const _hoisted_12$8 = { class: "acu-v2-vector-api-form__section" };
+    const _hoisted_13$7 = { class: "acu-v2-vector-api-form__inline-action" };
+    const _hoisted_14$7 = {
 	key: 0,
 	class: "acu-v2-vector-api-form__muted"
     };
-    const _hoisted_15$6 = {
+    const _hoisted_15$7 = {
 	key: 1,
 	class: "acu-v2-vector-api-form__danger"
     };
-    const _hoisted_16$6 = { class: "acu-v2-vector-api-form__section" };
-    const _hoisted_17$6 = { class: "acu-v2-vector-api-form__inline-action" };
-    const _hoisted_18$6 = {
+    const _hoisted_16$7 = { class: "acu-v2-vector-api-form__section" };
+    const _hoisted_17$7 = { class: "acu-v2-vector-api-form__inline-action" };
+    const _hoisted_18$7 = {
 	key: 0,
 	class: "acu-v2-vector-api-form__muted"
     };
-    const _hoisted_19$6 = {
+    const _hoisted_19$7 = {
 	key: 1,
 	class: "acu-v2-vector-api-form__danger"
     };
-    const _hoisted_20$5 = { class: "acu-v2-vector-api-form__actions" };
-    const _hoisted_21$5 = { class: "acu-v2-vector-index-page__prompt-actions" };
-    const _hoisted_22$3 = { class: "acu-v2-vector-index-page__number-grid" };
-    const _hoisted_23$3 = { class: "acu-v2-vector-index-page__number-grid" };
-    const _hoisted_24$3 = ["value"];
-    const _hoisted_25$3 = { class: "acu-v2-vector-diag__toolbar" };
-    const _hoisted_26$3 = {
+    const _hoisted_20$6 = { class: "acu-v2-vector-api-form__actions" };
+    const _hoisted_21$6 = { class: "acu-v2-vector-index-page__prompt-actions" };
+    const _hoisted_22$4 = { class: "acu-v2-vector-index-page__number-grid" };
+    const _hoisted_23$4 = { class: "acu-v2-vector-index-page__number-grid" };
+    const _hoisted_24$4 = ["value"];
+    const _hoisted_25$4 = { class: "acu-v2-vector-diag__toolbar" };
+    const _hoisted_26$4 = {
 	key: 0,
 	class: "acu-v2-vector-index-page__hint"
     };
@@ -148108,11 +149143,11 @@ Expected function or array of functions, received type ${typeof value}.`
 	key: 1,
 	class: "acu-v2-vector-diag__chunk"
     };
-    function _sfc_render$h(_ctx, _cache, $props, $setup, $data, $options) {
-	return openBlock(), createElementBlock("section", _hoisted_1$h, [
+    function _sfc_render$i(_ctx, _cache, $props, $setup, $data, $options) {
+	return openBlock(), createElementBlock("section", _hoisted_1$i, [
 		createVNode($setup["AcuMobilePanelNav"], { items: $setup.panelNavItems }, null, 8, ["items"]),
 		createVNode($setup["AcuPanelGrid"], { class: "acu-v2-vector-index-page__main-grid" }, {
-			default: withCtx(() => [createBaseVNode("div", _hoisted_2$g, [createVNode($setup["AcuPanel"], {
+			default: withCtx(() => [createBaseVNode("div", _hoisted_2$h, [createVNode($setup["AcuPanel"], {
 				id: "vector-index-status-panel",
 				title: $setup.vectorIndexCopy.panels.status.title,
 				description: $setup.vectorIndexCopy.panels.status.description
@@ -148134,12 +149169,12 @@ Expected function or array of functions, received type ${typeof value}.`
 						-1
 						/* CACHED */
 					)),
-					createBaseVNode("div", _hoisted_3$f, [
+					createBaseVNode("div", _hoisted_3$g, [
 						createVNode($setup["AcuFormRow"], {
 							label: "被向量化的列（按哪些列搜）",
 							hint: "决定用纪要表哪几列来算向量和相似度。比如勾选「概览 + 纪要」可提高检索命中率；不选则只搜概览。改完请点下方重建索引。"
 						}, {
-							default: withCtx(() => [createBaseVNode("div", _hoisted_4$d, [(openBlock(true), createElementBlock(
+							default: withCtx(() => [createBaseVNode("div", _hoisted_4$e, [(openBlock(true), createElementBlock(
 								Fragment,
 								null,
 								renderList($setup.vector.availableSummaryColumns.value, (col) => {
@@ -148163,7 +149198,7 @@ Expected function or array of functions, received type ${typeof value}.`
 							label: "推进 AI 注入列（给推进 AI 看哪些列）",
 							hint: "决定初筛选中编码后，把哪几列喂给剧情推进 AI（自动附带编码索引）。与上面向量化列完全独立；不选则只看旧版简表。"
 						}, {
-							default: withCtx(() => [createBaseVNode("div", _hoisted_5$b, [(openBlock(true), createElementBlock(
+							default: withCtx(() => [createBaseVNode("div", _hoisted_5$c, [(openBlock(true), createElementBlock(
 								Fragment,
 								null,
 								renderList($setup.vector.availableSummaryColumns.value, (col) => {
@@ -148183,7 +149218,7 @@ Expected function or array of functions, received type ${typeof value}.`
 							))])]),
 							_: 1
 						}),
-						!$setup.devOptions.vectorIndexAdvanced.value ? (openBlock(), createElementBlock("div", _hoisted_6$a, [createVNode($setup["AcuFormRow"], {
+						!$setup.devOptions.vectorIndexAdvanced.value ? (openBlock(), createElementBlock("div", _hoisted_6$b, [createVNode($setup["AcuFormRow"], {
 							label: "启用向量最少纪要数",
 							hint: "纪要达到该行数才开启向量初筛（小聊天想立刻测试可设 1～20）。"
 						}, {
@@ -148219,7 +149254,7 @@ Expected function or array of functions, received type ${typeof value}.`
 						-1
 						/* CACHED */
 					)),
-					createBaseVNode("div", _hoisted_7$8, [
+					createBaseVNode("div", _hoisted_7$9, [
 						createVNode($setup["AcuButton"], {
 							variant: "primary",
 							disabled: $setup.vector.buildBusy.value || $setup.vector.maintenanceBusy.value,
@@ -148282,7 +149317,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				description: $setup.vectorIndexCopy.panels.keyword.description
 			}, {
 				default: withCtx(() => [
-					createBaseVNode("div", _hoisted_8$8, [
+					createBaseVNode("div", _hoisted_8$9, [
 						_cache[37] || (_cache[37] = createBaseVNode(
 							"div",
 							{ class: "acu-v2-vector-index-page__section-title" },
@@ -148300,7 +149335,7 @@ Expected function or array of functions, received type ${typeof value}.`
 								rows: "2",
 								placeholder: "例如：标签触发, summary, thinking, options",
 								onChange: _cache[2] || (_cache[2] = ($event) => $setup.vector.setApiField("queryStripTags", $event.target.value))
-							}, null, 40, _hoisted_9$7)]),
+							}, null, 40, _hoisted_9$8)]),
 							_: 1
 						}),
 						createVNode($setup["AcuFormRow"], {
@@ -148346,7 +149381,7 @@ Expected function or array of functions, received type ${typeof value}.`
 								"placeholder"
 							])]),
 							_: 1
-						}), createBaseVNode("div", _hoisted_10$7, [createVNode($setup["AcuFormRow"], {
+						}), createBaseVNode("div", _hoisted_10$8, [createVNode($setup["AcuFormRow"], {
 							label: "上下文读取层数",
 							hint: "关键词生成时读取的最近对话层数；1 层 = 1 条 AI 回复 + 其上方 1 条用户输入。"
 						}, {
@@ -148376,7 +149411,7 @@ Expected function or array of functions, received type ${typeof value}.`
 					)) : createCommentVNode("v-if", true)
 				]),
 				_: 1
-			}, 8, ["title", "description"])]), createBaseVNode("div", _hoisted_11$7, [createVNode($setup["AcuPanel"], {
+			}, 8, ["title", "description"])]), createBaseVNode("div", _hoisted_11$8, [createVNode($setup["AcuPanel"], {
 				id: "vector-index-api-panel",
 				title: $setup.vectorIndexCopy.panels.api.title,
 				description: $setup.vectorIndexCopy.panels.api.description
@@ -148388,7 +149423,7 @@ Expected function or array of functions, received type ${typeof value}.`
 						onSubmit: withModifiers($setup.saveVectorApiConfig, ["prevent"])
 					},
 					[
-						createBaseVNode("fieldset", _hoisted_12$7, [
+						createBaseVNode("fieldset", _hoisted_12$8, [
 							_cache[39] || (_cache[39] = createBaseVNode(
 								"legend",
 								null,
@@ -148426,7 +149461,7 @@ Expected function or array of functions, received type ${typeof value}.`
 								}, null, 8, ["modelValue"])]),
 								_: 1
 							}),
-							createBaseVNode("div", _hoisted_13$6, [createVNode($setup["AcuButton"], {
+							createBaseVNode("div", _hoisted_13$7, [createVNode($setup["AcuButton"], {
 								type: "button",
 								disabled: $setup.vectorApiConfig.embeddingModelLoadStatus.value === "loading",
 								onClick: $setup.vectorApiConfig.loadEmbeddingModels
@@ -148437,9 +149472,9 @@ Expected function or array of functions, received type ${typeof value}.`
 									/* CACHED */
 								)])]),
 								_: 1
-							}, 8, ["disabled", "onClick"]), $setup.vectorApiConfig.embeddingModelLoadStatus.value === "loading" ? (openBlock(), createElementBlock("span", _hoisted_14$6, "加载中...")) : $setup.vectorApiConfig.embeddingModelLoadStatus.value === "error" ? (openBlock(), createElementBlock(
+							}, 8, ["disabled", "onClick"]), $setup.vectorApiConfig.embeddingModelLoadStatus.value === "loading" ? (openBlock(), createElementBlock("span", _hoisted_14$7, "加载中...")) : $setup.vectorApiConfig.embeddingModelLoadStatus.value === "error" ? (openBlock(), createElementBlock(
 								"span",
-								_hoisted_15$6,
+								_hoisted_15$7,
 								toDisplayString($setup.vectorApiConfig.embeddingModelLoadError.value),
 								1
 								/* TEXT */
@@ -148457,7 +149492,7 @@ Expected function or array of functions, received type ${typeof value}.`
 								_: 1
 							})) : createCommentVNode("v-if", true)
 						]),
-						createBaseVNode("fieldset", _hoisted_16$6, [
+						createBaseVNode("fieldset", _hoisted_16$7, [
 							_cache[41] || (_cache[41] = createBaseVNode(
 								"legend",
 								null,
@@ -148495,7 +149530,7 @@ Expected function or array of functions, received type ${typeof value}.`
 								}, null, 8, ["modelValue"])]),
 								_: 1
 							}),
-							createBaseVNode("div", _hoisted_17$6, [createVNode($setup["AcuButton"], {
+							createBaseVNode("div", _hoisted_17$7, [createVNode($setup["AcuButton"], {
 								type: "button",
 								disabled: $setup.vectorApiConfig.rerankModelLoadStatus.value === "loading",
 								onClick: $setup.vectorApiConfig.loadRerankModels
@@ -148506,9 +149541,9 @@ Expected function or array of functions, received type ${typeof value}.`
 									/* CACHED */
 								)])]),
 								_: 1
-							}, 8, ["disabled", "onClick"]), $setup.vectorApiConfig.rerankModelLoadStatus.value === "loading" ? (openBlock(), createElementBlock("span", _hoisted_18$6, "加载中...")) : $setup.vectorApiConfig.rerankModelLoadStatus.value === "error" ? (openBlock(), createElementBlock(
+							}, 8, ["disabled", "onClick"]), $setup.vectorApiConfig.rerankModelLoadStatus.value === "loading" ? (openBlock(), createElementBlock("span", _hoisted_18$7, "加载中...")) : $setup.vectorApiConfig.rerankModelLoadStatus.value === "error" ? (openBlock(), createElementBlock(
 								"span",
-								_hoisted_19$6,
+								_hoisted_19$7,
 								toDisplayString($setup.vectorApiConfig.rerankModelLoadError.value),
 								1
 								/* TEXT */
@@ -148565,7 +149600,7 @@ Expected function or array of functions, received type ${typeof value}.`
 							))]),
 							_: 1
 						})) : createCommentVNode("v-if", true),
-						createBaseVNode("div", _hoisted_20$5, [createVNode($setup["AcuButton"], {
+						createBaseVNode("div", _hoisted_20$6, [createVNode($setup["AcuButton"], {
 							variant: "primary",
 							"native-type": "submit"
 						}, {
@@ -148604,7 +149639,7 @@ Expected function or array of functions, received type ${typeof value}.`
 						/* CACHED */
 					)])]),
 					_: 1
-				})) : createCommentVNode("v-if", true), createBaseVNode("div", _hoisted_21$5, [createVNode($setup["AcuButton"], {
+				})) : createCommentVNode("v-if", true), createBaseVNode("div", _hoisted_21$6, [createVNode($setup["AcuButton"], {
 					variant: "primary",
 					onClick: _cache[17] || (_cache[17] = ($event) => $setup.promptDrawerOpen = true)
 				}, {
@@ -148628,7 +149663,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				title: $setup.vectorIndexCopy.panels.recall.title,
 				description: $setup.vectorIndexCopy.panels.recall.description
 			}, {
-				default: withCtx(() => [createBaseVNode("div", _hoisted_22$3, [
+				default: withCtx(() => [createBaseVNode("div", _hoisted_22$4, [
 					createVNode($setup["AcuFormRow"], {
 						label: "触发阈值（启用向量最少纪要数）",
 						hint: "纪要有效行数 ≥ 该值时才开启向量初筛（小聊天想马上测试可设 1～20）；未达标走普通流程。"
@@ -148702,7 +149737,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				description: $setup.vectorIndexCopy.panels.archive.description
 			}, {
 				default: withCtx(() => [
-					createBaseVNode("div", _hoisted_23$3, [
+					createBaseVNode("div", _hoisted_23$4, [
 						createVNode($setup["AcuFormRow"], {
 							label: "分块句数",
 							hint: "纪要概要列每段句数。越小越精细，分片越多。"
@@ -148780,7 +149815,7 @@ Expected function or array of functions, received type ${typeof value}.`
 							spellcheck: "false",
 							placeholder: "每行一个 scope fingerprint",
 							onChange: _cache[26] || (_cache[26] = ($event) => $setup.vector.setV2WriteScopeAllowlist($event.target.value))
-						}, null, 40, _hoisted_24$3)]),
+						}, null, 40, _hoisted_24$4)]),
 						_: 1
 					})) : createCommentVNode("v-if", true)
 				]),
@@ -148804,7 +149839,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				)]),
 				_: 1
 			}, 8, ["variant"])) : createCommentVNode("v-if", true)]),
-			default: withCtx(() => [createBaseVNode("div", _hoisted_25$3, [
+			default: withCtx(() => [createBaseVNode("div", _hoisted_25$4, [
 				createVNode($setup["AcuInput"], {
 					modelValue: $setup.vector.testUserInput.value,
 					"onUpdate:modelValue": _cache[27] || (_cache[27] = ($event) => $setup.vector.testUserInput.value = $event),
@@ -148834,7 +149869,7 @@ Expected function or array of functions, received type ${typeof value}.`
 					)])]),
 					_: 1
 				}, 8, ["disabled", "onClick"])
-			]), !$setup.diagData ? (openBlock(), createElementBlock("p", _hoisted_26$3, " 暂无召回记录。你可以直接点「测试召回效果」试跑一次，或在聊天中发送一条消息后再点「刷新记录」。 ")) : (openBlock(), createElementBlock("div", _hoisted_27$3, [
+			]), !$setup.diagData ? (openBlock(), createElementBlock("p", _hoisted_26$4, " 暂无召回记录。你可以直接点「测试召回效果」试跑一次，或在聊天中发送一条消息后再点「刷新记录」。 ")) : (openBlock(), createElementBlock("div", _hoisted_27$3, [
 				createBaseVNode("div", _hoisted_28$2, [
 					createBaseVNode("span", null, [_cache[46] || (_cache[46] = createBaseVNode(
 						"strong",
@@ -149045,7 +150080,580 @@ Expected function or array of functions, received type ${typeof value}.`
 		])
 	]);
     }
-    var VectorIndexPage = /*#__PURE__*/ _export_sfc(_sfc_main$h, [["render", _sfc_render$h], ["__scopeId", "data-v-daa96f2b"]]);
+    var VectorIndexPage = /*#__PURE__*/ _export_sfc(_sfc_main$i, [["render", _sfc_render$i], ["__scopeId", "data-v-daa96f2b"]]);
+
+    /**
+     * useExternalWorldbookCacheConfig — 外部世界书记忆优化管理（锁存与增量召回）配置与状态读写。
+     */
+    const EXTERNAL_WORLDBOOK_POSITION_OPTIONS_ACU = Object.freeze([
+        { key: 'before', label: '角色定义前', badge: '↑Char', description: '世界书前（常用于全局设定、人物/同人背景资料）' },
+        { key: 'after', label: '角色定义后', badge: '↓Char', description: '后置世界书（若放了需实时更新的内容，请保持不选）' },
+        { key: 'EMTop', label: '示例消息前', badge: '↑EM', description: '对话示例上方插入的世界书条目' },
+        { key: 'EMBottom', label: '示例消息后', badge: '↓EM', description: '对话示例下方插入的世界书条目' },
+        { key: 'ANTop', label: '作者注释前', badge: '↑AT', description: '作者注释之前插入的世界书条目' },
+        { key: 'ANBottom', label: '作者注释后', badge: '↓AT', description: '作者注释之后插入的世界书条目' },
+        { key: 'atDepth', label: '指定深度（按阈值过滤）', badge: '@D', description: '仅纳入 depth ≥ 阈值的靠前条目，更小深度保持实时更新' },
+        { key: 'outlet', label: '出口（Outlet）', badge: 'Outlet', description: '通过命名出口注入的外部世界书条目' },
+    ]);
+    function parseWorldListText(raw) {
+        return [...new Set(String(raw || '')
+                .split(/[,，\n\r]+/)
+                .map((s) => s.trim())
+                .filter(Boolean))];
+    }
+    function formatWorldListText(list) {
+        if (!Array.isArray(list))
+            return '';
+        return list.map((item) => String(item ?? '').trim()).filter(Boolean).join(', ');
+    }
+    function useExternalWorldbookCacheConfig() {
+        const toast = useToastStore();
+        const router = useRouterStore();
+        const dynamicWindowEnabled = ref(false);
+        const enabled = ref(false);
+        const managedPositions = ref([]);
+        const atDepthMin = ref(1000);
+        const excludedWorldsText = ref('');
+        const stats = ref({
+            active: false,
+            dynamicWindowEnabled: false,
+            featureEnabled: false,
+            managedPositionCount: 0,
+            initialized: false,
+            anchorPromptStartIndex: 0,
+            latchedEntryCount: 0,
+            floorRecallCount: 0,
+            recalledEntryCount: 0,
+            latchedEntryPreviews: [],
+            floorRecallPreviews: [],
+        });
+        const isAtDepthSelected = computed(() => managedPositions.value.includes('atDepth'));
+        const canConfigure = computed(() => dynamicWindowEnabled.value && enabled.value);
+        function refreshStats() {
+            stats.value = getExternalWorldbookCacheStats_ACU();
+        }
+        function refresh() {
+            const config = getCurrentVectorMemoryConfig_ACU();
+            dynamicWindowEnabled.value = config?.dynamicContextWindowEnabled === true;
+            enabled.value = config?.externalWorldbookCacheEnabled === true;
+            managedPositions.value = normalizeExternalWorldbookManagedPositions_ACU(config?.externalWorldbookCacheManagedPositions);
+            atDepthMin.value = Math.max(0, Math.floor(Number(config?.externalWorldbookCacheAtDepthMin ?? 1000) || 0));
+            excludedWorldsText.value = formatWorldListText(config?.externalWorldbookCacheExcludedWorlds);
+            refreshStats();
+        }
+        async function setEnabled(val) {
+            const prev = enabled.value;
+            const next = val === true;
+            enabled.value = next;
+            const result = updateGlobalVectorMemoryConfigFields_ACU({
+                externalWorldbookCacheEnabled: next,
+            });
+            if (!result.ok) {
+                enabled.value = prev;
+                toast.error(result.message || '保存失败。');
+                return;
+            }
+            await invalidateExternalWorldbookCacheEpoch_ACU();
+            refresh();
+            if (next && dynamicWindowEnabled.value) {
+                if (managedPositions.value.length === 0) {
+                    toast.info('已开启世界书记忆优化管理，请勾选需要纳入管理的插入位置（未勾选的位置保持实时生效）。');
+                }
+                else {
+                    toast.success('已开启世界书记忆优化管理，将在下次生成时按当前勾选位置锁存快照。');
+                }
+            }
+            else if (!next && prev) {
+                toast.success('已关闭世界书记忆优化管理，所有非数据库世界书恢复原生实时生效。');
+            }
+        }
+        async function togglePosition(posKey, checked) {
+            if (!EXTERNAL_WORLDBOOK_CACHE_POSITION_KEYS_ACU.includes(posKey))
+                return;
+            const prev = [...managedPositions.value];
+            const nextSet = new Set(prev);
+            if (checked) {
+                nextSet.add(posKey);
+            }
+            else {
+                nextSet.delete(posKey);
+            }
+            const next = EXTERNAL_WORLDBOOK_CACHE_POSITION_KEYS_ACU.filter((k) => nextSet.has(k));
+            managedPositions.value = next;
+            const result = updateGlobalVectorMemoryConfigFields_ACU({
+                externalWorldbookCacheManagedPositions: next,
+            });
+            if (!result.ok) {
+                managedPositions.value = prev;
+                toast.error(result.message || '保存失败。');
+                return;
+            }
+            await invalidateExternalWorldbookCacheEpoch_ACU();
+            refreshStats();
+        }
+        async function commitAtDepthMin(raw) {
+            const parsed = Math.floor(Number(raw));
+            if (!Number.isFinite(parsed) || parsed < 0) {
+                toast.warning('深度阈值必须是大于等于 0 的整数。');
+                refresh();
+                return;
+            }
+            if (parsed === atDepthMin.value)
+                return;
+            const prev = atDepthMin.value;
+            atDepthMin.value = parsed;
+            const result = updateGlobalVectorMemoryConfigFields_ACU({
+                externalWorldbookCacheAtDepthMin: parsed,
+            });
+            if (!result.ok) {
+                atDepthMin.value = prev;
+                toast.error(result.message || '保存失败。');
+                return;
+            }
+            await invalidateExternalWorldbookCacheEpoch_ACU();
+            refreshStats();
+            toast.success(`已更新 @D 深度阈值为 ≥ ${parsed}，下次生成将重新锁存外部世界书快照。`);
+        }
+        async function commitExcludedWorlds(raw) {
+            const parsed = parseWorldListText(raw);
+            const prevText = excludedWorldsText.value;
+            excludedWorldsText.value = parsed.join(', ');
+            const result = updateGlobalVectorMemoryConfigFields_ACU({
+                externalWorldbookCacheExcludedWorlds: parsed,
+            });
+            if (!result.ok) {
+                excludedWorldsText.value = prevText;
+                toast.error(result.message || '保存失败。');
+                return;
+            }
+            await invalidateExternalWorldbookCacheEpoch_ACU();
+            refreshStats();
+        }
+        async function resetEpoch() {
+            try {
+                const removed = await invalidateExternalWorldbookCacheEpoch_ACU();
+                refreshStats();
+                if (removed) {
+                    toast.success('已清空外部世界书当前周期锁存状态，将在下次生成时重新锁存。');
+                }
+                else {
+                    toast.info('当前暂无已锁存的外部世界书状态。');
+                }
+            }
+            catch (error) {
+                toast.error(`清空锁存状态失败：${error?.message || String(error)}`);
+            }
+        }
+        function goToPlotPage() {
+            router.setActivePage('plot');
+        }
+        return {
+            dynamicWindowEnabled,
+            enabled,
+            managedPositions,
+            atDepthMin,
+            excludedWorldsText,
+            stats,
+            isAtDepthSelected,
+            canConfigure,
+            positionOptions: EXTERNAL_WORLDBOOK_POSITION_OPTIONS_ACU,
+            refresh,
+            refreshStats,
+            setEnabled,
+            togglePosition,
+            commitAtDepthMin,
+            commitExcludedWorlds,
+            resetEpoch,
+            goToPlotPage,
+        };
+    }
+
+    var _sfc_main$h = /*@__PURE__*/ defineComponent({
+        __name: 'WorldbookCachePage',
+        setup(__props, { expose: __expose }) {
+            __expose();
+            const cfg = useExternalWorldbookCacheConfig();
+            const chatChangedTick = useChatChangedTick();
+            const panelNavItems = [
+                { id: 'worldbook-cache-scope-panel', label: '纳管范围' },
+                { id: 'worldbook-cache-status-panel', label: '锁存状态' },
+            ];
+            onMounted(() => {
+                cfg.refresh();
+            });
+            watch(chatChangedTick, () => {
+                cfg.refresh();
+            });
+            const __returned__ = { cfg, chatChangedTick, panelNavItems, AcuButton, AcuCheckbox, AcuFormRow, AcuInput, AcuMessage, AcuMobilePanelNav, AcuPanel, AcuPanelGrid, AcuToggle };
+            Object.defineProperty(__returned__, '__isScriptSetup', { enumerable: false, value: true });
+            return __returned__;
+        }
+    });
+
+    injectSfcStyle("\n.acu-v2-worldbook-cache-page[data-v-7a13662c] {\n  min-height: 100%;\n  min-width: 0;\n  display: flex;\n  flex-direction: column;\n  gap: 16px;\n}\n.acu-v2-worldbook-cache-page__gate-banner[data-v-7a13662c] {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 12px;\n  flex-wrap: wrap;\n}\n.acu-v2-worldbook-cache-page__position-grid[data-v-7a13662c] {\n  display: grid;\n  grid-template-columns: repeat(2, minmax(0, 1fr));\n  gap: 10px;\n}\n.acu-v2-worldbook-cache-page__position-card[data-v-7a13662c] {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  padding: 10px 12px;\n  border-radius: var(--acu-radius-sm, 6px);\n  border: 1px solid var(--acu-border-1);\n  background: var(--acu-bg-1);\n  transition: border-color 0.15s ease, background 0.15s ease;\n}\n.acu-v2-worldbook-cache-page__position-card.is-selected[data-v-7a13662c] {\n  border-color: var(--acu-accent);\n  background: var(--acu-bg-2);\n}\n.acu-v2-worldbook-cache-page__position-card.is-disabled[data-v-7a13662c] {\n  opacity: 0.65;\n}\n.acu-v2-worldbook-cache-page__position-desc[data-v-7a13662c] {\n  font-size: var(--acu-font-size-body-sm, 12px);\n  color: var(--acu-text-3);\n  line-height: 1.4;\n  padding-left: 24px;\n}\n.acu-v2-worldbook-cache-page__depth-row[data-v-7a13662c] {\n  display: flex;\n  align-items: center;\n  gap: 12px;\n  flex-wrap: wrap;\n}\n.acu-v2-worldbook-cache-page__depth-row[data-v-7a13662c] > :first-child {\n  max-width: 160px;\n}\n.acu-v2-worldbook-cache-page__depth-preview[data-v-7a13662c] {\n  font-size: var(--acu-font-size-body-sm, 12px);\n  color: var(--acu-text-2);\n}\n.acu-v2-worldbook-cache-page__stats-grid[data-v-7a13662c] {\n  display: grid;\n  grid-template-columns: repeat(2, minmax(0, 1fr));\n  gap: 10px;\n}\n.acu-v2-worldbook-cache-page__stat-box[data-v-7a13662c] {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  padding: 10px 12px;\n  border-radius: var(--acu-radius-sm, 6px);\n  border: 1px solid var(--acu-border-1);\n  background: var(--acu-bg-1);\n}\n.acu-v2-worldbook-cache-page__stat-label[data-v-7a13662c] {\n  font-size: var(--acu-font-size-body-sm, 12px);\n  color: var(--acu-text-3);\n}\n.acu-v2-worldbook-cache-page__stat-value[data-v-7a13662c] {\n  font-size: var(--acu-font-size-body-lg, 14px);\n  color: var(--acu-text-1);\n}\n.acu-v2-worldbook-cache-page__actions[data-v-7a13662c] {\n  display: flex;\n  align-items: center;\n  gap: 10px;\n  flex-wrap: wrap;\n}\n.acu-v2-worldbook-cache-page__preview-block[data-v-7a13662c],\n.acu-v2-worldbook-cache-page__rules[data-v-7a13662c] {\n  display: flex;\n  flex-direction: column;\n  gap: 8px;\n  padding-top: 8px;\n  border-top: 1px solid var(--acu-border-1);\n}\n.acu-v2-worldbook-cache-page__section-title[data-v-7a13662c] {\n  font-size: var(--acu-font-size-body-sm, 12px);\n  font-weight: 600;\n  color: var(--acu-text-2);\n}\n.acu-v2-worldbook-cache-page__preview-list[data-v-7a13662c] {\n  margin: 0;\n  padding: 0;\n  list-style: none;\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n  max-height: 220px;\n  overflow-y: auto;\n}\n.acu-v2-worldbook-cache-page__preview-item[data-v-7a13662c] {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  font-size: var(--acu-font-size-body-sm, 12px);\n  color: var(--acu-text-2);\n}\n.acu-v2-worldbook-cache-page__badge[data-v-7a13662c] {\n  flex: 0 0 auto;\n  padding: 2px 6px;\n  border-radius: 4px;\n  background: var(--acu-bg-2);\n  border: 1px solid var(--acu-border-1);\n  color: var(--acu-text-1);\n  font-size: 11px;\n}\n.acu-v2-worldbook-cache-page__item-title[data-v-7a13662c] {\n  min-width: 0;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.acu-v2-worldbook-cache-page__rules ul[data-v-7a13662c] {\n  margin: 0;\n  padding-left: 18px;\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  font-size: var(--acu-font-size-body-sm, 12px);\n  color: var(--acu-text-3);\n  line-height: 1.5;\n}\n@media (max-width: 860px) {\n.acu-v2-worldbook-cache-page__position-grid[data-v-7a13662c] {\n    grid-template-columns: 1fr;\n}\n}\n", "src/presentation-v2/pages/WorldbookCachePage.vue#style-0-7a13662c");
+    var WorldbookCachePage_vue_vue_type_style_index_0_scoped_7a13662c_lang = null;
+
+    const _hoisted_1$h = { class: "acu-v2-worldbook-cache-page" };
+    const _hoisted_2$g = { class: "acu-v2-worldbook-cache-page__gate-banner" };
+    const _hoisted_3$f = { class: "acu-v2-worldbook-cache-page__position-grid" };
+    const _hoisted_4$d = { class: "acu-v2-worldbook-cache-page__position-desc" };
+    const _hoisted_5$b = { class: "acu-v2-worldbook-cache-page__depth-row" };
+    const _hoisted_6$a = { class: "acu-v2-worldbook-cache-page__depth-preview" };
+    const _hoisted_7$8 = { class: "acu-v2-worldbook-cache-page__stats-grid" };
+    const _hoisted_8$8 = { class: "acu-v2-worldbook-cache-page__stat-box" };
+    const _hoisted_9$7 = {
+	class: "acu-v2-worldbook-cache-page__stat-value",
+	"data-acu-wb-cache-stat": "active"
+    };
+    const _hoisted_10$7 = { class: "acu-v2-worldbook-cache-page__stat-box" };
+    const _hoisted_11$7 = { class: "acu-v2-worldbook-cache-page__stat-value" };
+    const _hoisted_12$7 = { class: "acu-v2-worldbook-cache-page__stat-box" };
+    const _hoisted_13$6 = {
+	class: "acu-v2-worldbook-cache-page__stat-value",
+	"data-acu-wb-cache-stat": "latchedCount"
+    };
+    const _hoisted_14$6 = { class: "acu-v2-worldbook-cache-page__stat-box" };
+    const _hoisted_15$6 = {
+	class: "acu-v2-worldbook-cache-page__stat-value",
+	"data-acu-wb-cache-stat": "recalledCount"
+    };
+    const _hoisted_16$6 = { class: "acu-v2-worldbook-cache-page__actions" };
+    const _hoisted_17$6 = {
+	key: 0,
+	class: "acu-v2-worldbook-cache-page__preview-block"
+    };
+    const _hoisted_18$6 = { class: "acu-v2-worldbook-cache-page__section-title" };
+    const _hoisted_19$6 = { class: "acu-v2-worldbook-cache-page__preview-list" };
+    const _hoisted_20$5 = { class: "acu-v2-worldbook-cache-page__badge" };
+    const _hoisted_21$5 = { class: "acu-v2-worldbook-cache-page__item-title" };
+    const _hoisted_22$3 = {
+	key: 1,
+	class: "acu-v2-worldbook-cache-page__preview-block"
+    };
+    const _hoisted_23$3 = { class: "acu-v2-worldbook-cache-page__section-title" };
+    const _hoisted_24$3 = { class: "acu-v2-worldbook-cache-page__preview-list" };
+    const _hoisted_25$3 = { class: "acu-v2-worldbook-cache-page__badge" };
+    const _hoisted_26$3 = { class: "acu-v2-worldbook-cache-page__item-title" };
+    function _sfc_render$h(_ctx, _cache, $props, $setup, $data, $options) {
+	return openBlock(), createElementBlock("section", _hoisted_1$h, [
+		createVNode($setup["AcuMobilePanelNav"], { items: $setup.panelNavItems }),
+		!$setup.cfg.dynamicWindowEnabled.value ? (openBlock(), createBlock($setup["AcuMessage"], {
+			key: 0,
+			kind: "warning"
+		}, {
+			default: withCtx(() => [createBaseVNode("div", _hoisted_2$g, [_cache[4] || (_cache[4] = createBaseVNode(
+				"span",
+				null,
+				" 当前未开启记忆优化模式（「动态上下文窗口（缓存优化）」）。请先在「剧情推进」页开启缓存优化后，世界书记忆优化管理才会激活。 ",
+				-1
+				/* CACHED */
+			)), createVNode($setup["AcuButton"], {
+				size: "sm",
+				variant: "default",
+				onClick: $setup.cfg.goToPlotPage
+			}, {
+				default: withCtx(() => [..._cache[3] || (_cache[3] = [createTextVNode(
+					" 前往剧情推进页 ",
+					-1
+					/* CACHED */
+				)])]),
+				_: 1
+			}, 8, ["onClick"])])]),
+			_: 1
+		})) : $setup.cfg.enabled.value && $setup.cfg.managedPositions.value.length === 0 ? (openBlock(), createBlock($setup["AcuMessage"], {
+			key: 1,
+			kind: "info"
+		}, {
+			default: withCtx(() => [..._cache[5] || (_cache[5] = [createTextVNode(
+				" 已开启世界书记忆优化管理，但尚未勾选任何管理位置；当前所有非数据库世界书条目均保持原生实时生效。 ",
+				-1
+				/* CACHED */
+			)])]),
+			_: 1
+		})) : $setup.cfg.stats.value.active ? (openBlock(), createBlock($setup["AcuMessage"], {
+			key: 2,
+			kind: "success"
+		}, {
+			default: withCtx(() => [createTextVNode(
+				toDisplayString($setup.cfg.stats.value.initialized ? `世界书缓存已激活并锁存：锚点第 ${$setup.cfg.stats.value.anchorPromptStartIndex} 层 · 已锁存 ${$setup.cfg.stats.value.latchedEntryCount} 条外部条目 · 当前周期增量召回 ${$setup.cfg.stats.value.recalledEntryCount} 条（分布于 ${$setup.cfg.stats.value.floorRecallCount} 层）` : `世界书缓存已激活，待锁存：锚点第 ${$setup.cfg.stats.value.anchorPromptStartIndex} 层，将在下次真实生成时锁存所选位置的外部世界书条目。`),
+				1
+				/* TEXT */
+			)]),
+			_: 1
+		})) : createCommentVNode("v-if", true),
+		createVNode($setup["AcuPanelGrid"], { class: "acu-v2-worldbook-cache-page__grid" }, {
+			default: withCtx(() => [createVNode($setup["AcuPanel"], {
+				id: "worldbook-cache-scope-panel",
+				title: "世界书记忆优化管理",
+				description: "按插入位置选择需要随数据库压缩周期同步锁存的非数据库世界书条目；未勾选的位置（如后置世界书、小深度条目）完全不纳入管理，继续保持实时更新。"
+			}, {
+				default: withCtx(() => [
+					createVNode($setup["AcuFormRow"], {
+						label: "启用世界书记忆优化管理",
+						hint: "仅在同时开启「动态上下文窗口（缓存优化）」与本开关、且至少勾选一个位置时激活。不会修改任何原世界书文件，仅在提示词组装阶段运行时接管。"
+					}, {
+						default: withCtx(() => [createVNode($setup["AcuToggle"], {
+							"model-value": $setup.cfg.enabled.value,
+							disabled: !$setup.cfg.dynamicWindowEnabled.value,
+							label: "启用外部世界书锁存与增量召回",
+							"data-acu-wb-cache-field": "externalWorldbookCacheEnabled",
+							"onUpdate:modelValue": _cache[0] || (_cache[0] = ($event) => $setup.cfg.setEnabled($event))
+						}, null, 8, ["model-value", "disabled"])]),
+						_: 1
+					}),
+					createVNode($setup["AcuFormRow"], {
+						label: "纳入管理的世界书位置",
+						hint: "只对勾选位置内的外部世界书条目执行锁存与增量召回；未勾选的位置完全不触碰。ACU 数据库自身生成的世界书条目会自动排除。"
+					}, {
+						default: withCtx(() => [createBaseVNode("div", _hoisted_3$f, [(openBlock(true), createElementBlock(
+							Fragment,
+							null,
+							renderList($setup.cfg.positionOptions, (opt) => {
+								return openBlock(), createElementBlock(
+									"label",
+									{
+										key: opt.key,
+										class: normalizeClass([
+											"acu-v2-worldbook-cache-page__position-card",
+											$setup.cfg.managedPositions.value.includes(opt.key) ? "is-selected" : "",
+											!$setup.cfg.canConfigure.value ? "is-disabled" : ""
+										])
+									},
+									[createVNode($setup["AcuCheckbox"], {
+										"model-value": $setup.cfg.managedPositions.value.includes(opt.key),
+										disabled: !$setup.cfg.canConfigure.value,
+										label: `${opt.label} (${opt.badge})`,
+										"data-acu-wb-cache-pos": opt.key,
+										"onUpdate:modelValue": ($event) => $setup.cfg.togglePosition(opt.key, $event)
+									}, null, 8, [
+										"model-value",
+										"disabled",
+										"label",
+										"data-acu-wb-cache-pos",
+										"onUpdate:modelValue"
+									]), createBaseVNode(
+										"span",
+										_hoisted_4$d,
+										toDisplayString(opt.description),
+										1
+										/* TEXT */
+									)],
+									2
+									/* CLASS */
+								);
+							}),
+							128
+							/* KEYED_FRAGMENT */
+						))])]),
+						_: 1
+					}),
+					$setup.cfg.isAtDepthSelected.value ? (openBlock(), createBlock($setup["AcuFormRow"], {
+						key: 0,
+						label: "@D 纳入管理的最小深度阈值（depth ≥ 阈值）",
+						hint: "SillyTavern 中 @D 深度数值越大位置越靠前。例如设为 1000，则 @D1000 及更靠前（如 @D10000）的条目纳入管理；@D999 及更靠后（如 @D4、@D0）的条目保持每轮实时更新。"
+					}, {
+						default: withCtx(() => [createBaseVNode("div", _hoisted_5$b, [createVNode($setup["AcuInput"], {
+							"model-value": $setup.cfg.atDepthMin.value,
+							type: "number",
+							min: 0,
+							step: 1,
+							disabled: !$setup.cfg.canConfigure.value,
+							"data-acu-wb-cache-field": "externalWorldbookCacheAtDepthMin",
+							onChange: _cache[1] || (_cache[1] = ($event) => $setup.cfg.commitAtDepthMin($event))
+						}, null, 8, ["model-value", "disabled"]), createBaseVNode(
+							"span",
+							_hoisted_6$a,
+							" 当前规则：@D ≥ " + toDisplayString($setup.cfg.atDepthMin.value) + " 纳入管理，@D < " + toDisplayString($setup.cfg.atDepthMin.value) + " 实时生效 ",
+							1
+							/* TEXT */
+						)])]),
+						_: 1
+					})) : createCommentVNode("v-if", true),
+					createVNode($setup["AcuFormRow"], {
+						label: "排除世界书（可选）",
+						hint: "填写需要放行不管理的世界书名称（多个名称用逗号或换行分隔）。即使其条目落在已勾选位置内，也会保持原生实时更新。"
+					}, {
+						default: withCtx(() => [createVNode($setup["AcuInput"], {
+							"model-value": $setup.cfg.excludedWorldsText.value,
+							type: "text",
+							placeholder: "例如：实时状态栏世界书, MVU变量世界书",
+							disabled: !$setup.cfg.canConfigure.value,
+							"data-acu-wb-cache-field": "externalWorldbookCacheExcludedWorlds",
+							onChange: _cache[2] || (_cache[2] = ($event) => $setup.cfg.commitExcludedWorlds($event))
+						}, null, 8, ["model-value", "disabled"])]),
+						_: 1
+					})
+				]),
+				_: 1
+			}), createVNode($setup["AcuPanel"], {
+				id: "worldbook-cache-status-panel",
+				title: "当前周期锁存与增量召回状态",
+				description: "外部世界书与数据库共享同一个动态上下文窗口压缩周期（Epoch）；窗口收缩、重算或修改纳管范围时会自动作废并在下次生成重新锁存。"
+			}, {
+				default: withCtx(() => [
+					createBaseVNode("div", _hoisted_7$8, [
+						createBaseVNode("div", _hoisted_8$8, [_cache[6] || (_cache[6] = createBaseVNode(
+							"span",
+							{ class: "acu-v2-worldbook-cache-page__stat-label" },
+							"运行状态",
+							-1
+							/* CACHED */
+						)), createBaseVNode(
+							"strong",
+							_hoisted_9$7,
+							toDisplayString($setup.cfg.stats.value.active ? $setup.cfg.stats.value.initialized ? "已锁存" : "待锁存" : "未激活"),
+							1
+							/* TEXT */
+						)]),
+						createBaseVNode("div", _hoisted_10$7, [_cache[7] || (_cache[7] = createBaseVNode(
+							"span",
+							{ class: "acu-v2-worldbook-cache-page__stat-label" },
+							"窗口锚点",
+							-1
+							/* CACHED */
+						)), createBaseVNode(
+							"strong",
+							_hoisted_11$7,
+							" 第 " + toDisplayString($setup.cfg.stats.value.anchorPromptStartIndex) + " 层 ",
+							1
+							/* TEXT */
+						)]),
+						createBaseVNode("div", _hoisted_12$7, [_cache[8] || (_cache[8] = createBaseVNode(
+							"span",
+							{ class: "acu-v2-worldbook-cache-page__stat-label" },
+							"已锁存前缀条目",
+							-1
+							/* CACHED */
+						)), createBaseVNode(
+							"strong",
+							_hoisted_13$6,
+							toDisplayString($setup.cfg.stats.value.latchedEntryCount) + " 条 ",
+							1
+							/* TEXT */
+						)]),
+						createBaseVNode("div", _hoisted_14$6, [_cache[9] || (_cache[9] = createBaseVNode(
+							"span",
+							{ class: "acu-v2-worldbook-cache-page__stat-label" },
+							"本周期增量召回",
+							-1
+							/* CACHED */
+						)), createBaseVNode(
+							"strong",
+							_hoisted_15$6,
+							toDisplayString($setup.cfg.stats.value.recalledEntryCount) + " 条 / " + toDisplayString($setup.cfg.stats.value.floorRecallCount) + " 层 ",
+							1
+							/* TEXT */
+						)])
+					]),
+					createBaseVNode("div", _hoisted_16$6, [createVNode($setup["AcuButton"], {
+						size: "sm",
+						variant: "default",
+						onClick: $setup.cfg.refresh
+					}, {
+						default: withCtx(() => [..._cache[10] || (_cache[10] = [createTextVNode(
+							" 刷新状态 ",
+							-1
+							/* CACHED */
+						)])]),
+						_: 1
+					}, 8, ["onClick"]), createVNode($setup["AcuButton"], {
+						size: "sm",
+						variant: "default",
+						disabled: !$setup.cfg.stats.value.initialized,
+						"data-acu-wb-cache-action": "resetEpoch",
+						onClick: $setup.cfg.resetEpoch
+					}, {
+						default: withCtx(() => [..._cache[11] || (_cache[11] = [createTextVNode(
+							" 清空当前周期锁存（下次生成重建） ",
+							-1
+							/* CACHED */
+						)])]),
+						_: 1
+					}, 8, ["disabled", "onClick"])]),
+					$setup.cfg.stats.value.latchedEntryPreviews.length > 0 ? (openBlock(), createElementBlock("div", _hoisted_17$6, [createBaseVNode(
+						"div",
+						_hoisted_18$6,
+						" 已锁存的前缀外部条目（" + toDisplayString($setup.cfg.stats.value.latchedEntryPreviews.length) + "） ",
+						1
+						/* TEXT */
+					), createBaseVNode("ul", _hoisted_19$6, [(openBlock(true), createElementBlock(
+						Fragment,
+						null,
+						renderList($setup.cfg.stats.value.latchedEntryPreviews, (item) => {
+							return openBlock(), createElementBlock("li", {
+								key: item.entryKey,
+								class: "acu-v2-worldbook-cache-page__preview-item"
+							}, [createBaseVNode(
+								"span",
+								_hoisted_20$5,
+								toDisplayString(item.positionLabel),
+								1
+								/* TEXT */
+							), createBaseVNode(
+								"span",
+								_hoisted_21$5,
+								toDisplayString(item.world) + " · " + toDisplayString(item.comment || `#${item.uid}`),
+								1
+								/* TEXT */
+							)]);
+						}),
+						128
+						/* KEYED_FRAGMENT */
+					))])])) : createCommentVNode("v-if", true),
+					$setup.cfg.stats.value.floorRecallPreviews.length > 0 ? (openBlock(), createElementBlock("div", _hoisted_22$3, [createBaseVNode(
+						"div",
+						_hoisted_23$3,
+						" 当前周期按楼层固定的外部增量召回（" + toDisplayString($setup.cfg.stats.value.floorRecallPreviews.length) + " 层） ",
+						1
+						/* TEXT */
+					), createBaseVNode("ul", _hoisted_24$3, [(openBlock(true), createElementBlock(
+						Fragment,
+						null,
+						renderList($setup.cfg.stats.value.floorRecallPreviews, (floor) => {
+							return openBlock(), createElementBlock("li", {
+								key: floor.floorIndex,
+								class: "acu-v2-worldbook-cache-page__preview-item"
+							}, [createBaseVNode(
+								"span",
+								_hoisted_25$3,
+								"第 " + toDisplayString(floor.floorIndex) + " 层",
+								1
+								/* TEXT */
+							), createBaseVNode(
+								"span",
+								_hoisted_26$3,
+								toDisplayString(floor.entries.map((e) => `${e.world}·${e.comment || `#${e.uid}`}`).join(" / ") || `${floor.entryCount} 条`),
+								1
+								/* TEXT */
+							)]);
+						}),
+						128
+						/* KEYED_FRAGMENT */
+					))])])) : createCommentVNode("v-if", true),
+					_cache[12] || (_cache[12] = createBaseVNode(
+						"div",
+						{ class: "acu-v2-worldbook-cache-page__rules" },
+						[createBaseVNode("div", { class: "acu-v2-worldbook-cache-page__section-title" }, "管理规则说明"), createBaseVNode("ul", null, [
+							createBaseVNode("li", null, "周期第 1 轮：锁存勾选位置内所有已激活的外部世界书条目，保持原位置进入前缀。"),
+							createBaseVNode("li", null, "周期内已锁存条目的修改、删除或不再触发：强制还原为锁存快照，前缀字节级不动。"),
+							createBaseVNode("li", null, [
+								createTextVNode("周期内首次触发的条件条目，以及同人增强等扩展实时新增的条目：从前缀移出，首次出现时直接以原文通过 "),
+								createBaseVNode("code", null, "<!-- acu_recall_start/end -->"),
+								createTextVNode(" 固定插在当轮用户消息前；本周期后续再有变更或删除不再理会。")
+							]),
+							createBaseVNode("li", null, "窗口收缩/重算进入新周期后自动清空旧锁存并重新采集最新世界书状态。")
+						])],
+						-1
+						/* CACHED */
+					))
+				]),
+				_: 1
+			})]),
+			_: 1
+		})
+	]);
+    }
+    var WorldbookCachePage = /*#__PURE__*/ _export_sfc(_sfc_main$h, [["render", _sfc_render$h], ["__scopeId", "data-v-7a13662c"]]);
 
     const dataMgmtCopy = {
         panels: {
@@ -153877,6 +155485,7 @@ Expected function or array of functions, received type ${typeof value}.`
         // 功能
         { id: 'import', title: '外部导入', group: 'feature', component: markRaw(ImportPage), featureGate: FEATURE_GATE_IMPORT },
         { id: 'vector-index', title: '交火模式', group: 'feature', component: markRaw(VectorIndexPage), featureGate: FEATURE_GATE_VECTOR_INDEX },
+        { id: 'worldbook-cache', title: '世界书缓存', group: 'feature', component: markRaw(WorldbookCachePage) },
         {
             id: 'content-replace',
             title: '正文替换',
@@ -154117,8 +155726,8 @@ Expected function or array of functions, received type ${typeof value}.`
         }
     });
 
-    injectSfcStyle("\n.acu-v2-main[data-v-c695ac77] {\r\n  flex: 1 1 auto;\r\n  min-width: 0;\r\n  min-height: 0;\r\n  overflow: auto;\r\n  scrollbar-gutter: stable;\r\n  background: var(--acu-bg-0);\r\n  color: var(--acu-text-1);\n}\n.acu-v2-main[data-v-c695ac77] .acu-v2-dashboard-page,\r\n.acu-v2-main[data-v-c695ac77] .acu-v2-advanced-tools-page,\r\n.acu-v2-main[data-v-c695ac77] .acu-v2-basic-config-page,\r\n.acu-v2-main[data-v-c695ac77] .acu-v2-form-fill-page,\r\n.acu-v2-main[data-v-c695ac77] .acu-v2-api-page,\r\n.acu-v2-main[data-v-c695ac77] .acu-v2-import-page,\r\n.acu-v2-main[data-v-c695ac77] .acu-v2-continuation-page,\r\n.acu-v2-main[data-v-c695ac77] .acu-v2-content-replace-page,\r\n.acu-v2-main[data-v-c695ac77] .acu-v2-data-mgmt-page,\r\n.acu-v2-main[data-v-c695ac77] .acu-v2-developer-page,\r\n.acu-v2-main[data-v-c695ac77] .acu-v2-plot-page,\r\n.acu-v2-main[data-v-c695ac77] .acu-v2-table-page,\r\n.acu-v2-main[data-v-c695ac77] .acu-v2-vector-index-page {\r\n  padding: var(--acu-page-padding, 20px);\r\n  gap: var(--acu-page-gap, 14px);\n}\n.acu-v2-main__empty[data-v-c695ac77] {\r\n  padding: var(--acu-space-6, 24px);\r\n  font-size: var(--acu-font-size-body-lg, 13px);\r\n  color: var(--acu-text-3);\n}\n@media (max-width: 720px) {\n.acu-v2-main[data-v-c695ac77] .acu-v2-dashboard-page,\r\n  .acu-v2-main[data-v-c695ac77] .acu-v2-advanced-tools-page,\r\n  .acu-v2-main[data-v-c695ac77] .acu-v2-basic-config-page,\r\n  .acu-v2-main[data-v-c695ac77] .acu-v2-form-fill-page,\r\n  .acu-v2-main[data-v-c695ac77] .acu-v2-api-page,\r\n  .acu-v2-main[data-v-c695ac77] .acu-v2-import-page,\r\n  .acu-v2-main[data-v-c695ac77] .acu-v2-continuation-page,\r\n  .acu-v2-main[data-v-c695ac77] .acu-v2-content-replace-page,\r\n  .acu-v2-main[data-v-c695ac77] .acu-v2-data-mgmt-page,\r\n  .acu-v2-main[data-v-c695ac77] .acu-v2-developer-page,\r\n  .acu-v2-main[data-v-c695ac77] .acu-v2-plot-page,\r\n  .acu-v2-main[data-v-c695ac77] .acu-v2-table-page,\r\n  .acu-v2-main[data-v-c695ac77] .acu-v2-vector-index-page {\r\n    padding: var(--acu-page-padding-compact, 14px);\n}\n}\r\n", "src/presentation-v2/components/MainArea.vue#style-0-c695ac77");
-    var MainArea_vue_vue_type_style_index_0_scoped_c695ac77_lang = null;
+    injectSfcStyle("\n.acu-v2-main[data-v-003d61e6] {\r\n  flex: 1 1 auto;\r\n  min-width: 0;\r\n  min-height: 0;\r\n  overflow: auto;\r\n  scrollbar-gutter: stable;\r\n  background: var(--acu-bg-0);\r\n  color: var(--acu-text-1);\n}\n.acu-v2-main[data-v-003d61e6] .acu-v2-dashboard-page,\r\n.acu-v2-main[data-v-003d61e6] .acu-v2-advanced-tools-page,\r\n.acu-v2-main[data-v-003d61e6] .acu-v2-basic-config-page,\r\n.acu-v2-main[data-v-003d61e6] .acu-v2-form-fill-page,\r\n.acu-v2-main[data-v-003d61e6] .acu-v2-api-page,\r\n.acu-v2-main[data-v-003d61e6] .acu-v2-import-page,\r\n.acu-v2-main[data-v-003d61e6] .acu-v2-continuation-page,\r\n.acu-v2-main[data-v-003d61e6] .acu-v2-content-replace-page,\r\n.acu-v2-main[data-v-003d61e6] .acu-v2-data-mgmt-page,\r\n.acu-v2-main[data-v-003d61e6] .acu-v2-developer-page,\r\n.acu-v2-main[data-v-003d61e6] .acu-v2-plot-page,\r\n.acu-v2-main[data-v-003d61e6] .acu-v2-table-page,\r\n.acu-v2-main[data-v-003d61e6] .acu-v2-vector-index-page,\r\n.acu-v2-main[data-v-003d61e6] .acu-v2-worldbook-cache-page {\r\n  padding: var(--acu-page-padding, 20px);\r\n  gap: var(--acu-page-gap, 14px);\n}\n.acu-v2-main__empty[data-v-003d61e6] {\r\n  padding: var(--acu-space-6, 24px);\r\n  font-size: var(--acu-font-size-body-lg, 13px);\r\n  color: var(--acu-text-3);\n}\n@media (max-width: 720px) {\n.acu-v2-main[data-v-003d61e6] .acu-v2-dashboard-page,\r\n  .acu-v2-main[data-v-003d61e6] .acu-v2-advanced-tools-page,\r\n  .acu-v2-main[data-v-003d61e6] .acu-v2-basic-config-page,\r\n  .acu-v2-main[data-v-003d61e6] .acu-v2-form-fill-page,\r\n  .acu-v2-main[data-v-003d61e6] .acu-v2-api-page,\r\n  .acu-v2-main[data-v-003d61e6] .acu-v2-import-page,\r\n  .acu-v2-main[data-v-003d61e6] .acu-v2-continuation-page,\r\n  .acu-v2-main[data-v-003d61e6] .acu-v2-content-replace-page,\r\n  .acu-v2-main[data-v-003d61e6] .acu-v2-data-mgmt-page,\r\n  .acu-v2-main[data-v-003d61e6] .acu-v2-developer-page,\r\n  .acu-v2-main[data-v-003d61e6] .acu-v2-plot-page,\r\n  .acu-v2-main[data-v-003d61e6] .acu-v2-table-page,\r\n  .acu-v2-main[data-v-003d61e6] .acu-v2-vector-index-page,\r\n  .acu-v2-main[data-v-003d61e6] .acu-v2-worldbook-cache-page {\r\n    padding: var(--acu-page-padding-compact, 14px);\n}\n}\r\n", "src/presentation-v2/components/MainArea.vue#style-0-003d61e6");
+    var MainArea_vue_vue_type_style_index_0_scoped_003d61e6_lang = null;
 
     const _hoisted_1$a = {
 	ref: "containerRef",
@@ -154138,7 +155747,7 @@ Expected function or array of functions, received type ${typeof value}.`
 		/* NEED_PATCH */
 	);
     }
-    var MainArea = /*#__PURE__*/ _export_sfc(_sfc_main$a, [["render", _sfc_render$a], ["__scopeId", "data-v-c695ac77"]]);
+    var MainArea = /*#__PURE__*/ _export_sfc(_sfc_main$a, [["render", _sfc_render$a], ["__scopeId", "data-v-003d61e6"]]);
 
     var _sfc_main$9 = /*@__PURE__*/ defineComponent({
         __name: 'Sidebar',

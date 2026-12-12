@@ -16,6 +16,9 @@ import {
   type TableSnapshotCacheStats_ACU,
 } from '../../service/runtime/table-snapshot-cache';
 import {
+  invalidateExternalWorldbookCacheEpoch_ACU,
+} from '../../service/runtime/external-worldbook-cache';
+import {
   getCurrentVectorMemoryConfig_ACU,
   isTableSnapshotCacheModeActive_ACU,
   updateGlobalVectorMemoryConfigFields_ACU,
@@ -119,6 +122,7 @@ export function useDynamicContextWindowConfig() {
           await deleteAllGeneratedEntries_ACU();
           await invalidateTableSnapshotEpoch_ACU();
         }
+        await invalidateExternalWorldbookCacheEpoch_ACU();
         refreshStats();
         if (initRes.initialized) {
           toast.success(
@@ -255,8 +259,11 @@ export function useDynamicContextWindowConfig() {
   async function shrinkNow(): Promise<boolean> {
     try {
       const res = await shrinkDynamicContextWindowNow_ACU();
-      if (isTableSnapshotCacheModeActive_ACU() && res.hiddenCount > 0) {
-        await invalidateTableSnapshotEpoch_ACU();
+      if (res.hiddenCount > 0) {
+        if (isTableSnapshotCacheModeActive_ACU()) {
+          await invalidateTableSnapshotEpoch_ACU();
+        }
+        await invalidateExternalWorldbookCacheEpoch_ACU();
       }
       refreshStats();
       if (res.hiddenCount > 0) {
@@ -274,8 +281,11 @@ export function useDynamicContextWindowConfig() {
   async function recalculateWindow(): Promise<boolean> {
     try {
       const res = await recalculateDynamicContextWindowAnchor_ACU();
-      if (isTableSnapshotCacheModeActive_ACU() && res.changed) {
-        await invalidateTableSnapshotEpoch_ACU();
+      if (res.changed) {
+        if (isTableSnapshotCacheModeActive_ACU()) {
+          await invalidateTableSnapshotEpoch_ACU();
+        }
+        await invalidateExternalWorldbookCacheEpoch_ACU();
       }
       refreshStats();
       if (res.changed) {
@@ -297,8 +307,11 @@ export function useDynamicContextWindowConfig() {
   async function restoreAll(): Promise<boolean> {
     try {
       const res = await restoreAllHiddenFloors_ACU();
-      if (isTableSnapshotCacheModeActive_ACU() && res.restoredCount > 0) {
-        await invalidateTableSnapshotEpoch_ACU();
+      if (res.restoredCount > 0) {
+        if (isTableSnapshotCacheModeActive_ACU()) {
+          await invalidateTableSnapshotEpoch_ACU();
+        }
+        await invalidateExternalWorldbookCacheEpoch_ACU();
       }
       refreshStats();
       if (res.restoredCount > 0) {

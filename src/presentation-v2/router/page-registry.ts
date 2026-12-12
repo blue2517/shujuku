@@ -17,6 +17,7 @@ import PlotPage from '../pages/PlotPage.vue';
 import AgentPage from '../pages/AgentPage.vue';
 import ImportPage from '../pages/ImportPage.vue';
 import VectorIndexPage from '../pages/VectorIndexPage.vue';
+import WorldbookCachePage from '../pages/WorldbookCachePage.vue';
 import DataMgmtPage from '../pages/DataMgmtPage.vue';
 import ContentReplacePage from '../pages/ContentReplacePage.vue';
 import AdvancedToolsPage from '../pages/AdvancedToolsPage.vue';
@@ -50,6 +51,7 @@ export const ACU_V2_PAGE_REGISTRY: readonly AcuV2Page[] = Object.freeze([
   // 功能
   { id: 'import', title: '外部导入', group: 'feature', component: markRaw(ImportPage), featureGate: FEATURE_GATE_IMPORT },
   { id: 'vector-index', title: '交火模式', group: 'feature', component: markRaw(VectorIndexPage), featureGate: FEATURE_GATE_VECTOR_INDEX },
+  { id: 'worldbook-cache', title: '世界书缓存', group: 'feature', component: markRaw(WorldbookCachePage) },
   {
     id: 'content-replace',
     title: '正文替换',

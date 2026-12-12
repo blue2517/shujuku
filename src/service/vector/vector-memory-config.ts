@@ -72,6 +72,10 @@ export interface VectorMemoryConfig_ACU {
     dynamicContextWindowKeepAiRounds: number;
     dynamicContextWindowIdleShrinkMinutes: number;
     dynamicContextWindowTableSnapshotEnabled: boolean;
+    externalWorldbookCacheEnabled: boolean;
+    externalWorldbookCacheManagedPositions: string[];
+    externalWorldbookCacheAtDepthMin: number;
+    externalWorldbookCacheExcludedWorlds: string[];
     summaryIndexVectorColumns: string[];
     summaryIndexPlotInjectColumns: string[];
     keywordGenerationEnabled: boolean;
@@ -262,6 +266,13 @@ export function normalizeVectorMemoryConfig_ACU(rawConfig: any): VectorMemoryCon
         dynamicContextWindowKeepAiRounds,
         dynamicContextWindowIdleShrinkMinutes,
         dynamicContextWindowTableSnapshotEnabled: (source as any).dynamicContextWindowTableSnapshotEnabled === true,
+        externalWorldbookCacheEnabled: (source as any).externalWorldbookCacheEnabled === true,
+        externalWorldbookCacheManagedPositions: normalizeExternalWorldbookManagedPositions_ACU((source as any).externalWorldbookCacheManagedPositions),
+        externalWorldbookCacheAtDepthMin: normalizeNonNegativeIntegerLocal_ACU(
+            (source as any).externalWorldbookCacheAtDepthMin,
+            Number((defaults as any).externalWorldbookCacheAtDepthMin ?? 1000),
+        ),
+        externalWorldbookCacheExcludedWorlds: normalizeColumnNameList_ACU((source as any).externalWorldbookCacheExcludedWorlds),
         summaryIndexVectorColumns: normalizeColumnNameList_ACU((source as any).summaryIndexVectorColumns),
         summaryIndexPlotInjectColumns: normalizeColumnNameList_ACU((source as any).summaryIndexPlotInjectColumns),
         keywordGenerationEnabled: (source as any).keywordGenerationEnabled !== false,
@@ -331,10 +342,50 @@ export function getCurrentVectorMemoryConfig_ACU(): VectorMemoryConfig_ACU {
     return globalMeta_ACU.vectorMemoryConfigGlobal as VectorMemoryConfig_ACU;
 }
 
+export const EXTERNAL_WORLDBOOK_CACHE_POSITION_KEYS_ACU = [
+    'before',
+    'after',
+    'EMTop',
+    'EMBottom',
+    'ANTop',
+    'ANBottom',
+    'atDepth',
+    'outlet',
+] as const;
+
+export type ExternalWorldbookCachePositionKey_ACU = (typeof EXTERNAL_WORLDBOOK_CACHE_POSITION_KEYS_ACU)[number];
+
+const EXTERNAL_WORLDBOOK_CACHE_POSITION_KEY_SET_ACU = new Set<string>(EXTERNAL_WORLDBOOK_CACHE_POSITION_KEYS_ACU);
+
+export function normalizeExternalWorldbookManagedPositions_ACU(value: any): ExternalWorldbookCachePositionKey_ACU[] {
+    if (!Array.isArray(value)) return [];
+    const seen = new Set<ExternalWorldbookCachePositionKey_ACU>();
+    const result: ExternalWorldbookCachePositionKey_ACU[] = [];
+    for (const item of value) {
+        const key = String(item ?? '').trim();
+        if (EXTERNAL_WORLDBOOK_CACHE_POSITION_KEY_SET_ACU.has(key)) {
+            const typed = key as ExternalWorldbookCachePositionKey_ACU;
+            if (!seen.has(typed)) {
+                seen.add(typed);
+                result.push(typed);
+            }
+        }
+    }
+    return result;
+}
+
 export function isTableSnapshotCacheModeActive_ACU(configInput?: any): boolean {
     const cfg = configInput ?? getCurrentVectorMemoryConfig_ACU();
     return cfg?.dynamicContextWindowEnabled === true
         && cfg?.dynamicContextWindowTableSnapshotEnabled === true;
+}
+
+export function isExternalWorldbookCacheModeActive_ACU(configInput?: any): boolean {
+    const cfg = configInput ?? getCurrentVectorMemoryConfig_ACU();
+    return cfg?.dynamicContextWindowEnabled === true
+        && cfg?.externalWorldbookCacheEnabled === true
+        && Array.isArray(cfg?.externalWorldbookCacheManagedPositions)
+        && cfg.externalWorldbookCacheManagedPositions.length > 0;
 }
 
 export function getVectorMemoryNamespace_ACU(chatFileIdentifier?: string | null): string {
@@ -452,6 +503,10 @@ export interface SummaryVectorIndexEffectiveConfig_ACU extends VectorMemoryConfi
     dynamicContextWindowKeepAiRounds: number;
     dynamicContextWindowIdleShrinkMinutes: number;
     dynamicContextWindowTableSnapshotEnabled: boolean;
+    externalWorldbookCacheEnabled: boolean;
+    externalWorldbookCacheManagedPositions: string[];
+    externalWorldbookCacheAtDepthMin: number;
+    externalWorldbookCacheExcludedWorlds: string[];
     summaryIndexHybridRetrievalEnabled: boolean;
     summaryIndexBm25CandidateLimit: number;
     summaryIndexRrfK: number;
@@ -530,6 +585,10 @@ export function getEffectiveSummaryVectorIndexConfig_ACU(configInput?: any): Sum
         dynamicContextWindowKeepAiRounds: config.dynamicContextWindowKeepAiRounds,
         dynamicContextWindowIdleShrinkMinutes: config.dynamicContextWindowIdleShrinkMinutes,
         dynamicContextWindowTableSnapshotEnabled: config.dynamicContextWindowTableSnapshotEnabled,
+        externalWorldbookCacheEnabled: config.externalWorldbookCacheEnabled,
+        externalWorldbookCacheManagedPositions: config.externalWorldbookCacheManagedPositions,
+        externalWorldbookCacheAtDepthMin: config.externalWorldbookCacheAtDepthMin,
+        externalWorldbookCacheExcludedWorlds: config.externalWorldbookCacheExcludedWorlds,
         summaryIndexHybridRetrievalEnabled: config.hybridRetrievalEnabled !== false,
         summaryIndexBm25CandidateLimit: bm25CandidateLimit,
         summaryIndexRrfK: rrfK,
