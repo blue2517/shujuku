@@ -4710,6 +4710,45 @@ $CONTENT
      * service/worldbook/injection-engine-config.ts — 放置配置常量与默认值
      * 从 injection-engine.ts 拆出
      */
+    const KEYWORD_SCAN_SCOPE_OPTIONS_ACU = [
+        { value: 'user_only', label: '仅用户输入 / 推进指令' },
+        { value: 'filtered', label: '过滤后文本（复用剧情推进标签筛选）' },
+        { value: 'raw', label: '原始全文（含思考与标签）' },
+    ];
+    const CODING_KEYWORD_COLUMNS_ACU = new Set([
+        '编码索引',
+        '索引编码',
+        '剧情编码',
+        '编码',
+        'code_index',
+        'index_code',
+    ]);
+    function isCodingIndexTable_ACU(tableName = '', exportConfig) {
+        const trimmedName = String(tableName || '').trim();
+        if (trimmedName === '总结表' || trimmedName === '总体大纲' || trimmedName === '纪要表') {
+            return true;
+        }
+        const keywordsSpec = typeof exportConfig?.keywords === 'string' ? exportConfig.keywords : '';
+        if (keywordsSpec) {
+            const tokens = keywordsSpec.split(/[,，]/);
+            for (const token of tokens) {
+                const normalized = String(token || '').trim().toLowerCase();
+                if (normalized && CODING_KEYWORD_COLUMNS_ACU.has(normalized)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    function getDefaultKeywordScanScopeForTable_ACU(tableName = '', exportConfig) {
+        return isCodingIndexTable_ACU(tableName, exportConfig) ? 'user_only' : 'raw';
+    }
+    function normalizeKeywordScanScope_ACU(rawScope, tableName = '', exportConfig) {
+        if (rawScope === 'user_only' || rawScope === 'filtered' || rawScope === 'raw') {
+            return rawScope;
+        }
+        return getDefaultKeywordScanScopeForTable_ACU(tableName, exportConfig);
+    }
     const DEFAULT_ENTRY_PLACEMENT_ACU = Object.freeze({ position: 'at_depth_as_system', depth: 2, order: 10000 });
     const DEFAULT_EXTRA_INDEX_PLACEMENT_ACU = Object.freeze({ position: 'at_depth_as_system', depth: 2, order: 10010 });
     const DEFAULT_FIXED_PLACEMENT_ACU = Object.freeze({ position: 'at_depth_as_system', depth: 2, order: 99990 });
@@ -4782,6 +4821,7 @@ $CONTENT
             entryName: tableName || '',
             entryType: 'constant',
             keywords: '',
+            keywordScanScope: getDefaultKeywordScanScopeForTable_ACU(tableName),
             preventRecursion: true,
             injectionTemplate: '',
             extraIndexEnabled: false,
@@ -4843,6 +4883,7 @@ $CONTENT
         merged.extraIndexPlacement = normalizePlacementConfig_ACU(raw.extraIndexPlacement, base.extraIndexPlacement);
         merged.fixedEntryPlacement = normalizePlacementConfig_ACU(raw.fixedEntryPlacement, base.fixedEntryPlacement);
         merged.fixedIndexPlacement = normalizePlacementConfig_ACU(raw.fixedIndexPlacement, base.fixedIndexPlacement);
+        merged.keywordScanScope = normalizeKeywordScanScope_ACU(raw.keywordScanScope, tableName, raw);
         return merged;
     }
     function ensureSheetExportConfigDefaults_ACU(sheet) {
@@ -64063,6 +64104,185 @@ $CONTENT
     }
 
     /**
+     * service/runtime/helpers-context-tags.ts — 上下文标签提取/过滤
+     * 从 helpers-remaining.ts 拆出
+     */
+    function extractContextTags_ACU(text, tagNames, excludeUserMessages = false) {
+        if (!text || !tagNames || tagNames.length === 0) {
+            return text;
+        }
+        let result = text;
+        // 如果排除用户消息，则需要按行处理
+        if (excludeUserMessages) {
+            const lines = result.split("\n");
+            const processedLines = lines.map((line) => {
+                // 检查是否是用户消息行（通常以特定格式标识）
+                if (line.includes("[User]") ||
+                    line.includes("User:") ||
+                    line.includes("用户:")) {
+                    return line; // 用户消息不处理
+                }
+                // 对非用户消息行进行标签提取
+                return extractTagsFromLine(line, tagNames);
+            });
+            result = processedLines.join("\n");
+        }
+        else {
+            result = extractTagsFromLine(result, tagNames);
+        }
+        return result;
+    }
+    // 辅助函数：从单行文本中提取标签内容
+    function extractTagsFromLine(text, tagNames) {
+        if (!text || !tagNames || tagNames.length === 0) {
+            return text;
+        }
+        let result = text;
+        const extractedParts = [];
+        tagNames.forEach((tagName) => {
+            const content = extractLastTagContent(text, tagName);
+            if (content !== null) {
+                extractedParts.push(`<${tagName}>${content}</${tagName}>`);
+            }
+        });
+        if (extractedParts.length > 0) {
+            result = extractedParts.join("\n\n");
+        }
+        return result;
+    }
+    // 辅助函数：提取文本中最后一个指定标签的内容
+    function extractLastTagContent(text, tagName) {
+        if (!text || !tagName)
+            return null;
+        const lower = text.toLowerCase();
+        const open = `<${tagName.toLowerCase()}>`;
+        const close = `</${tagName.toLowerCase()}>`;
+        const closeIdx = lower.lastIndexOf(close);
+        if (closeIdx === -1)
+            return null;
+        const openIdx = lower.lastIndexOf(open, closeIdx);
+        if (openIdx === -1)
+            return null;
+        const contentStart = openIdx + open.length;
+        const content = text.slice(contentStart, closeIdx);
+        return content;
+    }
+    function getDefaultPlotContextExtractRules_ACU() {
+        return normalizeExtractRules_ACU(DEFAULT_PLOT_SETTINGS_ACU.contextExtractRules, DEFAULT_PLOT_SETTINGS_ACU.contextExtractTags || "");
+    }
+    function getDefaultPlotContextExcludeRules_ACU() {
+        return normalizeExcludeRules_ACU(DEFAULT_PLOT_SETTINGS_ACU.contextExcludeRules, DEFAULT_PLOT_SETTINGS_ACU.contextExcludeTags || "");
+    }
+    function removeMatchedBoundaries_ACU(text, startBoundary, endBoundary) {
+        let source = String(text ?? "");
+        const start = String(startBoundary || "");
+        const end = String(endBoundary || "");
+        if (!source || !start || !end)
+            return source;
+        const lowerStart = start.toLowerCase();
+        const lowerEnd = end.toLowerCase();
+        while (true) {
+            const lowerSource = source.toLowerCase();
+            const startIdx = lowerSource.indexOf(lowerStart);
+            if (startIdx === -1)
+                break;
+            const endIdx = lowerSource.indexOf(lowerEnd, startIdx + start.length);
+            if (endIdx === -1)
+                break;
+            const removeTo = endIdx + end.length;
+            if (removeTo <= startIdx)
+                break;
+            source = source.slice(0, startIdx) + source.slice(removeTo);
+        }
+        return source;
+    }
+    function removeLastMatchedBoundary_ACU(text, startBoundary, endBoundary) {
+        return removeMatchedBoundaries_ACU(text, startBoundary, endBoundary);
+    }
+    function applyExcludeRulesToText_ACU(text, { excludeRules = [], excludeTags = "" } = {}) {
+        let result = String(text ?? "");
+        const rules = normalizeExcludeRules_ACU(excludeRules, excludeTags);
+        if (!result || rules.length === 0)
+            return result;
+        result = stripAngleBracketsInsideThinkingBlocks_ACU(result);
+        rules.forEach((rule) => {
+            result = removeMatchedBoundaries_ACU(result, rule.start, rule.end);
+        });
+        return result.replace(/\n{3,}/g, "\n\n").trim();
+    }
+    function extractLastMatchedBoundary_ACU(text, startBoundary, endBoundary) {
+        const source = String(text ?? "");
+        const start = String(startBoundary || "");
+        const end = String(endBoundary || "");
+        if (!source || !start || !end)
+            return null;
+        const lowerSource = source.toLowerCase();
+        const lowerStart = start.toLowerCase();
+        const lowerEnd = end.toLowerCase();
+        const endIdx = lowerSource.lastIndexOf(lowerEnd);
+        if (endIdx === -1)
+            return null;
+        const startIdx = lowerSource.lastIndexOf(lowerStart, Math.max(0, endIdx - 1));
+        if (startIdx === -1)
+            return null;
+        const rangeEnd = endIdx + end.length;
+        if (rangeEnd <= startIdx)
+            return null;
+        return source.slice(startIdx, rangeEnd);
+    }
+    function applyExtractRulesToText_ACU(text, { extractRules = [], extractTags = "" } = {}) {
+        const source = String(text ?? "");
+        const rules = normalizeExtractRules_ACU(extractRules, extractTags);
+        if (!source || rules.length === 0)
+            return source;
+        const sanitizedSource = stripAngleBracketsInsideThinkingBlocks_ACU(source);
+        const parts = [];
+        rules.forEach((rule) => {
+            const matched = extractLastMatchedBoundary_ACU(sanitizedSource, rule.start, rule.end);
+            if (matched !== null)
+                parts.push(matched);
+        });
+        if (parts.length === 0)
+            return sanitizedSource;
+        return parts.join("\n\n");
+    }
+    function applyContextTagFilters_ACU(text, { extractTags = "", extractRules = [], excludeTags = "", excludeRules = [], } = {}) {
+        let result = String(text ?? "");
+        result = applyExtractRulesToText_ACU(result, { extractRules, extractTags });
+        result = applyExcludeRulesToText_ACU(result, { excludeRules, excludeTags });
+        return result;
+    }
+    /**
+     * 复用当前剧情推进预设的上下文标签筛选规则（提取 + 排除）清洗 AI 回复文本。
+     * 仅用于 AI 回复，切勿对包含剧情推进指令的本轮用户输入调用。
+     */
+    function applyPlotPresetContextTagFilters_ACU(text, plotSettings) {
+        const source = String(text ?? "");
+        if (!source)
+            return "";
+        const effectivePlotSettings = {
+            ...DEFAULT_PLOT_SETTINGS_ACU,
+            ...(plotSettings && typeof plotSettings === "object" ? plotSettings : {}),
+        };
+        const extractTags = String(effectivePlotSettings.contextExtractTags || "").trim();
+        const extractRules = normalizeExtractRules_ACU(effectivePlotSettings.contextExtractRules, extractTags);
+        const excludeTags = String(effectivePlotSettings.contextExcludeTags || "").trim();
+        const excludeRules = normalizeExcludeRules_ACU(effectivePlotSettings.contextExcludeRules, excludeTags);
+        if (!extractTags &&
+            extractRules.length === 0 &&
+            !excludeTags &&
+            excludeRules.length === 0) {
+            return source;
+        }
+        return applyContextTagFilters_ACU(source, {
+            extractTags,
+            extractRules,
+            excludeTags,
+            excludeRules,
+        });
+    }
+
+    /**
      * service/ai/prompt-builder/prompt-prepare.ts
      * AI 输入准备 — 格式化表格数据和对话内容为 AI 可读文本
      * 从 prompt-builder.ts 拆出（L14-L194）
@@ -64101,13 +64321,29 @@ $CONTENT
                 const rawHeaders = Array.isArray(table?.content?.[0])
                     ? table.content[0].map((h) => String(h ?? '').trim())
                     : [];
-                // 1. 最新 n 回合对话文本提取
+                // 1. 最新 n 回合对话文本提取（遵循该表的 keywordScanScope 配置）
                 const roundCount = typeof exportConfig.dynamicWindowKeywordRounds === 'number' && exportConfig.dynamicWindowKeywordRounds > 0
                     ? exportConfig.dynamicWindowKeywordRounds
                     : 5;
                 const messageCountToScan = roundCount * 2;
                 const scanMessages = messages.slice(-messageCountToScan);
-                const scanText = scanMessages.map((m) => m?.mes || m?.message || '').join('\n');
+                const scanScope = normalizeKeywordScanScope_ACU(exportConfig.keywordScanScope, table?.name || '', exportConfig);
+                const scanText = scanMessages
+                    .map((m) => {
+                    const rawMes = String(m?.mes || m?.message || '');
+                    if (!rawMes.trim())
+                        return '';
+                    const isUser = m?.is_user === true;
+                    if (scanScope === 'user_only') {
+                        return isUser ? rawMes : '';
+                    }
+                    if (scanScope === 'filtered' && !isUser) {
+                        return applyPlotPresetContextTagFilters_ACU(rawMes, settings_ACU?.plotSettings);
+                    }
+                    return rawMes;
+                })
+                    .filter((s) => s.trim().length > 0)
+                    .join('\n');
                 const scanTextLower = scanText.toLowerCase();
                 // 2. 状态列配置
                 const filterColName = String(exportConfig.dynamicWindowFilterColumn || '').trim();
@@ -68375,156 +68611,6 @@ $CONTENT
             },
         };
         return context;
-    }
-
-    /**
-     * service/runtime/helpers-context-tags.ts — 上下文标签提取/过滤
-     * 从 helpers-remaining.ts 拆出
-     */
-    function extractContextTags_ACU(text, tagNames, excludeUserMessages = false) {
-        if (!text || !tagNames || tagNames.length === 0) {
-            return text;
-        }
-        let result = text;
-        // 如果排除用户消息，则需要按行处理
-        if (excludeUserMessages) {
-            const lines = result.split("\n");
-            const processedLines = lines.map((line) => {
-                // 检查是否是用户消息行（通常以特定格式标识）
-                if (line.includes("[User]") ||
-                    line.includes("User:") ||
-                    line.includes("用户:")) {
-                    return line; // 用户消息不处理
-                }
-                // 对非用户消息行进行标签提取
-                return extractTagsFromLine(line, tagNames);
-            });
-            result = processedLines.join("\n");
-        }
-        else {
-            result = extractTagsFromLine(result, tagNames);
-        }
-        return result;
-    }
-    // 辅助函数：从单行文本中提取标签内容
-    function extractTagsFromLine(text, tagNames) {
-        if (!text || !tagNames || tagNames.length === 0) {
-            return text;
-        }
-        let result = text;
-        const extractedParts = [];
-        tagNames.forEach((tagName) => {
-            const content = extractLastTagContent(text, tagName);
-            if (content !== null) {
-                extractedParts.push(`<${tagName}>${content}</${tagName}>`);
-            }
-        });
-        if (extractedParts.length > 0) {
-            result = extractedParts.join("\n\n");
-        }
-        return result;
-    }
-    // 辅助函数：提取文本中最后一个指定标签的内容
-    function extractLastTagContent(text, tagName) {
-        if (!text || !tagName)
-            return null;
-        const lower = text.toLowerCase();
-        const open = `<${tagName.toLowerCase()}>`;
-        const close = `</${tagName.toLowerCase()}>`;
-        const closeIdx = lower.lastIndexOf(close);
-        if (closeIdx === -1)
-            return null;
-        const openIdx = lower.lastIndexOf(open, closeIdx);
-        if (openIdx === -1)
-            return null;
-        const contentStart = openIdx + open.length;
-        const content = text.slice(contentStart, closeIdx);
-        return content;
-    }
-    function getDefaultPlotContextExtractRules_ACU() {
-        return normalizeExtractRules_ACU(DEFAULT_PLOT_SETTINGS_ACU.contextExtractRules, DEFAULT_PLOT_SETTINGS_ACU.contextExtractTags || "");
-    }
-    function getDefaultPlotContextExcludeRules_ACU() {
-        return normalizeExcludeRules_ACU(DEFAULT_PLOT_SETTINGS_ACU.contextExcludeRules, DEFAULT_PLOT_SETTINGS_ACU.contextExcludeTags || "");
-    }
-    function removeMatchedBoundaries_ACU(text, startBoundary, endBoundary) {
-        let source = String(text ?? "");
-        const start = String(startBoundary || "");
-        const end = String(endBoundary || "");
-        if (!source || !start || !end)
-            return source;
-        const lowerStart = start.toLowerCase();
-        const lowerEnd = end.toLowerCase();
-        while (true) {
-            const lowerSource = source.toLowerCase();
-            const startIdx = lowerSource.indexOf(lowerStart);
-            if (startIdx === -1)
-                break;
-            const endIdx = lowerSource.indexOf(lowerEnd, startIdx + start.length);
-            if (endIdx === -1)
-                break;
-            const removeTo = endIdx + end.length;
-            if (removeTo <= startIdx)
-                break;
-            source = source.slice(0, startIdx) + source.slice(removeTo);
-        }
-        return source;
-    }
-    function removeLastMatchedBoundary_ACU(text, startBoundary, endBoundary) {
-        return removeMatchedBoundaries_ACU(text, startBoundary, endBoundary);
-    }
-    function applyExcludeRulesToText_ACU(text, { excludeRules = [], excludeTags = "" } = {}) {
-        let result = String(text ?? "");
-        const rules = normalizeExcludeRules_ACU(excludeRules, excludeTags);
-        if (!result || rules.length === 0)
-            return result;
-        result = stripAngleBracketsInsideThinkingBlocks_ACU(result);
-        rules.forEach((rule) => {
-            result = removeMatchedBoundaries_ACU(result, rule.start, rule.end);
-        });
-        return result.replace(/\n{3,}/g, "\n\n").trim();
-    }
-    function extractLastMatchedBoundary_ACU(text, startBoundary, endBoundary) {
-        const source = String(text ?? "");
-        const start = String(startBoundary || "");
-        const end = String(endBoundary || "");
-        if (!source || !start || !end)
-            return null;
-        const lowerSource = source.toLowerCase();
-        const lowerStart = start.toLowerCase();
-        const lowerEnd = end.toLowerCase();
-        const endIdx = lowerSource.lastIndexOf(lowerEnd);
-        if (endIdx === -1)
-            return null;
-        const startIdx = lowerSource.lastIndexOf(lowerStart, Math.max(0, endIdx - 1));
-        if (startIdx === -1)
-            return null;
-        const rangeEnd = endIdx + end.length;
-        if (rangeEnd <= startIdx)
-            return null;
-        return source.slice(startIdx, rangeEnd);
-    }
-    function applyExtractRulesToText_ACU(text, { extractRules = [], extractTags = "" } = {}) {
-        const source = String(text ?? "");
-        const rules = normalizeExtractRules_ACU(extractRules, extractTags);
-        if (!source || rules.length === 0)
-            return source;
-        const sanitizedSource = stripAngleBracketsInsideThinkingBlocks_ACU(source);
-        const parts = [];
-        rules.forEach((rule) => {
-            const matched = extractLastMatchedBoundary_ACU(sanitizedSource, rule.start, rule.end);
-            if (matched !== null)
-                parts.push(matched);
-        });
-        if (parts.length === 0)
-            return sanitizedSource;
-        return parts.join("\n\n");
-    }
-    function applyContextTagFilters_ACU(text, { extractTags = "", extractRules = [], excludeTags = "", excludeRules = [], } = {}) {
-        let result = String(text ?? "");
-        result = applyExtractRulesToText_ACU(result, { extractRules, extractTags });
-        result = applyExcludeRulesToText_ACU(result, { excludeRules, excludeTags });
-        return result;
     }
 
     function normalizeScopePart_ACU(value, fallback) {
@@ -106779,36 +106865,61 @@ $CONTENT
         }
         return mergedData;
     }
-    function buildActiveWindowCompletedScanText_ACU(chat, anchorPromptStartIndex, completedEndIndex) {
-        if (!Array.isArray(chat) || chat.length === 0)
-            return '';
+    function buildActiveWindowCompletedScanTexts_ACU(chat, anchorPromptStartIndex, completedEndIndex, plotSettings) {
+        if (!Array.isArray(chat) || chat.length === 0) {
+            return { raw: '', filtered: '', user_only: '' };
+        }
         const start = Math.max(0, Math.floor(anchorPromptStartIndex));
         const defaultEnd = chat[chat.length - 1]?.is_user === true ? chat.length - 2 : chat.length - 1;
         const end = completedEndIndex !== undefined
             ? Math.min(chat.length - 1, Math.floor(completedEndIndex))
             : defaultEnd;
-        if (end < start)
-            return '';
-        const parts = [];
+        if (end < start) {
+            return { raw: '', filtered: '', user_only: '' };
+        }
+        const rawParts = [];
+        const filteredParts = [];
+        const userOnlyParts = [];
         for (let i = start; i <= end; i += 1) {
             const msg = chat[i];
             if (!msg || msg.is_system === true || msg._qrf_from_planning || msg?.extra?.type === 'narrator') {
                 continue;
             }
             const mes = String(msg.mes || '').trim();
-            if (mes)
-                parts.push(mes);
+            if (!mes)
+                continue;
+            rawParts.push(mes);
+            if (msg.is_user === true) {
+                filteredParts.push(mes);
+                userOnlyParts.push(mes);
+            }
+            else {
+                const cleaned = applyPlotPresetContextTagFilters_ACU(mes, plotSettings).trim();
+                if (cleaned)
+                    filteredParts.push(cleaned);
+            }
         }
-        return parts.join('\n').toLowerCase();
+        return {
+            raw: rawParts.join('\n').toLowerCase(),
+            filtered: filteredParts.join('\n').toLowerCase(),
+            user_only: userOnlyParts.join('\n').toLowerCase(),
+        };
     }
     function buildTableEpochSnapshot_ACU(mergedData, chat, anchorPromptStartIndex, seedOptions) {
         const projected = getProjectedData_ACU(mergedData);
         if (!projected) {
             return { snapshotText: '', includedRowKeys: [], recallableRowKeys: [] };
         }
-        const baseWindowScanLower = buildActiveWindowCompletedScanText_ACU(chat, anchorPromptStartIndex, seedOptions?.completedEndIndex);
+        const effectivePlotSettings = seedOptions?.plotSettings !== undefined
+            ? seedOptions.plotSettings
+            : settings_ACU?.plotSettings;
+        const baseWindowScans = buildActiveWindowCompletedScanTexts_ACU(chat, anchorPromptStartIndex, seedOptions?.completedEndIndex, effectivePlotSettings);
         const extraScanLower = String(seedOptions?.extraScanText || '').trim().toLowerCase();
-        const activeWindowScanLower = [baseWindowScanLower, extraScanLower].filter(Boolean).join('\n');
+        const activeWindowScanByScope = {
+            raw: [baseWindowScans.raw, extraScanLower].filter(Boolean).join('\n'),
+            filtered: [baseWindowScans.filtered, extraScanLower].filter(Boolean).join('\n'),
+            user_only: [baseWindowScans.user_only, extraScanLower].filter(Boolean).join('\n'),
+        };
         const vectorIndexCodes = new Set(Array.from(seedOptions?.vectorIndexCodes || []).map((c) => String(c || '').trim()).filter(Boolean));
         const vectorRowKeys = new Set(Array.from(seedOptions?.vectorRowKeys || []).map((k) => String(k || '').trim()).filter(Boolean));
         const sheetKeys = getSortedSheetKeys_ACU(projected);
@@ -106827,6 +106938,8 @@ $CONTENT
                 : '';
             const filterCol = filterColName ? visibleColumns.find((c) => c.header === filterColName) : undefined;
             const isSummaryOrChronicle = plan.tableName === '纪要表' || plan.tableName === '总结表';
+            const scanScope = normalizeKeywordScanScope_ACU(config.keywordScanScope, plan.tableName, config);
+            const activeWindowScanLower = activeWindowScanByScope[scanScope];
             const seededRows = [];
             for (const r of parsedRows) {
                 const inSceneMatched = Boolean(filterCol && filterVal !== '' && String(r.rawRow[filterCol.sourceIndex] ?? '').trim() === filterVal);
@@ -107196,12 +107309,22 @@ $CONTENT
                 }
             }
         }
-        // 构造本轮扫描文本：本轮用户输入 + 紧邻上一条未出窗的 AI 回复（避免漏掉上一轮结尾刚出现的新名字）
+        // 构造本轮扫描文本：按表配置的 keywordScanScope 选择扫描范围
+        // - raw: 本轮用户输入 + 上一条 AI 原始回复（含思考与标签）
+        // - filtered: 本轮用户输入（原样保留推进指令）+ 经剧情推进标签筛选过滤后的上一条 AI 正文
+        // - user_only: 仅本轮用户输入 / 推进指令（不扫 AI 回复）
         const prevIdx = targetFloorIndex - 1;
         const prevAiText = (prevIdx >= currentAnchor && prevIdx < chat.length && chat[prevIdx] && !chat[prevIdx].is_user && chat[prevIdx].is_system !== true)
             ? String(chat[prevIdx].mes || '')
             : '';
-        const turnScanLower = [userInputText, prevAiText].filter((s) => s.trim()).join('\n').toLowerCase();
+        const filteredPrevAiText = prevAiText
+            ? applyPlotPresetContextTagFilters_ACU(prevAiText, settings_ACU?.plotSettings)
+            : '';
+        const turnScanByScope = {
+            raw: [userInputText, prevAiText].filter((s) => s.trim()).join('\n').toLowerCase(),
+            filtered: [userInputText, filteredPrevAiText].filter((s) => s.trim()).join('\n').toLowerCase(),
+            user_only: userInputText.trim().toLowerCase(),
+        };
         const vectorRecallSnapshot = isRegenerate ? null : getLatestSummaryVectorRecallSnapshot_ACU(chatKey, isolationKey);
         const vectorIndexCodes = new Set((vectorRecallSnapshot?.indexCodes || []).map((c) => c.trim()).filter(Boolean));
         const vectorRowKeys = new Set((vectorRecallSnapshot?.rowKeys || []).map((k) => k.trim()).filter(Boolean));
@@ -107222,6 +107345,8 @@ $CONTENT
                 if (mainHeaders.length === 0)
                     continue;
                 const isSummaryOrChronicle = plan.tableName === '纪要表' || plan.tableName === '总结表';
+                const scanScope = normalizeKeywordScanScope_ACU(plan.config.keywordScanScope, plan.tableName, plan.config);
+                const turnScanLower = turnScanByScope[scanScope];
                 const newlyRecalled = [];
                 for (const r of plan.parsedRows) {
                     if (alreadyIncludedKeys.has(r.rowKey) || !recallableRowKeySet.has(r.rowKey))
@@ -156411,6 +156536,7 @@ Expected function or array of functions, received type ${typeof value}.`
             { value: 'constant', label: '常量条目' },
             { value: 'keyword', label: '关键词触发条目' },
         ];
+        const keywordScanScopeOptions = [...KEYWORD_SCAN_SCOPE_OPTIONS_ACU];
         const extraIndexModeOptions = [
             { value: 'both', label: '原条目和索引条目都保留' },
             { value: 'index_only', label: '仅放到索引条目' },
@@ -156570,8 +156696,10 @@ Expected function or array of functions, received type ${typeof value}.`
             }
         }
         function updateExportConfig(key, value) {
-            withExportConfig(config => {
-                config[key] = value;
+            withExportConfig((config, sheet) => {
+                config[key] = key === 'keywordScanScope'
+                    ? normalizeKeywordScanScope_ACU(value, stringValue(sheet?.name || sheet?.uid), config)
+                    : value;
             });
         }
         function getPlacement(key) {
@@ -156669,6 +156797,7 @@ Expected function or array of functions, received type ${typeof value}.`
             placementOptions,
             placementRoleOptions,
             entryTypeOptions,
+            keywordScanScopeOptions,
             extraIndexModeOptions,
             renameSheet,
             updateHeader,
@@ -162866,6 +162995,12 @@ Expected function or array of functions, received type ${typeof value}.`
                     exportConfig.value.splitByRow === true &&
                     exportConfig.value.entryType === 'keyword';
             });
+            const isLegacySplitKeywordTable = computed(() => {
+                if (exportConfig.value.enabled === true)
+                    return false;
+                const name = String(config.currentSheet.value?.name || '').trim();
+                return name === '总结表' || name === '纪要表' || name === '重要人物表';
+            });
             const showGlobalMergedPlacement = computed(() => exportConfig.value.injectIntoWorldbook !== false &&
                 exportConfig.value.enabled !== true &&
                 !config.fixedConfigEnabled.value);
@@ -162878,14 +163013,14 @@ Expected function or array of functions, received type ${typeof value}.`
             function validateDDL() {
                 ddlValidation.value = config.validateDDL();
             }
-            const __returned__ = { config, ddlValidation, sqlInjectionTemplatePlaceholder, updateConfig, sourceData, sendRowsSqlTemplatePlaceholder, exportConfig, extraIndexColumns, extraIndexColumnModes, isColumnModeEnabled, specialIndexLabel, isSplitKeywordExport, showGlobalMergedPlacement, filterColumnOptions, validateDDL, AcuBadge, AcuButton, AcuCheckbox, AcuFormRow, AcuIconButton, AcuInput, AcuPanel, AcuSelect, AcuTextarea, PlacementEditor };
+            const __returned__ = { config, ddlValidation, sqlInjectionTemplatePlaceholder, updateConfig, sourceData, sendRowsSqlTemplatePlaceholder, exportConfig, extraIndexColumns, extraIndexColumnModes, isColumnModeEnabled, specialIndexLabel, isSplitKeywordExport, isLegacySplitKeywordTable, showGlobalMergedPlacement, filterColumnOptions, validateDDL, AcuBadge, AcuButton, AcuCheckbox, AcuFormRow, AcuIconButton, AcuInput, AcuPanel, AcuSelect, AcuTextarea, PlacementEditor };
             Object.defineProperty(__returned__, '__isScriptSetup', { enumerable: false, value: true });
             return __returned__;
         }
     });
 
-    injectSfcStyle("\n.acu-viz-config[data-v-f9ea0038] {\n  min-width: 0;\n  display: grid;\n  gap: 12px;\n}\n.acu-viz-config__grid[data-v-f9ea0038] {\n  min-width: 0;\n  display: grid;\n  grid-template-columns: repeat(2, minmax(0, 1fr));\n  gap: 10px;\n}\n.acu-viz-config__grid--three[data-v-f9ea0038] {\n  grid-template-columns: repeat(3, minmax(0, 1fr));\n}\n.acu-viz-config__columns[data-v-f9ea0038],\n.acu-viz-config__prompts[data-v-f9ea0038],\n.acu-viz-config__toggles[data-v-f9ea0038],\n.acu-viz-config__subsection[data-v-f9ea0038],\n.acu-viz-config__column-modes[data-v-f9ea0038] {\n  min-width: 0;\n  display: grid;\n  gap: 10px;\n}\n.acu-viz-config__columns[data-v-f9ea0038] {\n  margin-top: 12px;\n}\n.acu-viz-config__column-operation[data-v-f9ea0038] {\n  display: flex;\n  justify-content: flex-end;\n  padding-top: 2px;\n}\n.acu-viz-config__column-row[data-v-f9ea0038] {\n  min-width: 0;\n  display: grid;\n  grid-template-columns: 42px minmax(0, 1fr) auto;\n  align-items: center;\n  gap: 8px;\n  padding: 8px;\n  border: 1px solid var(--acu-border);\n  border-radius: var(--acu-radius-sm);\n  background: var(--acu-bg-0);\n}\n.acu-viz-config__column-index[data-v-f9ea0038] {\n  color: var(--acu-text-3);\n  font-family: var(--acu-font-mono);\n  font-size: var(--acu-font-size-body, 12px);\n  text-align: right;\n}\n.acu-viz-config__empty[data-v-f9ea0038],\n.acu-viz-config__hint[data-v-f9ea0038] {\n  margin: 0;\n  color: var(--acu-text-2);\n  font-size: var(--acu-font-size-body-lg, 13px);\n  line-height: 1.55;\n}\n.acu-viz-config__inline-actions[data-v-f9ea0038],\n.acu-viz-config__column-mode[data-v-f9ea0038] {\n  min-width: 0;\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 8px;\n}\n.acu-viz-config__inline-actions[data-v-f9ea0038] {\n  margin-top: 10px;\n}\n.acu-viz-config__ddl[data-v-f9ea0038] {\n  font-family: var(--acu-font-mono);\n}\n.acu-viz-config__column-mode[data-v-f9ea0038] {\n  padding: 8px;\n  border: 1px solid var(--acu-border);\n  border-radius: var(--acu-radius-sm);\n  background: var(--acu-bg-0);\n}\n.acu-viz-config__column-mode[data-v-f9ea0038] .acu-checkbox {\n  flex: 1 1 220px;\n}\n.acu-viz-config__column-mode[data-v-f9ea0038] .acu-select {\n  flex: 1 1 260px;\n}\n@media (max-width: 860px) {\n.acu-viz-config__grid[data-v-f9ea0038],\n  .acu-viz-config__grid--three[data-v-f9ea0038] {\n    grid-template-columns: 1fr;\n}\n}\n@media (max-width: 767px) {\n.acu-viz-config__column-operation[data-v-f9ea0038] {\n    justify-content: stretch;\n}\n.acu-viz-config__column-operation[data-v-f9ea0038] .acu-btn {\n    width: 100%;\n}\n}\n@media (max-width: 520px) {\n.acu-viz-config__column-row[data-v-f9ea0038] {\n    grid-template-columns: 34px minmax(0, 1fr) auto;\n    padding: 7px;\n}\n}\n", "src/presentation-v2/surfaces/visualizer/VisualizerConfigPanels.vue#style-0-f9ea0038");
-    var VisualizerConfigPanels_vue_vue_type_style_index_0_scoped_f9ea0038_lang = null;
+    injectSfcStyle("\n.acu-viz-config[data-v-6a3ddd6c] {\n  min-width: 0;\n  display: grid;\n  gap: 12px;\n}\n.acu-viz-config__grid[data-v-6a3ddd6c] {\n  min-width: 0;\n  display: grid;\n  grid-template-columns: repeat(2, minmax(0, 1fr));\n  gap: 10px;\n}\n.acu-viz-config__grid--three[data-v-6a3ddd6c] {\n  grid-template-columns: repeat(3, minmax(0, 1fr));\n}\n.acu-viz-config__columns[data-v-6a3ddd6c],\n.acu-viz-config__prompts[data-v-6a3ddd6c],\n.acu-viz-config__toggles[data-v-6a3ddd6c],\n.acu-viz-config__subsection[data-v-6a3ddd6c],\n.acu-viz-config__column-modes[data-v-6a3ddd6c] {\n  min-width: 0;\n  display: grid;\n  gap: 10px;\n}\n.acu-viz-config__columns[data-v-6a3ddd6c] {\n  margin-top: 12px;\n}\n.acu-viz-config__column-operation[data-v-6a3ddd6c] {\n  display: flex;\n  justify-content: flex-end;\n  padding-top: 2px;\n}\n.acu-viz-config__column-row[data-v-6a3ddd6c] {\n  min-width: 0;\n  display: grid;\n  grid-template-columns: 42px minmax(0, 1fr) auto;\n  align-items: center;\n  gap: 8px;\n  padding: 8px;\n  border: 1px solid var(--acu-border);\n  border-radius: var(--acu-radius-sm);\n  background: var(--acu-bg-0);\n}\n.acu-viz-config__column-index[data-v-6a3ddd6c] {\n  color: var(--acu-text-3);\n  font-family: var(--acu-font-mono);\n  font-size: var(--acu-font-size-body, 12px);\n  text-align: right;\n}\n.acu-viz-config__empty[data-v-6a3ddd6c],\n.acu-viz-config__hint[data-v-6a3ddd6c] {\n  margin: 0;\n  color: var(--acu-text-2);\n  font-size: var(--acu-font-size-body-lg, 13px);\n  line-height: 1.55;\n}\n.acu-viz-config__inline-actions[data-v-6a3ddd6c],\n.acu-viz-config__column-mode[data-v-6a3ddd6c] {\n  min-width: 0;\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 8px;\n}\n.acu-viz-config__inline-actions[data-v-6a3ddd6c] {\n  margin-top: 10px;\n}\n.acu-viz-config__ddl[data-v-6a3ddd6c] {\n  font-family: var(--acu-font-mono);\n}\n.acu-viz-config__column-mode[data-v-6a3ddd6c] {\n  padding: 8px;\n  border: 1px solid var(--acu-border);\n  border-radius: var(--acu-radius-sm);\n  background: var(--acu-bg-0);\n}\n.acu-viz-config__column-mode[data-v-6a3ddd6c] .acu-checkbox {\n  flex: 1 1 220px;\n}\n.acu-viz-config__column-mode[data-v-6a3ddd6c] .acu-select {\n  flex: 1 1 260px;\n}\n@media (max-width: 860px) {\n.acu-viz-config__grid[data-v-6a3ddd6c],\n  .acu-viz-config__grid--three[data-v-6a3ddd6c] {\n    grid-template-columns: 1fr;\n}\n}\n@media (max-width: 767px) {\n.acu-viz-config__column-operation[data-v-6a3ddd6c] {\n    justify-content: stretch;\n}\n.acu-viz-config__column-operation[data-v-6a3ddd6c] .acu-btn {\n    width: 100%;\n}\n}\n@media (max-width: 520px) {\n.acu-viz-config__column-row[data-v-6a3ddd6c] {\n    grid-template-columns: 34px minmax(0, 1fr) auto;\n    padding: 7px;\n}\n}\n", "src/presentation-v2/surfaces/visualizer/VisualizerConfigPanels.vue#style-0-6a3ddd6c");
+    var VisualizerConfigPanels_vue_vue_type_style_index_0_scoped_6a3ddd6c_lang = null;
 
     const _hoisted_1$5 = {
 	class: "acu-viz-config",
@@ -162906,7 +163041,7 @@ Expected function or array of functions, received type ${typeof value}.`
     const _hoisted_11$2 = { class: "acu-viz-config__toggles" };
     const _hoisted_12$2 = { class: "acu-viz-config__grid" };
     const _hoisted_13$2 = {
-	key: 0,
+	key: 1,
 	class: "acu-viz-config__subsection"
     };
     const _hoisted_14$2 = { class: "acu-viz-config__grid acu-viz-config__grid--three" };
@@ -162981,7 +163116,7 @@ Expected function or array of functions, received type ${typeof value}.`
 					variant: "primary",
 					onClick: _cache[0] || (_cache[0] = ($event) => _ctx.$emit("request-add-column"))
 				}, {
-					default: withCtx(() => [..._cache[33] || (_cache[33] = [createBaseVNode(
+					default: withCtx(() => [..._cache[35] || (_cache[35] = [createBaseVNode(
 						"i",
 						{ class: "fa-solid fa-plus" },
 						null,
@@ -163149,7 +163284,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				size: "sm",
 				onClick: $setup.validateDDL
 			}, {
-				default: withCtx(() => [..._cache[34] || (_cache[34] = [createBaseVNode(
+				default: withCtx(() => [..._cache[36] || (_cache[36] = [createBaseVNode(
 					"i",
 					{ class: "fa-solid fa-check-circle" },
 					null,
@@ -163238,11 +163373,23 @@ Expected function or array of functions, received type ${typeof value}.`
 								_: 1
 							})
 						]),
+						$setup.isSplitKeywordExport ? (openBlock(), createBlock($setup["AcuFormRow"], {
+							key: 0,
+							label: "关键词召回扫描范围",
+							hint: "控制表格快照锁存、增量召回与填表动态行窗口扫描哪部分对话；「过滤后文本」复用当前剧情推进预设的标签筛选规则（仅过滤 AI 回复，不过滤本轮用户输入与推进指令）。"
+						}, {
+							default: withCtx(() => [createVNode($setup["AcuSelect"], {
+								"model-value": $setup.exportConfig.keywordScanScope,
+								options: $setup.config.keywordScanScopeOptions,
+								"onUpdate:modelValue": _cache[22] || (_cache[22] = (value) => $setup.config.updateExportConfig("keywordScanScope", value))
+							}, null, 8, ["model-value", "options"])]),
+							_: 1
+						})) : createCommentVNode("v-if", true),
 						createVNode($setup["AcuFormRow"], { label: "自定义注入模板" }, {
 							default: withCtx(() => [createVNode($setup["AcuTextarea"], {
 								"model-value": $setup.exportConfig.injectionTemplate || "",
 								rows: 3,
-								"onUpdate:modelValue": _cache[22] || (_cache[22] = (value) => $setup.config.updateExportConfig("injectionTemplate", value))
+								"onUpdate:modelValue": _cache[23] || (_cache[23] = (value) => $setup.config.updateExportConfig("injectionTemplate", value))
 							}, null, 8, ["model-value"])]),
 							_: 1
 						}),
@@ -163261,12 +163408,12 @@ Expected function or array of functions, received type ${typeof value}.`
 						$setup.isSplitKeywordExport ? (openBlock(), createElementBlock("div", _hoisted_13$2, [createVNode($setup["AcuCheckbox"], {
 							"model-value": $setup.exportConfig.dynamicWindowEnabled === true,
 							label: "启用填表按需动态行窗口（大表优化）",
-							"onUpdate:modelValue": _cache[23] || (_cache[23] = (value) => $setup.config.updateExportConfig("dynamicWindowEnabled", value))
+							"onUpdate:modelValue": _cache[24] || (_cache[24] = (value) => $setup.config.updateExportConfig("dynamicWindowEnabled", value))
 						}, null, 8, ["model-value"]), $setup.exportConfig.dynamicWindowEnabled === true ? (openBlock(), createElementBlock(
 							Fragment,
 							{ key: 0 },
 							[
-								_cache[35] || (_cache[35] = createBaseVNode(
+								_cache[37] || (_cache[37] = createBaseVNode(
 									"p",
 									{ class: "acu-viz-config__hint" },
 									" 当全表总行数超过激活门槛时，填表阶段不再全量发送数据，而是根据“状态列常驻”、“最新行保底”和“上下文关键词召回”取并集发送。 ",
@@ -163283,7 +163430,7 @@ Expected function or array of functions, received type ${typeof value}.`
 											"model-value": $setup.exportConfig.dynamicWindowThreshold ?? 20,
 											min: 1,
 											step: 1,
-											"onUpdate:modelValue": _cache[24] || (_cache[24] = (value) => $setup.config.updateExportConfig("dynamicWindowThreshold", Number(value) || 20))
+											"onUpdate:modelValue": _cache[25] || (_cache[25] = (value) => $setup.config.updateExportConfig("dynamicWindowThreshold", Number(value) || 20))
 										}, null, 8, ["model-value"])]),
 										_: 1
 									}),
@@ -163296,7 +163443,7 @@ Expected function or array of functions, received type ${typeof value}.`
 											"model-value": $setup.exportConfig.dynamicWindowLatestRows ?? 2,
 											min: 0,
 											step: 1,
-											"onUpdate:modelValue": _cache[25] || (_cache[25] = (value) => $setup.config.updateExportConfig("dynamicWindowLatestRows", Number(value) >= 0 ? Number(value) : 0))
+											"onUpdate:modelValue": _cache[26] || (_cache[26] = (value) => $setup.config.updateExportConfig("dynamicWindowLatestRows", Number(value) >= 0 ? Number(value) : 0))
 										}, null, 8, ["model-value"])]),
 										_: 1
 									}),
@@ -163309,7 +163456,7 @@ Expected function or array of functions, received type ${typeof value}.`
 											"model-value": $setup.exportConfig.dynamicWindowKeywordRounds ?? 5,
 											min: 1,
 											step: 1,
-											"onUpdate:modelValue": _cache[26] || (_cache[26] = (value) => $setup.config.updateExportConfig("dynamicWindowKeywordRounds", Number(value) >= 1 ? Number(value) : 5))
+											"onUpdate:modelValue": _cache[27] || (_cache[27] = (value) => $setup.config.updateExportConfig("dynamicWindowKeywordRounds", Number(value) >= 1 ? Number(value) : 5))
 										}, null, 8, ["model-value"])]),
 										_: 1
 									})
@@ -163321,7 +163468,7 @@ Expected function or array of functions, received type ${typeof value}.`
 									default: withCtx(() => [createVNode($setup["AcuSelect"], {
 										"model-value": $setup.exportConfig.dynamicWindowFilterColumn || "",
 										options: $setup.filterColumnOptions,
-										"onUpdate:modelValue": _cache[27] || (_cache[27] = (value) => $setup.config.updateExportConfig("dynamicWindowFilterColumn", value))
+										"onUpdate:modelValue": _cache[28] || (_cache[28] = (value) => $setup.config.updateExportConfig("dynamicWindowFilterColumn", value))
 									}, null, 8, ["model-value", "options"])]),
 									_: 1
 								}), createVNode($setup["AcuFormRow"], {
@@ -163331,14 +163478,14 @@ Expected function or array of functions, received type ${typeof value}.`
 									default: withCtx(() => [createVNode($setup["AcuInput"], {
 										"model-value": $setup.exportConfig.dynamicWindowFilterValue || "",
 										placeholder: "如：否",
-										"onUpdate:modelValue": _cache[28] || (_cache[28] = (value) => $setup.config.updateExportConfig("dynamicWindowFilterValue", value))
+										"onUpdate:modelValue": _cache[29] || (_cache[29] = (value) => $setup.config.updateExportConfig("dynamicWindowFilterValue", value))
 									}, null, 8, ["model-value"])]),
 									_: 1
 								})]),
 								createBaseVNode("div", _hoisted_16$2, [createVNode($setup["AcuCheckbox"], {
 									"model-value": $setup.exportConfig.dynamicWindowPreventDuplicateInsert === true,
 									label: "唯一键防重拦截（高级 / 默认关闭）",
-									"onUpdate:modelValue": _cache[29] || (_cache[29] = (value) => $setup.config.updateExportConfig("dynamicWindowPreventDuplicateInsert", value))
+									"onUpdate:modelValue": _cache[30] || (_cache[30] = (value) => $setup.config.updateExportConfig("dynamicWindowPreventDuplicateInsert", value))
 								}, null, 8, ["model-value"])]),
 								$setup.exportConfig.dynamicWindowPreventDuplicateInsert === true ? (openBlock(), createElementBlock("p", _hoisted_17$2, " 开启后，当 AI 误新增底表中已存在的实体（基于关键词列严格全等比对）时，将安全丢弃该次新增指令，保持老卡原样不变。 ")) : createCommentVNode("v-if", true)
 							],
@@ -163348,7 +163495,7 @@ Expected function or array of functions, received type ${typeof value}.`
 						createBaseVNode("div", _hoisted_18$2, [createVNode($setup["AcuCheckbox"], {
 							"model-value": $setup.exportConfig.extraIndexEnabled === true,
 							label: "额外增加索引条目",
-							"onUpdate:modelValue": _cache[30] || (_cache[30] = (value) => $setup.config.updateExportConfig("extraIndexEnabled", value))
+							"onUpdate:modelValue": _cache[31] || (_cache[31] = (value) => $setup.config.updateExportConfig("extraIndexEnabled", value))
 						}, null, 8, ["model-value"]), $setup.exportConfig.extraIndexEnabled ? (openBlock(), createElementBlock(
 							Fragment,
 							{ key: 0 },
@@ -163356,7 +163503,7 @@ Expected function or array of functions, received type ${typeof value}.`
 								createBaseVNode("div", _hoisted_19$2, [createVNode($setup["AcuFormRow"], { label: "索引条目名称" }, {
 									default: withCtx(() => [createVNode($setup["AcuInput"], {
 										"model-value": $setup.exportConfig.extraIndexEntryName || "",
-										"onUpdate:modelValue": _cache[31] || (_cache[31] = (value) => $setup.config.updateExportConfig("extraIndexEntryName", value))
+										"onUpdate:modelValue": _cache[32] || (_cache[32] = (value) => $setup.config.updateExportConfig("extraIndexEntryName", value))
 									}, null, 8, ["model-value"])]),
 									_: 1
 								})]),
@@ -163364,7 +163511,7 @@ Expected function or array of functions, received type ${typeof value}.`
 									default: withCtx(() => [createVNode($setup["AcuTextarea"], {
 										"model-value": $setup.exportConfig.extraIndexInjectionTemplate || "",
 										rows: 3,
-										"onUpdate:modelValue": _cache[32] || (_cache[32] = (value) => $setup.config.updateExportConfig("extraIndexInjectionTemplate", value))
+										"onUpdate:modelValue": _cache[33] || (_cache[33] = (value) => $setup.config.updateExportConfig("extraIndexInjectionTemplate", value))
 									}, null, 8, ["model-value"])]),
 									_: 1
 								}),
@@ -163448,7 +163595,19 @@ Expected function or array of functions, received type ${typeof value}.`
 					])],
 					64
 					/* STABLE_FRAGMENT */
-				)) : createCommentVNode("v-if", true)
+				)) : createCommentVNode("v-if", true),
+				$setup.isLegacySplitKeywordTable ? (openBlock(), createBlock($setup["AcuFormRow"], {
+					key: 3,
+					label: "关键词召回扫描范围",
+					hint: "控制表格快照锁存与增量召回扫描哪部分对话；「过滤后文本」复用当前剧情推进预设的标签筛选规则（仅过滤 AI 回复，不过滤本轮用户输入与推进指令）。"
+				}, {
+					default: withCtx(() => [createVNode($setup["AcuSelect"], {
+						"model-value": $setup.exportConfig.keywordScanScope,
+						options: $setup.config.keywordScanScopeOptions,
+						"onUpdate:modelValue": _cache[34] || (_cache[34] = (value) => $setup.config.updateExportConfig("keywordScanScope", value))
+					}, null, 8, ["model-value", "options"])]),
+					_: 1
+				})) : createCommentVNode("v-if", true)
 			]),
 			_: 1
 		}),
@@ -163504,7 +163663,7 @@ Expected function or array of functions, received type ${typeof value}.`
 		})) : createCommentVNode("v-if", true)
 	]);
     }
-    var VisualizerConfigPanels = /*#__PURE__*/ _export_sfc(_sfc_main$5, [["render", _sfc_render$5], ["__scopeId", "data-v-f9ea0038"]]);
+    var VisualizerConfigPanels = /*#__PURE__*/ _export_sfc(_sfc_main$5, [["render", _sfc_render$5], ["__scopeId", "data-v-6a3ddd6c"]]);
 
     var _sfc_main$4 = /*@__PURE__*/ defineComponent({
         __name: 'VisualizerGlobalInjectionPanels',

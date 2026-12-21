@@ -21,6 +21,7 @@ import {
 import {
   DEFAULT_ENTRY_PLACEMENT_ACU,
   DEFAULT_EXTRA_INDEX_PLACEMENT_ACU,
+  KEYWORD_SCAN_SCOPE_OPTIONS_ACU,
   buildDefaultGlobalInjectionConfig_ACU,
   ensureExportConfigDefaults_ACU,
   getFixedPlacementDefaultsForTable_ACU,
@@ -28,6 +29,7 @@ import {
   isImportantPersonsTableName_ACU,
   isOutlineTableName_ACU,
   isSummaryTableName_ACU,
+  normalizeKeywordScanScope_ACU,
   normalizeLorebookPosition_ACU,
   normalizePlacementConfig_ACU,
 } from '../../../service/worldbook/injection-engine';
@@ -171,6 +173,8 @@ export function useVisualizerConfigEditing() {
     { value: 'constant', label: '常量条目' },
     { value: 'keyword', label: '关键词触发条目' },
   ];
+
+  const keywordScanScopeOptions = [...KEYWORD_SCAN_SCOPE_OPTIONS_ACU];
 
   const extraIndexModeOptions = [
     { value: 'both', label: '原条目和索引条目都保留' },
@@ -329,8 +333,10 @@ export function useVisualizerConfigEditing() {
   }
 
   function updateExportConfig(key: string, value: unknown): void {
-    withExportConfig(config => {
-      config[key] = value;
+    withExportConfig((config, sheet) => {
+      config[key] = key === 'keywordScanScope'
+        ? normalizeKeywordScanScope_ACU(value, stringValue(sheet?.name || sheet?.uid), config)
+        : value;
     });
   }
 
@@ -429,6 +435,7 @@ export function useVisualizerConfigEditing() {
     placementOptions,
     placementRoleOptions,
     entryTypeOptions,
+    keywordScanScopeOptions,
     extraIndexModeOptions,
     renameSheet,
     updateHeader,

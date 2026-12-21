@@ -15,11 +15,12 @@ import { isDatabaseGeneratedLorebookEntry_ACU, resolveGeneratedEntriesForTable_A
 import { createLorebookReadContext_ACU, type LorebookReadContext_ACU } from '../../worldbook/read-context';
 import { buildTableCandidateScope_ACU, collectAsyncTableCandidateScope_ACU, resolveLorebookReadTargets_ACU } from '../../worldbook/read-scope';
 import { getCurrentWorldbookConfig_ACU } from '../../settings/settings-readers';
-import { getInjectionTargetLorebook_ACU } from '../../worldbook/injection-engine';
+import { getInjectionTargetLorebook_ACU, normalizeKeywordScanScope_ACU } from '../../worldbook/injection-engine';
 import { getCurrentCharacterWorldbookBinding_ACU } from '../../../data/gateways/character-gateway';
 import { resolvePreTakeoverWorldbookSnapshot_ACU } from '../../agent/agent-worldbook-takeover';
 import { isSummaryOrOutlineTable_ACU, logDebug_ACU, logError_ACU, logWarn_ACU, normalizeExcludeRules_ACU, normalizeExtractRules_ACU } from '../../../shared/utils';
 import { applyContextTagFilters_ACU } from '../../runtime/helpers-remaining';
+import { applyPlotPresetContextTagFilters_ACU } from '../../runtime/helpers-context-tags';
 import { isSqliteMode } from '../../table/storage-mode';
 import { ensureStorageProviderReady_ACU, getStorageRuntimeHealth_ACU } from '../../table/table-storage-strategy';
 import { parseDDLTableName, rebindCreateTableName_ACU, resolveEffectiveDDL, type EffectiveDDLColumnMap_ACU } from '../../../data/sqlite/schema-mapper';
@@ -83,13 +84,28 @@ export function resolvePromptRowWindow_ACU(
                 ? table.content[0].map((h: any) => String(h ?? '').trim())
                 : [];
 
-            // 1. 最新 n 回合对话文本提取
+            // 1. 最新 n 回合对话文本提取（遵循该表的 keywordScanScope 配置）
             const roundCount = typeof exportConfig.dynamicWindowKeywordRounds === 'number' && exportConfig.dynamicWindowKeywordRounds > 0
                 ? exportConfig.dynamicWindowKeywordRounds
                 : 5;
             const messageCountToScan = roundCount * 2;
             const scanMessages = messages.slice(-messageCountToScan);
-            const scanText = scanMessages.map((m: any) => m?.mes || m?.message || '').join('\n');
+            const scanScope = normalizeKeywordScanScope_ACU(exportConfig.keywordScanScope, table?.name || '', exportConfig);
+            const scanText = scanMessages
+                .map((m: any) => {
+                    const rawMes = String(m?.mes || m?.message || '');
+                    if (!rawMes.trim()) return '';
+                    const isUser = m?.is_user === true;
+                    if (scanScope === 'user_only') {
+                        return isUser ? rawMes : '';
+                    }
+                    if (scanScope === 'filtered' && !isUser) {
+                        return applyPlotPresetContextTagFilters_ACU(rawMes, settings_ACU?.plotSettings);
+                    }
+                    return rawMes;
+                })
+                .filter((s: string) => s.trim().length > 0)
+                .join('\n');
             const scanTextLower = scanText.toLowerCase();
 
             // 2. 状态列配置

@@ -1,5 +1,6 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect } from 'vitest';
 import { resolvePromptRowWindow_ACU } from '../../../src/service/ai/prompt-builder/prompt-prepare';
+import { settings_ACU } from '../../../src/service/runtime/state-manager';
 
 describe('按需动态行窗口 (Dynamic Row Window)', () => {
   const sampleHeaders = ['row_id', '姓名', '性别/年龄', '是否离场', '实力/能力'];
@@ -168,5 +169,74 @@ describe('按需动态行窗口 (Dynamic Row Window)', () => {
     // 柳洞一成不应该被召回，因为只扫描最新 1 轮（2 条消息）
     expect(result.rowIndices).toEqual([]);
     expect(result.rowsToProcess.length).toBe(0);
+  });
+
+  it('遵循分表 keywordScanScope：filtered 复用剧情推进标签筛选过滤 AI 思考，user_only 仅扫用户消息', () => {
+    const prevPlotSettings = settings_ACU.plotSettings;
+    settings_ACU.plotSettings = {
+      ...(prevPlotSettings || {}),
+      contextExtractRules: [],
+      contextExcludeRules: [
+        { start: '<thinking>', end: '</thinking>' },
+        { start: '<rp_plan>', end: '</rp_plan>' },
+      ],
+    };
+
+    try {
+      const rows = createRows(25);
+      rows[2][1] = '远坂凛';
+      rows[4][1] = '言峰绮礼';
+      rows[6][1] = '间桐脏砚';
+
+      const baseExportConfig = {
+        enabled: true,
+        splitByRow: true,
+        entryType: 'keyword',
+        dynamicWindowEnabled: true,
+        dynamicWindowThreshold: 20,
+        dynamicWindowFilterColumn: '是否离场',
+        dynamicWindowFilterValue: '否',
+        dynamicWindowLatestRows: 0,
+        dynamicWindowKeywordRounds: 5,
+        keywords: '姓名',
+      };
+
+      const messages = [
+        {
+          is_user: false,
+          mes: '<thinking>脑内闪过远坂凛的计划</thinking>\n教堂里言峰绮礼淡淡一笑。',
+        },
+        {
+          is_user: true,
+          mes: '<rp_plan>提及间桐脏砚</rp_plan>\n继续调查。',
+        },
+      ];
+
+      // 1. raw（默认）：思考、正文、用户输入都命中
+      const rawRes = resolvePromptRowWindow_ACU(
+        { name: '重要角色表', content: [sampleHeaders, ...rows], exportConfig: { ...baseExportConfig, keywordScanScope: 'raw' } },
+        rows,
+        { flightModeEnabled: false, messages },
+      );
+      expect(rawRes.rowIndices).toEqual([2, 4, 6]);
+
+      // 2. filtered：AI <thinking> 里的远坂凛被排除，但 AI 正文言峰绮礼与用户 <rp_plan> 间桐脏砚都命中
+      const filteredRes = resolvePromptRowWindow_ACU(
+        { name: '重要角色表', content: [sampleHeaders, ...rows], exportConfig: { ...baseExportConfig, keywordScanScope: 'filtered' } },
+        rows,
+        { flightModeEnabled: false, messages },
+      );
+      expect(filteredRes.rowIndices).toEqual([4, 6]);
+
+      // 3. user_only：仅用户消息里的间桐脏砚命中，AI 回复完全忽略
+      const userOnlyRes = resolvePromptRowWindow_ACU(
+        { name: '重要角色表', content: [sampleHeaders, ...rows], exportConfig: { ...baseExportConfig, keywordScanScope: 'user_only' } },
+        rows,
+        { flightModeEnabled: false, messages },
+      );
+      expect(userOnlyRes.rowIndices).toEqual([6]);
+    } finally {
+      settings_ACU.plotSettings = prevPlotSettings;
+    }
   });
 });

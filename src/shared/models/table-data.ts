@@ -23,6 +23,9 @@ export interface PlacementConfig_ACU {
   order: number;
 }
 
+/** 关键词召回扫描范围 */
+export type KeywordScanScope_ACU = 'user_only' | 'filtered' | 'raw';
+
 /** 单个表格的导出配置 */
 export interface SheetExportConfig_ACU {
   enabled: boolean;
@@ -30,6 +33,7 @@ export interface SheetExportConfig_ACU {
   entryName: string;
   entryType: string;
   keywords: string;
+  keywordScanScope?: KeywordScanScope_ACU;
   preventRecursion: boolean;
   injectionTemplate: string;
   extraIndexEnabled: boolean;

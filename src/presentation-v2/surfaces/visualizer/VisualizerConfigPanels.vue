@@ -262,6 +262,18 @@
           </AcuFormRow>
         </div>
 
+        <AcuFormRow
+          v-if="isSplitKeywordExport"
+          label="关键词召回扫描范围"
+          hint="控制表格快照锁存、增量召回与填表动态行窗口扫描哪部分对话；「过滤后文本」复用当前剧情推进预设的标签筛选规则（仅过滤 AI 回复，不过滤本轮用户输入与推进指令）。"
+        >
+          <AcuSelect
+            :model-value="exportConfig.keywordScanScope"
+            :options="config.keywordScanScopeOptions"
+            @update:model-value="value => config.updateExportConfig('keywordScanScope', value)"
+          />
+        </AcuFormRow>
+
         <AcuFormRow label="自定义注入模板">
           <AcuTextarea
             :model-value="exportConfig.injectionTemplate || ''"
@@ -417,6 +429,18 @@
           :update-field="(field, value) => config.updateGlobalPlacement('wrapperPlacement', field, value)"
         />
       </template>
+
+      <AcuFormRow
+        v-if="isLegacySplitKeywordTable"
+        label="关键词召回扫描范围"
+        hint="控制表格快照锁存与增量召回扫描哪部分对话；「过滤后文本」复用当前剧情推进预设的标签筛选规则（仅过滤 AI 回复，不过滤本轮用户输入与推进指令）。"
+      >
+        <AcuSelect
+          :model-value="exportConfig.keywordScanScope"
+          :options="config.keywordScanScopeOptions"
+          @update:model-value="value => config.updateExportConfig('keywordScanScope', value)"
+        />
+      </AcuFormRow>
     </AcuPanel>
 
     <AcuPanel
@@ -549,6 +573,12 @@ const isSplitKeywordExport = computed(() => {
   return exportConfig.value.enabled === true &&
          exportConfig.value.splitByRow === true &&
          exportConfig.value.entryType === 'keyword';
+});
+
+const isLegacySplitKeywordTable = computed(() => {
+  if (exportConfig.value.enabled === true) return false;
+  const name = String(config.currentSheet.value?.name || '').trim();
+  return name === '总结表' || name === '纪要表' || name === '重要人物表';
 });
 
 const showGlobalMergedPlacement = computed(() =>

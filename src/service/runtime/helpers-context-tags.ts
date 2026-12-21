@@ -214,3 +214,43 @@ export function applyContextTagFilters_ACU(
   result = applyExcludeRulesToText_ACU(result, { excludeRules, excludeTags });
   return result;
 }
+
+/**
+ * 复用当前剧情推进预设的上下文标签筛选规则（提取 + 排除）清洗 AI 回复文本。
+ * 仅用于 AI 回复，切勿对包含剧情推进指令的本轮用户输入调用。
+ */
+export function applyPlotPresetContextTagFilters_ACU(
+  text: string,
+  plotSettings?: Record<string, any> | null,
+): string {
+  const source = String(text ?? "");
+  if (!source) return "";
+  const effectivePlotSettings = {
+    ...DEFAULT_PLOT_SETTINGS_ACU,
+    ...(plotSettings && typeof plotSettings === "object" ? plotSettings : {}),
+  };
+  const extractTags = String(effectivePlotSettings.contextExtractTags || "").trim();
+  const extractRules = normalizeExtractRules_ACU(
+    effectivePlotSettings.contextExtractRules,
+    extractTags,
+  );
+  const excludeTags = String(effectivePlotSettings.contextExcludeTags || "").trim();
+  const excludeRules = normalizeExcludeRules_ACU(
+    effectivePlotSettings.contextExcludeRules,
+    excludeTags,
+  );
+  if (
+    !extractTags &&
+    extractRules.length === 0 &&
+    !excludeTags &&
+    excludeRules.length === 0
+  ) {
+    return source;
+  }
+  return applyContextTagFilters_ACU(source, {
+    extractTags,
+    extractRules,
+    excludeTags,
+    excludeRules,
+  });
+}

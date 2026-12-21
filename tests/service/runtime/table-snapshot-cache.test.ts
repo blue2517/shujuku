@@ -15,6 +15,17 @@ const mocks = vi.hoisted(() => ({
     dynamicContextWindowTableSnapshotEnabled: true,
   } as Record<string, any>,
   recallSnapshot: null as any,
+  settings: {
+    plotSettings: {
+      contextExtractRules: [] as any[],
+      contextExcludeRules: [
+        { start: '<rp_plan>', end: '</rp_plan>' },
+        { start: '<thinking>', end: '</thinking>' },
+        { start: '<think>', end: '</think>' },
+        { start: '<UpdateVariable>', end: '</UpdateVariable>' },
+      ] as any[],
+    },
+  } as Record<string, any>,
 }));
 
 vi.mock('../../../src/shared/host-api', () => ({
@@ -49,6 +60,9 @@ vi.mock('../../../src/service/runtime/state-manager', () => ({
   currentChatFileIdentifier_ACU: 'chat-snap-1',
   get currentJsonTableData_ACU() {
     return mocks.tableData;
+  },
+  get settings_ACU() {
+    return mocks.settings;
   },
   getCurrentIsolationKey_ACU: () => '',
   isQuietLikeGeneration_ACU: (type: any, params: any) =>
@@ -159,6 +173,17 @@ describe('table-snapshot-cache', () => {
     mocks.saveMetadata.mockClear();
     mocks.tableData = buildFixtureTableData();
     mocks.recallSnapshot = null;
+    mocks.settings = {
+      plotSettings: {
+        contextExtractRules: [],
+        contextExcludeRules: [
+          { start: '<rp_plan>', end: '</rp_plan>' },
+          { start: '<thinking>', end: '</thinking>' },
+          { start: '<think>', end: '</think>' },
+          { start: '<UpdateVariable>', end: '</UpdateVariable>' },
+        ],
+      },
+    };
     mocks.vectorConfig = {
       dynamicContextWindowEnabled: true,
       dynamicContextWindowMaxAiRounds: 15,
@@ -456,10 +481,10 @@ describe('table-snapshot-cache', () => {
     };
 
     mocks.chat = [
-      { is_user: false, is_system: false, mes: '刚才提到了 AM0002。', send_date: 't0' },
+      { is_user: false, is_system: false, mes: '开场白。', send_date: 't0' },
     ];
 
-    const built = buildTableEpochSnapshot_ACU(complexData, mocks.chat, 0);
+    const built = buildTableEpochSnapshot_ACU(complexData, mocks.chat, 0, { extraScanText: '刚才提到了 AM0002。' });
 
     // 1. All 3 non-custom constant tables are grouped inside a single <最新数据与记录> block
     const readableMatches = built.snapshotText.match(/<最新数据与记录>/g) || [];
@@ -922,5 +947,99 @@ describe('table-snapshot-cache', () => {
     expect(nextEpoch.includedRowKeys).toContain('sheet_chars::id::c4');
     expect(nextEpoch.recallableRowKeys).toContain('sheet_faction::id::f1');
     expect(nextEpoch.recallableRowKeys).toContain('sheet_chronicle::id::k4');
+  });
+
+  it('respects per-table keywordScanScope: chronicle defaults to user_only, other tables default to raw, and filtered reuses plot preset rules without stripping user plot directives', async () => {
+    await setDynamicContextWindowPromptStartIndex_ACU(2, 'chat-snap-1');
+    // Prepare active window AI message containing <thinking> mentioning AM0001 and 叶青羽, plus visible prose mentioning AM0002
+    mocks.chat = [
+      { is_user: false, is_system: false, mes: '开场白。', send_date: 't0' },
+      { is_user: true, is_system: false, mes: '第一句。', send_date: 't1' },
+      {
+        is_user: false,
+        is_system: false,
+        mes: '<thinking>パートだった！(AM0001とAM0002の計3ターン、叶青羽のこと)</thinking>\n正文里提到了 AM0002，没有提其他人。',
+        send_date: 't2',
+      },
+    ];
+
+    // Add a custom coding table (defaults to user_only because keywords = 'code_index')
+    mocks.tableData.sheet_custom_codes = {
+      uid: 'sheet_custom_codes',
+      name: '分支线索表',
+      content: [
+        ['row_id', 'code_index', '详情'],
+        ['x1', 'CL0001', '暗线一详情'],
+      ],
+      exportConfig: {
+        enabled: true,
+        splitByRow: true,
+        entryType: 'keyword',
+        keywords: 'code_index',
+      },
+    };
+    // Add a filtered-mode table (reuses plot preset exclude rules on AI messages)
+    mocks.tableData.sheet_filtered_lore = {
+      uid: 'sheet_filtered_lore',
+      name: '地点档案表',
+      content: [
+        ['row_id', '地点名称', '介绍'],
+        ['l1', '白鹤楼', '城南老茶楼'],
+        ['l2', '寒霜谷', '极北冰原秘境'],
+      ],
+      exportConfig: {
+        enabled: true,
+        splitByRow: true,
+        entryType: 'keyword',
+        keywords: '地点名称',
+        keywordScanScope: 'filtered',
+      },
+    };
+
+    // Put 白鹤楼 inside <thinking> and 寒霜谷 in visible AI prose
+    mocks.chat[2].mes =
+      '<thinking>パートだった！(AM0001、CL0001、叶青羽、白鹤楼)</thinking>\n正文里提到了 AM0002 和 寒霜谷。';
+
+    const epoch = await refreshTableSnapshotEpoch_ACU({ anchorPromptStartIndex: 2 });
+
+    // 1. 纪要表 (default user_only): neither <thinking> AM0001 nor AI prose AM0002 should seed
+    expect(epoch.includedRowKeys).not.toContain('sheet_chronicle::id::k1');
+    expect(epoch.includedRowKeys).not.toContain('sheet_chronicle::id::k2');
+    expect(epoch.recallableRowKeys).toContain('sheet_chronicle::id::k1');
+    expect(epoch.recallableRowKeys).toContain('sheet_chronicle::id::k2');
+
+    // 2. 分支线索表 (code_index -> default user_only): <thinking> CL0001 must NOT seed
+    expect(epoch.includedRowKeys).not.toContain('sheet_custom_codes::id::x1');
+    expect(epoch.recallableRowKeys).toContain('sheet_custom_codes::id::x1');
+
+    // 3. 重要角色表 (default raw): <thinking> 叶青羽 SHOULD still seed
+    expect(epoch.includedRowKeys).toContain('sheet_chars::id::c3');
+
+    // 4. 地点档案表 (filtered): <thinking> 白鹤楼 is excluded by plot preset rules, while prose 寒霜谷 seeds
+    expect(epoch.includedRowKeys).not.toContain('sheet_filtered_lore::id::l1');
+    expect(epoch.recallableRowKeys).toContain('sheet_filtered_lore::id::l1');
+    expect(epoch.includedRowKeys).toContain('sheet_filtered_lore::id::l2');
+
+    // Incremental recall turn: previous AI reply has <thinking> mentioning AM0001, CL0001, 白鹤楼; user sends plain message.
+    mocks.chat.push({ is_user: true, is_system: false, mes: '继续走吧。', send_date: 't3' });
+    const resFromPrevAi = await collectIncrementalRecallBeforeGeneration_ACU({ type: 'normal' });
+    // None of AM0001 (user_only), CL0001 (user_only), 白鹤楼 (filtered) should be recalled from prev AI <thinking>!
+    expect(resFromPrevAi.applied).toBe(false);
+    expect(resFromPrevAi.addedRowCount).toBe(0);
+
+    // Next turn: plot directive inside <rp_plan> (which IS in plot excludeRules!) explicitly requests AM0001 and 白鹤楼.
+    // User input / plot directive must NEVER be stripped by AI excludeRules!
+    mocks.chat.push({ is_user: false, is_system: false, mes: '<thinking>再提一次 AM0002</thinking>\n平静地走过街道。', send_date: 't4' });
+    const plotDirectiveUserMsg = '<rp_plan>\n<recall>AM0001</recall>\n前往白鹤楼\n</rp_plan>\n我们去看看吧。';
+    mocks.chat.push({ is_user: true, is_system: false, mes: plotDirectiveUserMsg, send_date: 't5' });
+
+    const resFromPlot = await collectIncrementalRecallBeforeGeneration_ACU({
+      type: 'normal',
+      userInput: plotDirectiveUserMsg,
+    });
+    expect(resFromPlot.applied).toBe(true);
+    expect(resFromPlot.addedRowCount).toBe(2); // AM0001 (user_only) + 白鹤楼 (filtered); NOT AM0002 from prev AI <thinking>
+    const floor5 = mocks.chatMetadata[TABLE_SNAPSHOT_METADATA_FIELD_ACU]?.byIsolation?.default?.floorRecalls?.['5'];
+    expect(floor5?.rowKeys).toEqual(['sheet_chronicle::id::k1', 'sheet_filtered_lore::id::l1']);
   });
 });

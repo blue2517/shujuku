@@ -60,6 +60,7 @@ vi.mock('../../../src/service/runtime/state-manager', () => ({
   get currentJsonTableData_ACU() {
     return mocks.tableData;
   },
+  settings_ACU: { plotSettings: {} },
   getCurrentIsolationKey_ACU: () => '',
   isQuietLikeGeneration_ACU: (type: any, params: any) =>
     type === 'quiet' || (typeof params?.quiet_prompt === 'string' && params.quiet_prompt.trim().length > 0),

@@ -9,6 +9,7 @@ import {
     normalizeLorebookPosition_ACU,
     splitLorebookPosition_ACU,
 } from '../../shared/lorebook-position-utils';
+import type { KeywordScanScope_ACU } from '../../shared/models/table-data';
 
 export {
     composeLorebookPosition_ACU,
@@ -16,6 +17,54 @@ export {
     normalizeLorebookPosition_ACU,
     splitLorebookPosition_ACU,
 };
+
+export const KEYWORD_SCAN_SCOPE_OPTIONS_ACU: ReadonlyArray<{ value: KeywordScanScope_ACU; label: string }> = [
+    { value: 'user_only', label: '仅用户输入 / 推进指令' },
+    { value: 'filtered', label: '过滤后文本（复用剧情推进标签筛选）' },
+    { value: 'raw', label: '原始全文（含思考与标签）' },
+];
+
+const CODING_KEYWORD_COLUMNS_ACU = new Set([
+    '编码索引',
+    '索引编码',
+    '剧情编码',
+    '编码',
+    'code_index',
+    'index_code',
+]);
+
+export function isCodingIndexTable_ACU(tableName = '', exportConfig?: any): boolean {
+    const trimmedName = String(tableName || '').trim();
+    if (trimmedName === '总结表' || trimmedName === '总体大纲' || trimmedName === '纪要表') {
+        return true;
+    }
+    const keywordsSpec = typeof exportConfig?.keywords === 'string' ? exportConfig.keywords : '';
+    if (keywordsSpec) {
+        const tokens = keywordsSpec.split(/[,，]/);
+        for (const token of tokens) {
+            const normalized = String(token || '').trim().toLowerCase();
+            if (normalized && CODING_KEYWORD_COLUMNS_ACU.has(normalized)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+export function getDefaultKeywordScanScopeForTable_ACU(tableName = '', exportConfig?: any): KeywordScanScope_ACU {
+    return isCodingIndexTable_ACU(tableName, exportConfig) ? 'user_only' : 'raw';
+}
+
+export function normalizeKeywordScanScope_ACU(
+    rawScope: any,
+    tableName = '',
+    exportConfig?: any,
+): KeywordScanScope_ACU {
+    if (rawScope === 'user_only' || rawScope === 'filtered' || rawScope === 'raw') {
+        return rawScope;
+    }
+    return getDefaultKeywordScanScopeForTable_ACU(tableName, exportConfig);
+}
 
 export const DEFAULT_ENTRY_PLACEMENT_ACU = Object.freeze({ position: 'at_depth_as_system', depth: 2, order: 10000 });
 export const DEFAULT_EXTRA_INDEX_PLACEMENT_ACU = Object.freeze({ position: 'at_depth_as_system', depth: 2, order: 10010 });
@@ -96,6 +145,7 @@ export function buildDefaultExportConfig_ACU(tableName = '') {
         entryName: tableName || '',
         entryType: 'constant',
         keywords: '',
+        keywordScanScope: getDefaultKeywordScanScopeForTable_ACU(tableName),
         preventRecursion: true,
         injectionTemplate: '',
         extraIndexEnabled: false,
@@ -158,6 +208,7 @@ export function ensureExportConfigDefaults_ACU(exportConfig: any, tableName = ''
     merged.extraIndexPlacement = normalizePlacementConfig_ACU(raw.extraIndexPlacement, base.extraIndexPlacement);
     merged.fixedEntryPlacement = normalizePlacementConfig_ACU(raw.fixedEntryPlacement, base.fixedEntryPlacement);
     merged.fixedIndexPlacement = normalizePlacementConfig_ACU(raw.fixedIndexPlacement, base.fixedIndexPlacement);
+    merged.keywordScanScope = normalizeKeywordScanScope_ACU(raw.keywordScanScope, tableName, raw);
     return merged;
 }
 

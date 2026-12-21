@@ -13,11 +13,13 @@ import {
     ensureGlobalInjectionConfigDefaults_ACU,
     getFixedPlacementDefaultsForTable_ACU,
     isAtDepthLorebookPosition_ACU,
+    normalizeKeywordScanScope_ACU,
     normalizePlacementConfig_ACU,
 } from '../worldbook/injection-engine-config';
 import { splitKeywordsByComma_ACU } from '../worldbook/injection-engine-entries';
 import { getSheetColumnProjection_ACU } from '../../shared/ddl-utils';
 import { SillyTavern_API_ACU } from '../../shared/host-api';
+import type { KeywordScanScope_ACU } from '../../shared/models/table-data';
 import { normalizeSummaryVectorIsolationKey_ACU } from '../../shared/summary-vector-index-scope';
 import { logDebug_ACU, logWarn_ACU, parseTableTemplateJson_ACU } from '../../shared/utils';
 import { getWorldbookBodyColumns_ACU } from '../../shared/worldbook-columns';
@@ -26,11 +28,13 @@ import {
     getExternalWorldbookFloorRecallsForPrompt_ACU,
     isExternalWorldbookCacheActive_ACU,
 } from './external-worldbook-cache';
+import { applyPlotPresetContextTagFilters_ACU } from './helpers-context-tags';
 import {
     currentChatFileIdentifier_ACU,
     currentJsonTableData_ACU,
     getCurrentIsolationKey_ACU,
     isQuietLikeGeneration_ACU,
+    settings_ACU,
 } from './state-manager';
 
 export const TABLE_SNAPSHOT_METADATA_FIELD_ACU = 'TavernDB_ACU_TableSnapshotCacheState';
@@ -651,30 +655,50 @@ export interface BuildTableEpochSnapshotSeedOptions_ACU {
     extraScanText?: string;
     vectorIndexCodes?: Iterable<string>;
     vectorRowKeys?: Iterable<string>;
+    plotSettings?: Record<string, any> | null;
 }
 
-function buildActiveWindowCompletedScanText_ACU(
+function buildActiveWindowCompletedScanTexts_ACU(
     chat: any[],
     anchorPromptStartIndex: number,
     completedEndIndex?: number,
-): string {
-    if (!Array.isArray(chat) || chat.length === 0) return '';
+    plotSettings?: Record<string, any> | null,
+): Record<KeywordScanScope_ACU, string> {
+    if (!Array.isArray(chat) || chat.length === 0) {
+        return { raw: '', filtered: '', user_only: '' };
+    }
     const start = Math.max(0, Math.floor(anchorPromptStartIndex));
     const defaultEnd = chat[chat.length - 1]?.is_user === true ? chat.length - 2 : chat.length - 1;
     const end = completedEndIndex !== undefined
         ? Math.min(chat.length - 1, Math.floor(completedEndIndex))
         : defaultEnd;
-    if (end < start) return '';
-    const parts: string[] = [];
+    if (end < start) {
+        return { raw: '', filtered: '', user_only: '' };
+    }
+    const rawParts: string[] = [];
+    const filteredParts: string[] = [];
+    const userOnlyParts: string[] = [];
     for (let i = start; i <= end; i += 1) {
         const msg = chat[i];
         if (!msg || msg.is_system === true || msg._qrf_from_planning || msg?.extra?.type === 'narrator') {
             continue;
         }
         const mes = String(msg.mes || '').trim();
-        if (mes) parts.push(mes);
+        if (!mes) continue;
+        rawParts.push(mes);
+        if (msg.is_user === true) {
+            filteredParts.push(mes);
+            userOnlyParts.push(mes);
+        } else {
+            const cleaned = applyPlotPresetContextTagFilters_ACU(mes, plotSettings).trim();
+            if (cleaned) filteredParts.push(cleaned);
+        }
     }
-    return parts.join('\n').toLowerCase();
+    return {
+        raw: rawParts.join('\n').toLowerCase(),
+        filtered: filteredParts.join('\n').toLowerCase(),
+        user_only: userOnlyParts.join('\n').toLowerCase(),
+    };
 }
 
 export function buildTableEpochSnapshot_ACU(
@@ -688,13 +712,21 @@ export function buildTableEpochSnapshot_ACU(
         return { snapshotText: '', includedRowKeys: [], recallableRowKeys: [] };
     }
 
-    const baseWindowScanLower = buildActiveWindowCompletedScanText_ACU(
+    const effectivePlotSettings = seedOptions?.plotSettings !== undefined
+        ? seedOptions.plotSettings
+        : settings_ACU?.plotSettings;
+    const baseWindowScans = buildActiveWindowCompletedScanTexts_ACU(
         chat,
         anchorPromptStartIndex,
         seedOptions?.completedEndIndex,
+        effectivePlotSettings,
     );
     const extraScanLower = String(seedOptions?.extraScanText || '').trim().toLowerCase();
-    const activeWindowScanLower = [baseWindowScanLower, extraScanLower].filter(Boolean).join('\n');
+    const activeWindowScanByScope: Record<KeywordScanScope_ACU, string> = {
+        raw: [baseWindowScans.raw, extraScanLower].filter(Boolean).join('\n'),
+        filtered: [baseWindowScans.filtered, extraScanLower].filter(Boolean).join('\n'),
+        user_only: [baseWindowScans.user_only, extraScanLower].filter(Boolean).join('\n'),
+    };
     const vectorIndexCodes = new Set(
         Array.from(seedOptions?.vectorIndexCodes || []).map((c) => String(c || '').trim()).filter(Boolean),
     );
@@ -719,6 +751,8 @@ export function buildTableEpochSnapshot_ACU(
             : '';
         const filterCol = filterColName ? visibleColumns.find((c) => c.header === filterColName) : undefined;
         const isSummaryOrChronicle = plan.tableName === '纪要表' || plan.tableName === '总结表';
+        const scanScope = normalizeKeywordScanScope_ACU(config.keywordScanScope, plan.tableName, config);
+        const activeWindowScanLower = activeWindowScanByScope[scanScope];
 
         const seededRows: ParsedSplitRow_ACU[] = [];
         for (const r of parsedRows) {
@@ -1157,12 +1191,22 @@ export async function collectIncrementalRecallBeforeGeneration_ACU(options?: {
         }
     }
 
-    // 构造本轮扫描文本：本轮用户输入 + 紧邻上一条未出窗的 AI 回复（避免漏掉上一轮结尾刚出现的新名字）
+    // 构造本轮扫描文本：按表配置的 keywordScanScope 选择扫描范围
+    // - raw: 本轮用户输入 + 上一条 AI 原始回复（含思考与标签）
+    // - filtered: 本轮用户输入（原样保留推进指令）+ 经剧情推进标签筛选过滤后的上一条 AI 正文
+    // - user_only: 仅本轮用户输入 / 推进指令（不扫 AI 回复）
     const prevIdx = targetFloorIndex - 1;
     const prevAiText = (prevIdx >= currentAnchor && prevIdx < chat.length && chat[prevIdx] && !chat[prevIdx].is_user && chat[prevIdx].is_system !== true)
         ? String(chat[prevIdx].mes || '')
         : '';
-    const turnScanLower = [userInputText, prevAiText].filter((s) => s.trim()).join('\n').toLowerCase();
+    const filteredPrevAiText = prevAiText
+        ? applyPlotPresetContextTagFilters_ACU(prevAiText, settings_ACU?.plotSettings)
+        : '';
+    const turnScanByScope: Record<KeywordScanScope_ACU, string> = {
+        raw: [userInputText, prevAiText].filter((s) => s.trim()).join('\n').toLowerCase(),
+        filtered: [userInputText, filteredPrevAiText].filter((s) => s.trim()).join('\n').toLowerCase(),
+        user_only: userInputText.trim().toLowerCase(),
+    };
 
     const vectorRecallSnapshot = isRegenerate ? null : getLatestSummaryVectorRecallSnapshot_ACU(chatKey, isolationKey);
     const vectorIndexCodes = new Set((vectorRecallSnapshot?.indexCodes || []).map((c) => c.trim()).filter(Boolean));
@@ -1187,6 +1231,8 @@ export async function collectIncrementalRecallBeforeGeneration_ACU(options?: {
             if (mainHeaders.length === 0) continue;
 
             const isSummaryOrChronicle = plan.tableName === '纪要表' || plan.tableName === '总结表';
+            const scanScope = normalizeKeywordScanScope_ACU(plan.config.keywordScanScope, plan.tableName, plan.config);
+            const turnScanLower = turnScanByScope[scanScope];
             const newlyRecalled: ParsedSplitRow_ACU[] = [];
 
             for (const r of plan.parsedRows) {
