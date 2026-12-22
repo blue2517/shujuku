@@ -622,3 +622,80 @@ describe('useManualUpdate purge 后执行边界守卫', () => {
     expect(toast.items.some(item => item.kind === 'warning' && item.text.includes('确认期间发生变化'))).toBe(true);
     __resetToastStoreForTests();
   });
+
+describe('useManualUpdate M~N 区间重填与追平控制', () => {
+  it('指定早于聊天末尾的 M~N 区间时，确认文案明示方案 A 清理范围并将 floorRange/batchSize 传给 orchestrator', async () => {
+    const { useManualUpdate, dialog, orchestrateManualUpdate_ACU, __resetToastStoreForTests } = await importManualUpdate();
+    // 扩展当前 chat 到 5 层 AI 回复
+    const chatMod = await import('../../../src/service/chat/chat-service');
+    vi.mocked(chatMod.getChatArray_ACU).mockReturnValue([
+      { is_user: false, mes: 'AI 1' },
+      { is_user: false, mes: 'AI 2' },
+      { is_user: false, mes: 'AI 3' },
+      { is_user: false, mes: 'AI 4' },
+      { is_user: false, mes: 'AI 5' },
+    ] as any);
+    orchestrateManualUpdate_ACU.mockResolvedValue({ success: true });
+
+    const manual = useManualUpdate();
+    manual.refresh();
+    manual.setManualStartFloor(2);
+    manual.setManualEndFloor(3);
+    manual.setManualBatchSize(2);
+
+    expect(manual.manualRefillRangeLabel.value).toBe('AI 第 2~3 层');
+    expect(manual.manualRefillClearNote.value).toContain('AI 第 2~5 层');
+    expect(manual.manualRefillClearNote.value).toContain('AI 第 4~5 层');
+
+    const pending = manual.runManualUpdate();
+    await waitForCondition(() => dialog.active?.title === '执行手动填表', '确认弹窗出现');
+    expect(dialog.active?.message).toContain('本次重填范围：AI 第 2~3 层');
+    expect(dialog.active?.message).toContain('本次清理范围（方案 A）：AI 第 2~5 层');
+    dialog.submitActive();
+    await pending;
+
+    expect(orchestrateManualUpdate_ACU).toHaveBeenCalledWith(
+      ['sheet_0'],
+      expect.any(Function),
+      expect.any(Function),
+      expect.objectContaining({
+        clearBeforeUpdate: true,
+        floorRange: { startAiFloor: 2, endAiFloor: 3 },
+        batchSize: 2,
+      }),
+    );
+    __resetToastStoreForTests();
+  });
+
+  it('一键追平将批大小、仅补满整批、最多补填批数传给规划与编排；不足整批留空时给出明确提示', async () => {
+    const { useManualUpdate, toast, prepareManualCatchUpPlan_ACU, orchestrateManualCatchUp_ACU, __resetToastStoreForTests } = await importManualUpdate();
+    prepareManualCatchUpPlan_ACU.mockResolvedValue({
+      success: true,
+      plan: {
+        targetAiFloor: 5,
+        targetMessageIndex: 4,
+        planSignature: 'tail-only',
+        waves: [],
+        skippedTailFloors: 1,
+        latestAvailableAiFloor: 5,
+      },
+    });
+    const manual = useManualUpdate();
+    manual.setManualBatchSize(2);
+    manual.setCatchUpFullBatchesOnly(true);
+    manual.setCatchUpMaxBatches(1);
+
+    await manual.runManualCatchUp();
+
+    expect(prepareManualCatchUpPlan_ACU).toHaveBeenCalledWith(['sheet_0'], {
+      batchSize: 2,
+      fullBatchesOnly: true,
+      maxBatches: 1,
+    });
+    expect(orchestrateManualCatchUp_ACU).not.toHaveBeenCalled();
+    expect(toast.items.at(-1)?.kind).toBe('info');
+    expect(toast.items.at(-1)?.text).toContain('仅剩 1 层未填');
+    expect(toast.items.at(-1)?.text).toContain('仅补满整批');
+    __resetToastStoreForTests();
+  });
+});

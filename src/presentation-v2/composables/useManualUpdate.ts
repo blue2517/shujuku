@@ -15,7 +15,7 @@ import {
   hasRuntimeTableData_ACU,
 } from '../../service/settings/settings-readers';
 import { getSortedSheetKeys_ACU } from '../../service/template/chat-scope';
-import { collectV2CheckpointFloorsFromChat_ACU } from '../../service/table/table-history';
+import * as tableHistory_ACU from '../../service/table/table-history';
 import {
   executeCardUpdateCore_ACU,
   orchestrateManualCatchUp_ACU,
@@ -24,6 +24,7 @@ import {
   processUpdatesBatch_ACU,
   type BatchUpdateProgressContext,
   type CardUpdateProgressEvent,
+  type ManualCatchUpPrepareOptions_ACU,
 } from '../../service/table/update-orchestrator';
 import { refreshMergedDataAndNotify_ACU } from '../../service/worldbook/pipeline';
 import { topLevelWindow_ACU } from '../../shared/env';
@@ -34,8 +35,11 @@ type MessageKind = 'info' | 'success' | 'warning' | 'error';
 
 export interface ManualUpdateState {
   selectedManualTableKeys: Ref<string[]>;
-  manualContextDepth: Ref<number>;
+  manualStartFloor: Ref<number>;
+  manualEndFloor: Ref<number>;
   manualBatchSize: Ref<number>;
+  catchUpFullBatchesOnly: Ref<boolean>;
+  catchUpMaxBatches: Ref<number>;
   manualExtraHint: Ref<string>;
   manualUpdateBusy: Ref<boolean>;
   catchUpBusy: Ref<boolean>;
@@ -43,14 +47,20 @@ export interface ManualUpdateState {
   sheetNames: ComputedRef<Record<string, string>>;
   /** runtime 是否已持有真实表格数据；false（如 purge 后）时展示层仅展示模板，选择器应禁用 */
   runtimeReady: ComputedRef<boolean>;
+  totalEffectiveAiFloors: ComputedRef<number>;
+  selectedFrontierLabel: ComputedRef<string>;
   selectedSheetSummary: ComputedRef<string>;
   checkpointFloorsLabel: ComputedRef<string>;
   manualRefillRangeLabel: ComputedRef<string>;
+  manualRefillClearNote: ComputedRef<string>;
   checkpointRiskMessage: ComputedRef<string>;
   vectorIndexWarning: ComputedRef<boolean>;
   refresh: () => void;
-  setManualContextDepth: (value: number | string) => void;
+  setManualStartFloor: (value: number | string) => void;
+  setManualEndFloor: (value: number | string) => void;
   setManualBatchSize: (value: number | string) => void;
+  setCatchUpFullBatchesOnly: (value: boolean) => void;
+  setCatchUpMaxBatches: (value: number | string) => void;
   setManualSelectedKeys: (keys: string[]) => void;
   selectAllManualTables: () => void;
   selectNoManualTables: () => void;
@@ -127,13 +137,6 @@ function normalizePositiveInteger(value: unknown, fallback: number): number {
   return Math.floor(n);
 }
 
-function resolveManualContextDepth(): number {
-  const fallback = normalizeNonNegativeInteger(settings_ACU.autoUpdateThreshold, 3);
-  return settings_ACU.manualUpdateContextDepth == null
-    ? fallback
-    : normalizeNonNegativeInteger(settings_ACU.manualUpdateContextDepth, fallback);
-}
-
 function resolveManualBatchSize(): number {
   const fallback = 3;
   return settings_ACU.manualUpdateBatchSize == null
@@ -141,59 +144,125 @@ function resolveManualBatchSize(): number {
     : normalizePositiveInteger(settings_ACU.manualUpdateBatchSize, fallback);
 }
 
-function applyManualSettingsForOrchestrator(): () => void {
-  const previousAutoUpdateThreshold = settings_ACU.autoUpdateThreshold;
-  const previousUpdateBatchSize = settings_ACU.updateBatchSize;
+function resolveCatchUpFullBatchesOnly(): boolean {
+  return settings_ACU.manualCatchUpFullBatchesOnly !== false;
+}
 
-  // orchestrateManualUpdate_ACU still reads the legacy automatic settings.
-  // Keep the temporary bridge local to this UI action so the independent
-  // manual fields do not persist back into automatic update configuration.
-  settings_ACU.autoUpdateThreshold = manualDepthForOrchestrator_ACU(
-    settings_ACU.manualUpdateContextDepth,
-    previousAutoUpdateThreshold,
-  );
+function resolveCatchUpMaxBatches(): number {
+  return normalizeNonNegativeInteger(settings_ACU.manualCatchUpMaxBatches, 0);
+}
+
+function applyManualBatchSizeForOrchestrator(): () => void {
+  const previousUpdateBatchSize = settings_ACU.updateBatchSize;
   settings_ACU.updateBatchSize = normalizePositiveInteger(
     settings_ACU.manualUpdateBatchSize,
     normalizePositiveInteger(previousUpdateBatchSize, 3),
   );
-
   return () => {
-    settings_ACU.autoUpdateThreshold = previousAutoUpdateThreshold;
     settings_ACU.updateBatchSize = previousUpdateBatchSize;
   };
 }
 
-function manualDepthForOrchestrator_ACU(
-  manualDepth: unknown,
-  fallbackDepth: unknown,
-): number {
-  const fallback = normalizeNonNegativeInteger(fallbackDepth, 3);
-  return manualDepth == null
-    ? fallback
-    : normalizeNonNegativeInteger(manualDepth, fallback);
+interface AiFloorItem {
+  index: number;
+  aiFloor: number;
+}
+
+function collectChatAiFloorItems(): { allAiItems: AiFloorItem[]; effectiveAiItems: AiFloorItem[] } {
+  const chat = getChatArray_ACU();
+  if (!Array.isArray(chat) || chat.length === 0) {
+    return { allAiItems: [], effectiveAiItems: [] };
+  }
+  const allAiItems = chat
+    .map((msg: any, index: number) => (msg && !msg.is_user ? { index, aiFloor: 0 } : null))
+    .filter((item): item is AiFloorItem => item !== null);
+  allAiItems.forEach((item, idx) => { item.aiFloor = idx + 1; });
+  const skip = normalizeNonNegativeInteger(settings_ACU.skipUpdateFloors, 0);
+  const effectiveAiItems = skip > 0 ? allAiItems.slice(0, -skip) : allAiItems.slice();
+  return { allAiItems, effectiveAiItems };
+}
+
+function collectSelectedTableFrontiers(selectedKeys: string[]): number[] {
+  if (!selectedKeys.length) return [];
+  const chat = getChatArray_ACU();
+  if (!Array.isArray(chat) || chat.length === 0) return [];
+  const isolationKey = getCurrentIsolationKey_ACU();
+  const displayData = getCurrentTableDisplayData_ACU() || {};
+  const isSummaryName = (name: string) => {
+    const trimmed = name.trim();
+    return trimmed === '总结表' || trimmed === '总体大纲' || trimmed === '纪要表';
+  };
+  try {
+    if (typeof tableHistory_ACU.resolveTableHistoryStatesFromChat_ACU === 'function') {
+      const states = tableHistory_ACU.resolveTableHistoryStatesFromChat_ACU(
+        chat,
+        selectedKeys.map(sheetKey => ({
+          sheetKey,
+          isSummaryTable: isSummaryName(String(displayData?.[sheetKey]?.name || '')),
+          isolationKey,
+          settings: settings_ACU,
+        })),
+      );
+      return selectedKeys.map(key => states.get(key)?.lastTrackedUpdateAiFloor || 0);
+    }
+    if (typeof tableHistory_ACU.resolveTableHistoryStateFromChat_ACU === 'function') {
+      return selectedKeys.map(sheetKey => {
+        const state = tableHistory_ACU.resolveTableHistoryStateFromChat_ACU(chat, {
+          sheetKey,
+          isSummaryTable: isSummaryName(String(displayData?.[sheetKey]?.name || '')),
+          isolationKey,
+          settings: settings_ACU,
+        });
+        return state?.lastTrackedUpdateAiFloor || 0;
+      });
+    }
+  } catch {
+    return [];
+  }
+  return [];
+}
+
+function computeDefaultManualFloorRange(batchSize: number, selectedKeys: string[]): { start: number; end: number } {
+  const { effectiveAiItems } = collectChatAiFloorItems();
+  const maxFloor = effectiveAiItems.length;
+  if (maxFloor === 0) return { start: 1, end: 1 };
+  const frontiers = collectSelectedTableFrontiers(selectedKeys)
+    .filter(floor => floor > 0 && floor <= maxFloor);
+  const defaultEnd = frontiers.length > 0 ? Math.max(...frontiers) : maxFloor;
+  const step = normalizePositiveInteger(batchSize, 1);
+  const defaultStart = Math.max(1, defaultEnd - step + 1);
+  return { start: defaultStart, end: defaultEnd };
 }
 
 interface ManualRefillRangeSummary {
   indices: number[];
+  clearIndices: number[];
   startAiFloor: number;
   endAiFloor: number;
+  clearEndAiFloor: number;
+  clearsTrailingFloors: boolean;
 }
 
-function resolveManualRefillRangeSummary_ACU(manualDepth: number): ManualRefillRangeSummary | null {
-  const chat = getChatArray_ACU();
-  if (!Array.isArray(chat) || chat.length === 0) return null;
-  const aiItems = chat
-    .map((msg: any, index: number) => (msg && !msg.is_user ? { index, aiFloor: 0 } : null))
-    .filter((item): item is { index: number; aiFloor: number } => item !== null);
-  aiItems.forEach((item, idx) => { item.aiFloor = idx + 1; });
-  const skip = normalizeNonNegativeInteger(settings_ACU.skipUpdateFloors, 0);
-  const effectiveAiItems = skip > 0 ? aiItems.slice(0, -skip) : aiItems.slice();
-  const contextItems = manualDepth > 0 ? effectiveAiItems.slice(-manualDepth) : effectiveAiItems;
+function resolveManualRefillRangeSummary_ACU(
+  startFloorInput: number,
+  endFloorInput: number,
+): ManualRefillRangeSummary | null {
+  const { allAiItems, effectiveAiItems } = collectChatAiFloorItems();
+  if (!effectiveAiItems.length) return null;
+  const maxFloor = effectiveAiItems.length;
+  const startAiFloor = Math.min(Math.max(1, normalizePositiveInteger(startFloorInput, 1)), maxFloor);
+  const endAiFloor = Math.min(Math.max(startAiFloor, normalizePositiveInteger(endFloorInput, maxFloor)), maxFloor);
+  const contextItems = effectiveAiItems.slice(startAiFloor - 1, endAiFloor);
   if (!contextItems.length) return null;
+  const clearItems = allAiItems.slice(startAiFloor - 1);
+  const clearEndAiFloor = allAiItems.length;
   return {
     indices: contextItems.map(item => item.index),
-    startAiFloor: contextItems[0].aiFloor,
-    endAiFloor: contextItems[contextItems.length - 1].aiFloor,
+    clearIndices: clearItems.map(item => item.index),
+    startAiFloor,
+    endAiFloor,
+    clearEndAiFloor,
+    clearsTrailingFloors: endAiFloor < clearEndAiFloor,
   };
 }
 
@@ -233,12 +302,18 @@ export function useManualUpdate(): ManualUpdateState {
   const dialogStore = useDialogStore();
   const toast = useToastStore();
   const selectedManualTableKeys = ref<string[]>(resolveManualSelection(runtimeExecutionSheetKeys()));
-  const manualContextDepth = ref(resolveManualContextDepth());
   const manualBatchSize = ref(resolveManualBatchSize());
+  const catchUpFullBatchesOnly = ref(resolveCatchUpFullBatchesOnly());
+  const catchUpMaxBatches = ref(resolveCatchUpMaxBatches());
+  const initialDefaultRange = computeDefaultManualFloorRange(manualBatchSize.value, selectedManualTableKeys.value);
+  const manualStartFloor = ref(initialDefaultRange.start);
+  const manualEndFloor = ref(initialDefaultRange.end);
   const manualExtraHint = ref('');
   const manualUpdateBusy = ref(false);
   const catchUpBusy = ref(false);
   const refreshTick = ref(0);
+  let rangeCustomized = false;
+  let lastChatRef: unknown = getChatArray_ACU();
   let progressToastId: string | null = null;
   let abortRequested = false;
   let catchUpAbortController: AbortController | null = null;
@@ -344,10 +419,35 @@ export function useManualUpdate(): ManualUpdateState {
   const checkpointFloors = computed(() => {
     void refreshTick.value;
     try {
-      return collectV2CheckpointFloorsFromChat_ACU(getChatArray_ACU(), getCurrentIsolationKey_ACU());
+      return typeof tableHistory_ACU.collectV2CheckpointFloorsFromChat_ACU === 'function'
+        ? tableHistory_ACU.collectV2CheckpointFloorsFromChat_ACU(getChatArray_ACU(), getCurrentIsolationKey_ACU())
+        : [];
     } catch {
       return [];
     }
+  });
+
+  const totalEffectiveAiFloors = computed<number>(() => {
+    void refreshTick.value;
+    try {
+      return collectChatAiFloorItems().effectiveAiItems.length;
+    } catch {
+      return 0;
+    }
+  });
+
+  const selectedFrontierLabel = computed<string>(() => {
+    void refreshTick.value;
+    const keys = selectedManualTableKeys.value;
+    if (!keys.length) return '未选择表格';
+    const frontiers = collectSelectedTableFrontiers(keys);
+    if (!frontiers.length) return '尚未填表';
+    const minFloor = Math.min(...frontiers);
+    const maxFloor = Math.max(...frontiers);
+    if (maxFloor <= 0) return '尚未填表';
+    if (minFloor === maxFloor) return `AI 第 ${maxFloor} 层`;
+    if (minFloor <= 0) return `AI 第 0~${maxFloor} 层（含未填表）`;
+    return `AI 第 ${minFloor}~${maxFloor} 层`;
   });
 
   function formatCheckpointReasonLabel(reason?: string): string {
@@ -379,7 +479,7 @@ export function useManualUpdate(): ManualUpdateState {
   const manualRefillRange = computed<ManualRefillRangeSummary | null>(() => {
     void refreshTick.value;
     try {
-      return resolveManualRefillRangeSummary_ACU(manualContextDepth.value);
+      return resolveManualRefillRangeSummary_ACU(manualStartFloor.value, manualEndFloor.value);
     } catch {
       return null;
     }
@@ -392,15 +492,28 @@ export function useManualUpdate(): ManualUpdateState {
       : '暂无可重填 AI 楼层';
   });
 
+  const manualRefillClearNote = computed<string>(() => {
+    const range = manualRefillRange.value;
+    if (!range || !range.clearsTrailingFloors) return '';
+    return `方案 A：将清理 ${formatAiFloorRange_ACU(range.startAiFloor, range.clearEndAiFloor)} 的选中表旧数据，重填至 AI 第 ${range.endAiFloor} 层后停止，${formatAiFloorRange_ACU(range.endAiFloor + 1, range.clearEndAiFloor)} 将留待后续追平。`;
+  });
+
   const checkpointRiskMessage = computed<string>(() => {
     const checkpoints = checkpointFloors.value;
     const range = manualRefillRange.value;
     if (checkpoints.length === 0 || !range) return '';
-    const checkpointIndexSet = new Set(range.indices);
-    const coveredCheckpoints = checkpoints.filter(item => checkpointIndexSet.has(item.messageIndex));
-    if (coveredCheckpoints.length !== checkpoints.length) return '';
-    const coveredFloors = coveredCheckpoints.map(item => `AI 第 ${item.aiFloor} 层`).join('、');
-    return `危险：当前聊天的所有 full checkpoint 都在本次重填范围内（${coveredFloors}）。系统首次执行时只会做边界检查；如果确认缺少重填起点前可回放 checkpoint，会在下一步要求你单独确认是否替换本次范围内选中表的基底。`;
+    const clearIndexSet = new Set(range.clearIndices);
+    const coveredCheckpoints = checkpoints.filter(item => clearIndexSet.has(item.messageIndex));
+    if (coveredCheckpoints.length === checkpoints.length) {
+      const coveredFloors = coveredCheckpoints.map(item => `AI 第 ${item.aiFloor} 层`).join('、');
+      const scopeWord = range.clearsTrailingFloors ? '清理' : '重填';
+      return `危险：当前聊天的所有 full checkpoint 都在本次${scopeWord}范围内（${coveredFloors}）。系统首次执行时只会做边界检查；如果确认缺少重填起点前可回放 checkpoint，会在下一步要求你单独确认是否替换本次范围内选中表的基底。`;
+    }
+    const latestCheckpoint = checkpoints[checkpoints.length - 1];
+    if (latestCheckpoint && range.endAiFloor < latestCheckpoint.aiFloor) {
+      return `警告：本次重填结束层（AI 第 ${range.endAiFloor} 层）早于最新 full checkpoint（AI 第 ${latestCheckpoint.aiFloor} 层），执行时会被回放根准入阻止；请将结束层调整至不早于 AI 第 ${latestCheckpoint.aiFloor} 层。`;
+    }
+    return '';
   });
 
   const vectorIndexWarning = computed<boolean>(() => {
@@ -412,18 +525,53 @@ export function useManualUpdate(): ManualUpdateState {
     }
   });
 
+  function syncFloorRangeAfterRefresh(forceDefault = false): void {
+    const currentChat = getChatArray_ACU();
+    const chatChanged = currentChat !== lastChatRef;
+    lastChatRef = currentChat;
+    const maxFloor = collectChatAiFloorItems().effectiveAiItems.length;
+    if (forceDefault || chatChanged || !rangeCustomized || maxFloor === 0) {
+      rangeCustomized = false;
+      const next = computeDefaultManualFloorRange(manualBatchSize.value, selectedManualTableKeys.value);
+      manualStartFloor.value = next.start;
+      manualEndFloor.value = next.end;
+      return;
+    }
+    const clampedStart = Math.min(Math.max(1, normalizePositiveInteger(manualStartFloor.value, 1)), maxFloor);
+    const clampedEnd = Math.min(Math.max(clampedStart, normalizePositiveInteger(manualEndFloor.value, maxFloor)), maxFloor);
+    manualStartFloor.value = clampedStart;
+    manualEndFloor.value = clampedEnd;
+  }
+
   function refresh(): void {
     selectedManualTableKeys.value = resolveManualSelection(runtimeExecutionSheetKeys());
-    manualContextDepth.value = resolveManualContextDepth();
     manualBatchSize.value = resolveManualBatchSize();
+    catchUpFullBatchesOnly.value = resolveCatchUpFullBatchesOnly();
+    catchUpMaxBatches.value = resolveCatchUpMaxBatches();
+    syncFloorRangeAfterRefresh(false);
     refreshTick.value++;
   }
 
-  function setManualContextDepth(value: number | string): void {
-    const normalized = normalizeNonNegativeInteger(value, manualContextDepth.value);
-    manualContextDepth.value = normalized;
-    settings_ACU.manualUpdateContextDepth = normalized;
-    saveSettings_ACU();
+  function setManualStartFloor(value: number | string): void {
+    const maxFloor = totalEffectiveAiFloors.value;
+    let normalized = normalizePositiveInteger(value, manualStartFloor.value);
+    if (maxFloor > 0 && normalized > maxFloor) normalized = maxFloor;
+    rangeCustomized = true;
+    manualStartFloor.value = normalized;
+    if (manualEndFloor.value < normalized) {
+      manualEndFloor.value = normalized;
+    }
+  }
+
+  function setManualEndFloor(value: number | string): void {
+    const maxFloor = totalEffectiveAiFloors.value;
+    let normalized = normalizePositiveInteger(value, manualEndFloor.value);
+    if (maxFloor > 0 && normalized > maxFloor) normalized = maxFloor;
+    rangeCustomized = true;
+    manualEndFloor.value = normalized;
+    if (manualStartFloor.value > normalized) {
+      manualStartFloor.value = normalized;
+    }
   }
 
   function setManualBatchSize(value: number | string): void {
@@ -431,12 +579,32 @@ export function useManualUpdate(): ManualUpdateState {
     manualBatchSize.value = normalized;
     settings_ACU.manualUpdateBatchSize = normalized;
     saveSettings_ACU();
+    if (!rangeCustomized) {
+      syncFloorRangeAfterRefresh(true);
+    }
+  }
+
+  function setCatchUpFullBatchesOnly(value: boolean): void {
+    const normalized = Boolean(value);
+    catchUpFullBatchesOnly.value = normalized;
+    settings_ACU.manualCatchUpFullBatchesOnly = normalized;
+    saveSettings_ACU();
+  }
+
+  function setCatchUpMaxBatches(value: number | string): void {
+    const normalized = normalizeNonNegativeInteger(value, catchUpMaxBatches.value);
+    catchUpMaxBatches.value = normalized;
+    settings_ACU.manualCatchUpMaxBatches = normalized;
+    saveSettings_ACU();
   }
 
   function setManualSelectedKeys(keys: string[]): void {
     const valid = new Set(runtimeExecutionSheetKeys());
     selectedManualTableKeys.value = keys.filter((key) => valid.has(key));
     saveManualSelection(selectedManualTableKeys.value);
+    if (!rangeCustomized) {
+      syncFloorRangeAfterRefresh(true);
+    }
     refreshTick.value++;
   }
 
@@ -468,11 +636,21 @@ export function useManualUpdate(): ManualUpdateState {
       return;
     }
 
+    const confirmedRange = manualRefillRange.value;
+    if (!confirmedRange) {
+      toast.warning('当前没有可重填的可用 AI 楼层。');
+      return;
+    }
+
     manualUpdateBusy.value = true;
     try {
+      const clearScopeLine = confirmedRange.clearsTrailingFloors
+        ? `\n本次清理范围（方案 A）：${formatAiFloorRange_ACU(confirmedRange.startAiFloor, confirmedRange.clearEndAiFloor)}（重填后停在 AI 第 ${confirmedRange.endAiFloor} 层，${formatAiFloorRange_ACU(confirmedRange.endAiFloor + 1, confirmedRange.clearEndAiFloor)} 将回到未填状态，可后续按需追平）`
+        : '';
+      const scopeWord = confirmedRange.clearsTrailingFloors ? '清理' : '重填';
       const confirmed = await dialogStore.confirm({
         title: '执行手动填表',
-        message: `即将执行手动填表。\n\n当前 full checkpoint：${checkpointFloorsLabel.value}\n本次重填范围：${manualRefillRangeLabel.value}\n选中表：${selectedSheetSummary.value}\n\n高风险操作：系统会先删除本次重填范围内选中表的 checkpoint 与 V2 增量日志，再以清理后的状态作为填表基底重新填写，最后写入新的单表 checkpoint。\n如果被删除的 checkpoint 是这些表唯一的数据基线，此前楼层的表格数据将无法恢复。\n\n范围外的 checkpoint、范围外聊天记录的表格数据和未选中的表不会被删除。执行失败或终止时会回滚到本次操作前的状态。`,
+        message: `即将执行手动填表。\n\n当前 full checkpoint：${checkpointFloorsLabel.value}\n本次重填范围：${formatAiFloorRange_ACU(confirmedRange.startAiFloor, confirmedRange.endAiFloor)}${clearScopeLine}\n每批合并层数：每 ${manualBatchSize.value} 层一次\n选中表：${selectedSheetSummary.value}\n\n高风险操作：系统会先删除本次${scopeWord}范围内选中表的 checkpoint 与 V2 增量日志，再以清理后的状态作为填表基底重新填写，最后在 AI 第 ${confirmedRange.endAiFloor} 层写入新的单表 checkpoint。\n如果被删除的 checkpoint 是这些表唯一的数据基线，此前楼层的表格数据将无法恢复。\n\n范围外的 checkpoint、范围外聊天记录的表格数据和未选中的表不会被删除。执行失败或终止时会回滚到本次操作前的状态。`,
         dangerMessage: checkpointRiskMessage.value || undefined,
         confirmLabel: '确认并继续',
         cancelLabel: '取消',
@@ -526,7 +704,7 @@ export function useManualUpdate(): ManualUpdateState {
           handleProgress,
         ));
 
-      const restoreAutoUpdateSettings = applyManualSettingsForOrchestrator();
+      const restoreAutoUpdateSettings = applyManualBatchSizeForOrchestrator();
       let result: Awaited<ReturnType<typeof orchestrateManualUpdate_ACU>>;
       try {
         result = await orchestrateManualUpdate_ACU(
@@ -538,10 +716,18 @@ export function useManualUpdate(): ManualUpdateState {
             onProgress: handleProgress,
             // 把确认前快照传给 service 层：orchestrator 在破坏性清理前会再次校验 runtime。
             executionSnapshot: { sheetKeys: snapshotRuntimeKeys },
+            floorRange: {
+              startAiFloor: confirmedRange.startAiFloor,
+              endAiFloor: confirmedRange.endAiFloor,
+            },
+            batchSize: manualBatchSize.value,
           },
         );
       } finally {
         restoreAutoUpdateSettings();
+      }
+      if (result.success) {
+        rangeCustomized = false;
       }
       finishToast(
         result.success ? (result.checkpointWarning ? 'warning' : 'success') : (abortRequested || result.error?.includes('终止') ? 'warning' : 'error'),
@@ -620,16 +806,26 @@ export function useManualUpdate(): ManualUpdateState {
       return;
     }
 
+    const planOptions: ManualCatchUpPrepareOptions_ACU = {
+      batchSize: manualBatchSize.value,
+      fullBatchesOnly: catchUpFullBatchesOnly.value,
+      maxBatches: catchUpMaxBatches.value,
+    };
+
     catchUpBusy.value = true;
     try {
-      const planningResult = await prepareManualCatchUpPlan_ACU(requestedTargetKeys);
+      const planningResult = await prepareManualCatchUpPlan_ACU(requestedTargetKeys, planOptions);
       if (!planningResult.success || !planningResult.plan) {
         finishToast('error', planningResult.error || '无法生成手动追平计划。');
         return;
       }
       const plan = planningResult.plan;
       if (!plan.waves.length) {
-        finishToast('info', '所选表已追平，无需调用 AI 或写入数据。');
+        if ((plan.skippedTailFloors || 0) > 0) {
+          finishToast('info', `所选表仅剩 ${plan.skippedTailFloors} 层未填（不足每批 ${manualBatchSize.value} 层），已按「仅补满整批」留空，待凑满整批后再补。`);
+        } else {
+          finishToast('info', '所选表已追平，无需调用 AI 或写入数据。');
+        }
         return;
       }
       const totalBuckets = plan.waves.reduce((count, wave) => count + wave.groups.reduce(
@@ -639,9 +835,17 @@ export function useManualUpdate(): ManualUpdateState {
       const waveSummary = plan.waves.map((wave, index) =>
         `Wave ${index + 1}：${formatAiFloorRange_ACU(wave.startAiFloor, wave.endAiFloor)}；${wave.sheetKeys.map(key => sheetNames.value[key] || key).join('、')}`
       ).join('\n');
+      const targetNotes: string[] = [];
+      if (plan.truncatedByMaxBatches && plan.latestAvailableAiFloor) {
+        targetNotes.push(`已按最多补填 ${catchUpMaxBatches.value} 批截断，聊天最新 AI 第 ${plan.latestAvailableAiFloor} 层`);
+      }
+      if ((plan.skippedTailFloors || 0) > 0) {
+        targetNotes.push(`末尾 ${plan.skippedTailFloors} 层不足整批已留空`);
+      }
+      const targetNoteText = targetNotes.length ? `（${targetNotes.join('；')}）` : '';
       const confirmed = await dialogStore.confirm({
         title: '追平所选表未填楼层',
-        message: `锁定目标：AI 第 ${plan.targetAiFloor} 层\n预计 ${plan.waves.length} 个 wave、${totalBuckets} 个 bucket。\n跳过最新楼层：${normalizeNonNegativeInteger(settings_ACU.skipUpdateFloors, 0)} 层。\n\n${waveSummary}\n\n本功能只补每张表已提交连续前沿之后的后缀缺口，不扫描或修复历史前沿之前的内部空洞。执行时会重新读取已提交事实并重新规划，避免重复处理确认期间已完成的 bucket。\n\n执行前会基于当前已提交事实重新预检存储锚点：若目标楼层早于正式 checkpoint，将自动建立临时锚点并在原边界原子汇合（已提交成果不会丢失，也不会留下第二正式根）；若预检无法证明安全，将在调用 AI 前阻止。`,
+        message: `锁定目标：AI 第 ${plan.targetAiFloor} 层${targetNoteText}\n追平参数：每 ${manualBatchSize.value} 层合并一次 · 仅补满整批：${catchUpFullBatchesOnly.value ? '开启' : '关闭'} · 最多补填批数：${catchUpMaxBatches.value > 0 ? `${catchUpMaxBatches.value} 批` : '不限'}\n预计 ${plan.waves.length} 个 wave、${totalBuckets} 个 bucket。\n跳过最新楼层：${normalizeNonNegativeInteger(settings_ACU.skipUpdateFloors, 0)} 层。\n\n${waveSummary}\n\n本功能只补每张表已提交连续前沿之后的后缀缺口，不扫描或修复历史前沿之前的内部空洞。执行时会重新读取已提交事实并重新规划，避免重复处理确认期间已完成的 bucket。\n\n执行前会基于当前已提交事实重新预检存储锚点：若目标楼层早于正式 checkpoint，将自动建立临时锚点并在原边界原子汇合（已提交成果不会丢失，也不会留下第二正式根）；若预检无法证明安全，将在调用 AI 前阻止。`,
         confirmLabel: '确认追平',
         cancelLabel: '取消',
       });
@@ -667,21 +871,26 @@ export function useManualUpdate(): ManualUpdateState {
           // 把确认前快照传给 service 层：orchestrator 内部会再次校验 runtime 一致性，
           // 使 TOCTOU 防护延伸到 UI 复检之后的异步窗口。
           executionSnapshot: { sheetKeys: snapshotRuntimeKeys },
+          planOptions,
         },
       );
       if (result.outcome === 'sync_pending') {
+        rangeCustomized = false;
         showCatchUpSyncPending();
       } else if (result.outcome === 'no_work') {
         finishToast('info', '所选表已追平，无需调用 AI 或写入数据。');
       } else if (result.outcome === 'progress_metadata_failed') {
+        rangeCustomized = false;
         finishToast('warning', `手动追平数据已提交，但完成状态记录失败：${result.error || '下次追平会重新记录状态。'}`);
       } else if (result.outcome === 'integrity_failed') {
         finishToast('error', `手动追平持久化完整性校验失败，已回载聊天中的已保存数据：${result.error || '请执行 V2 恢复诊断。'}`);
       } else if (result.outcome === 'blocked') {
         finishToast('error', result.error || '手动追平已在调用 AI 前阻止：V2 存储锚点无法安全修复。');
       } else if (result.outcome === 'stopped' || catchUpAbortController.signal.aborted) {
+        rangeCustomized = false;
         finishToast('warning', `手动追平已终止；已保留 ${result.committedBucketCount || 0} 个已提交 bucket。`);
       } else if (result.success) {
+        rangeCustomized = false;
         finishToast('success', `手动追平完成，共提交 ${result.committedBucketCount || 0} 个 bucket。`);
       } else {
         finishToast('error', result.error || '手动追平失败。');
@@ -697,22 +906,31 @@ export function useManualUpdate(): ManualUpdateState {
 
   return {
     selectedManualTableKeys,
-    manualContextDepth,
+    manualStartFloor,
+    manualEndFloor,
     manualBatchSize,
+    catchUpFullBatchesOnly,
+    catchUpMaxBatches,
     manualExtraHint,
     manualUpdateBusy,
     catchUpBusy,
     sheetKeys,
     sheetNames,
     runtimeReady,
+    totalEffectiveAiFloors,
+    selectedFrontierLabel,
     selectedSheetSummary,
     checkpointFloorsLabel,
     manualRefillRangeLabel,
+    manualRefillClearNote,
     checkpointRiskMessage,
     vectorIndexWarning,
     refresh,
-    setManualContextDepth,
+    setManualStartFloor,
+    setManualEndFloor,
     setManualBatchSize,
+    setCatchUpFullBatchesOnly,
+    setCatchUpMaxBatches,
     setManualSelectedKeys,
     selectAllManualTables,
     selectNoManualTables,

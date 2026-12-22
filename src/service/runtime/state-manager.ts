@@ -288,6 +288,8 @@ export let settings_ACU: any = {
     tableKeyOrder: [],
     manualSelectedTables: [],
     hasManualSelection: false,
+    manualCatchUpFullBatchesOnly: true,
+    manualCatchUpMaxBatches: 0,
     importSelectedTables: [],
     hasImportTableSelection: false,
     tableUpdateLocks: {},

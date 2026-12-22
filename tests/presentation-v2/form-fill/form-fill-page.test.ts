@@ -700,8 +700,11 @@ describe('FormFillPage · 手动填表面板', () => {
       .find(item => item.querySelector('.acu-panel__title')?.textContent?.includes('手动填表'))!;
     const text = panel.textContent || '';
     expect(text).not.toContain('填表 API 预设');
-    expect(text).toContain('手动处理最近 N 层');
+    expect(text).toContain('重填起始层 M');
+    expect(text).toContain('重填结束层 N');
     expect(text).toContain('每 N 层合并为一次填表');
+    expect(text).toContain('追平最多补填批数');
+    expect(text).toContain('一键追平仅补满整批');
     expect(text).toContain('本次填表附加要求');
     expect(text).toContain('当前 full checkpoint');
     expect(text).toContain('AI 第 1 层（初始基线）');
@@ -746,25 +749,30 @@ describe('FormFillPage · 手动填表面板', () => {
 
     const panel = Array.from(document.querySelectorAll<HTMLElement>('.acu-v2-form-fill-page__grid > .acu-panel'))
       .find(item => item.querySelector('.acu-panel__title')?.textContent?.includes('手动填表'))!;
-    const depthRow = Array.from(panel.querySelectorAll<HTMLElement>('.acu-form-row'))
-      .find(row => (row.textContent || '').includes('手动处理最近 N 层'))!;
     const batchRow = Array.from(panel.querySelectorAll<HTMLElement>('.acu-form-row'))
       .find(row => (row.textContent || '').includes('每 N 层合并为一次填表'))!;
-    const depthInput = depthRow.querySelector<HTMLInputElement>('input[type="number"]')!;
+    const maxBatchesRow = Array.from(panel.querySelectorAll<HTMLElement>('.acu-form-row'))
+      .find(row => (row.textContent || '').includes('追平最多补填批数'))!;
     const batchInput = batchRow.querySelector<HTMLInputElement>('input[type="number"]')!;
+    const maxBatchesInput = maxBatchesRow.querySelector<HTMLInputElement>('input[type="number"]')!;
+    const fullBatchToggle = panel.querySelector<HTMLButtonElement>('.acu-v2-form-fill-page__manual-toggle-row .acu-toggle')!;
 
-    expect(depthInput.value).toBe('3');
     expect(batchInput.value).toBe('3');
+    expect(maxBatchesInput.value).toBe('0');
+    expect(fullBatchToggle.getAttribute('aria-checked')).toBe('true');
 
-    depthInput.value = '100';
-    depthInput.dispatchEvent(new Event('change', { bubbles: true }));
-    await Promise.resolve();
     batchInput.value = '2';
     batchInput.dispatchEvent(new Event('change', { bubbles: true }));
     await Promise.resolve();
+    maxBatchesInput.value = '1';
+    maxBatchesInput.dispatchEvent(new Event('change', { bubbles: true }));
+    await Promise.resolve();
+    fullBatchToggle.click();
+    await Promise.resolve();
 
-    expect(settings.manualUpdateContextDepth).toBe(100);
     expect(settings.manualUpdateBatchSize).toBe(2);
+    expect(settings.manualCatchUpMaxBatches).toBe(1);
+    expect(settings.manualCatchUpFullBatchesOnly).toBe(false);
     expect(settings.autoUpdateThreshold).toBe(3);
     expect(settings.updateBatchSize).toBe(2);
     expect(saveSettings).toHaveBeenCalled();
@@ -772,21 +780,35 @@ describe('FormFillPage · 手动填表面板', () => {
     mount.__resetAcuV2MountForTests();
   });
 
-  it('执行手动填表时临时把独立参数桥接给 service，结束后恢复自动更新设置', async () => {
+  it('执行手动填表时传入指定 M~N 区间与批大小，结束后恢复自动更新设置', async () => {
     const settings = createSettings();
     settings.autoUpdateThreshold = 3;
     settings.updateBatchSize = 2;
-    settings.manualUpdateContextDepth = 100;
     settings.manualUpdateBatchSize = 4;
     const { mount, orchestrate } = await mountFormFillPage(settings);
-    const observedSettings: Array<{ threshold: number; batchSize: number }> = [];
-    orchestrate.mockImplementation(async () => {
-      observedSettings.push({
-        threshold: settings.autoUpdateThreshold,
-        batchSize: settings.updateBatchSize,
+    const observedCalls: Array<{ batchSize: number; floorRange: any; updateBatchSizeDuringRun: number }> = [];
+    orchestrate.mockImplementation(async (_keys: any, _batch: any, _refresh: any, opts: any) => {
+      observedCalls.push({
+        batchSize: opts.batchSize,
+        floorRange: opts.floorRange,
+        updateBatchSizeDuringRun: settings.updateBatchSize,
       });
       return { success: true };
     });
+
+    const panel = Array.from(document.querySelectorAll<HTMLElement>('.acu-v2-form-fill-page__grid > .acu-panel'))
+      .find(item => item.querySelector('.acu-panel__title')?.textContent?.includes('手动填表'))!;
+    const startRow = Array.from(panel.querySelectorAll<HTMLElement>('.acu-form-row'))
+      .find(row => (row.textContent || '').includes('重填起始层 M'))!;
+    const endRow = Array.from(panel.querySelectorAll<HTMLElement>('.acu-form-row'))
+      .find(row => (row.textContent || '').includes('重填结束层 N'))!;
+    const startInput = startRow.querySelector<HTMLInputElement>('input[type="number"]')!;
+    const endInput = endRow.querySelector<HTMLInputElement>('input[type="number"]')!;
+    startInput.value = '1';
+    startInput.dispatchEvent(new Event('change', { bubbles: true }));
+    endInput.value = '2';
+    endInput.dispatchEvent(new Event('change', { bubbles: true }));
+    await Promise.resolve();
 
     const button = Array.from(document.querySelectorAll('button'))
       .find(btn => btn.textContent?.includes('执行手动填表')) as HTMLButtonElement;
@@ -794,7 +816,11 @@ describe('FormFillPage · 手动填表面板', () => {
     await clickDialogButton('确认并继续');
     await new Promise(r => setTimeout(r, 0));
 
-    expect(observedSettings).toEqual([{ threshold: 100, batchSize: 4 }]);
+    expect(observedCalls).toEqual([{
+      batchSize: 4,
+      floorRange: { startAiFloor: 1, endAiFloor: 2 },
+      updateBatchSizeDuringRun: 4,
+    }]);
     expect(settings.autoUpdateThreshold).toBe(3);
     expect(settings.updateBatchSize).toBe(2);
 
@@ -1028,7 +1054,11 @@ describe('FormFillPage · 手动填表面板', () => {
     await new Promise(r => setTimeout(r, 0));
 
     const dialogText = document.querySelector('.acu-dialog-layer')?.textContent || '';
-    expect(prepareCatchUp).toHaveBeenCalledWith(['sheet_a', 'sheet_b']);
+    expect(prepareCatchUp).toHaveBeenCalledWith(['sheet_a', 'sheet_b'], {
+      batchSize: 3,
+      fullBatchesOnly: true,
+      maxBatches: 0,
+    });
     expect(dialogText).toContain('锁定目标：AI 第 3 层');
     expect(dialogText).toContain('预计 2 个 wave、2 个 bucket');
     expect(dialogText).toContain('跳过最新楼层：0 层');
@@ -1047,6 +1077,11 @@ describe('FormFillPage · 手动填表面板', () => {
     expect(orchestrateCatchUp.mock.calls[0][2]).toEqual(expect.objectContaining({
       abortController: expect.any(AbortController),
       onProgress: expect.any(Function),
+      planOptions: {
+        batchSize: 3,
+        fullBatchesOnly: true,
+        maxBatches: 0,
+      },
     }));
     expect(orchestrate).not.toHaveBeenCalled();
 

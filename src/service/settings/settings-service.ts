@@ -903,6 +903,8 @@ export   function buildDefaultSettings_ACU() {
           skipUpdateFloors: 0, // 跳过更新楼层（全局）
           retainRecentLayers: 100, // [新增] 保留最近N层本地数据 (0或空=全部保留)
           manualSelectedTables: [] as any[],
+          manualCatchUpFullBatchesOnly: true, // [新增] 一键追平默认仅补满整批，不足批大小的尾层留空
+          manualCatchUpMaxBatches: 0, // [新增] 一键追平单次最多补填批数（0 = 不限）
           // [新增] 表格更新锁定（按聊天+隔离标签存储；仅对 updateRow 生效）
           tableUpdateLocks: {},
           // [新增] 总结表/总体大纲"编码索引列"特殊锁定（默认锁定）

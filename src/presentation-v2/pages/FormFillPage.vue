@@ -95,21 +95,36 @@
       >
         <div class="acu-v2-form-fill-page__manual-number-grid">
           <AcuFormRow
-            label="手动处理最近 N 层"
-            hint="从可用 AI 回复中取最近 N 层执行手动填表。"
+            label="重填起始层 M"
+            hint="仅「执行手动填表」生效：从第 M 层 AI 回复开始重填。"
           >
             <AcuInput
               type="number"
-              :min="0"
+              :min="1"
+              :max="manualUpdate.totalEffectiveAiFloors.value || undefined"
               :step="1"
-              :model-value="manualUpdate.manualContextDepth.value"
-              @change="manualUpdate.setManualContextDepth($event)"
+              :model-value="manualUpdate.manualStartFloor.value"
+              @change="manualUpdate.setManualStartFloor($event)"
+            />
+          </AcuFormRow>
+
+          <AcuFormRow
+            label="重填结束层 N"
+            hint="仅「执行手动填表」生效：重填至第 N 层停止（方案 A 会清理 M~末尾旧数据，N 之后留待追平）。"
+          >
+            <AcuInput
+              type="number"
+              :min="1"
+              :max="manualUpdate.totalEffectiveAiFloors.value || undefined"
+              :step="1"
+              :model-value="manualUpdate.manualEndFloor.value"
+              @change="manualUpdate.setManualEndFloor($event)"
             />
           </AcuFormRow>
 
           <AcuFormRow
             label="每 N 层合并为一次填表"
-            hint="把多少层 AI 回复压缩成一次填表请求。"
+            hint="手动重填与一键追平共用此批大小。"
           >
             <AcuInput
               type="number"
@@ -119,10 +134,34 @@
               @change="manualUpdate.setManualBatchSize($event)"
             />
           </AcuFormRow>
+
+          <AcuFormRow
+            label="追平最多补填批数"
+            hint="仅「一键追平」生效：填 0 不限（追到最新），填 N 最多补 N 批。"
+          >
+            <AcuInput
+              type="number"
+              :min="0"
+              :step="1"
+              :model-value="manualUpdate.catchUpMaxBatches.value"
+              @change="manualUpdate.setCatchUpMaxBatches($event)"
+            />
+          </AcuFormRow>
+        </div>
+
+        <div class="acu-v2-form-fill-page__manual-toggle-row">
+          <AcuToggle
+            :model-value="manualUpdate.catchUpFullBatchesOnly.value"
+            label="一键追平仅补满整批（不足批大小的末尾残层留空，不单独发起填表）"
+            @update:model-value="manualUpdate.setCatchUpFullBatchesOnly($event)"
+          />
         </div>
 
         <AcuMessage kind="info">
-          当前 full checkpoint：{{ manualUpdate.checkpointFloorsLabel.value }}；按当前设置预计处理范围：{{ manualUpdate.manualRefillRangeLabel.value }}。
+          当前可用 AI 楼层：共 {{ manualUpdate.totalEffectiveAiFloors.value }} 层；所选表已填前沿：{{ manualUpdate.selectedFrontierLabel.value }}；当前 full checkpoint：{{ manualUpdate.checkpointFloorsLabel.value }}；按当前设置预计处理范围：{{ manualUpdate.manualRefillRangeLabel.value }}。
+          <template v-if="manualUpdate.manualRefillClearNote.value">
+            {{ manualUpdate.manualRefillClearNote.value }}
+          </template>
           选中表：{{ manualUpdate.selectedSheetSummary.value }}。
         </AcuMessage>
 
@@ -209,6 +248,7 @@ import AcuPanel from "../components/_lib/AcuPanel.vue";
 import AcuPanelGrid from "../components/_lib/AcuPanelGrid.vue";
 import AcuText from "../components/_lib/AcuText.vue";
 import AcuTextarea from "../components/_lib/AcuTextarea.vue";
+import AcuToggle from "../components/_lib/AcuToggle.vue";
 import FormFillUpdateSettingsPanel from "../components/FormFillUpdateSettingsPanel.vue";
 import TableTemplatePresetPanel from "../components/TableTemplatePresetPanel.vue";
 import TableSelector from "../components/TableSelector.vue";
@@ -281,6 +321,12 @@ watch(useTemplateRuntimeChangeTick(), () => {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
+}
+
+.acu-v2-form-fill-page__manual-toggle-row {
+  display: flex;
+  align-items: center;
+  padding: 2px 0 4px;
 }
 
 .acu-v2-form-fill-page__status-line {

@@ -16,7 +16,7 @@ import { loadAllChatMessages_ACU, updateReadableLorebookEntry_ACU } from '../wor
 import { enqueueSummaryVectorIndexFlush_ACU } from '../vector/summary-vector-index-flush-queue';
 import { getCurrentWorldbookConfig_ACU } from '../settings/settings-readers';
 import { getLatestV2FullCheckpointMessageIndex_ACU, resolveTableHistoryStateFromChat_ACU } from './table-history';
-import { planManualCatchUpWaves_ACU, type ManualCatchUpPlan_ACU } from './manual-fill-planner';
+import { planManualCatchUpWaves_ACU, type ManualCatchUpPlan_ACU, type ManualCatchUpPlanOptions_ACU } from './manual-fill-planner';
 import type { ManualRefillProgressV2_ACU } from './storage-frame-v2-types';
 import type { SqlTableApplyScope_ACU } from '../../shared/table-storage-provider';
 import type { TableDataObject_ACU } from '../../shared/models/table-data';
@@ -3272,11 +3272,26 @@ function countCatchUpChunkBuckets_ACU(groups: ManualCatchUpPlan_ACU['waves'][num
     return bucketKeys.size;
 }
 
+export interface ManualCatchUpPrepareOptions_ACU extends ManualCatchUpPlanOptions_ACU {
+    /** 覆盖追平每批合并楼层数；未传时回退 settings_ACU.updateBatchSize。 */
+    batchSize?: number;
+}
+
+export interface ManualUpdateFloorRange_ACU {
+    /** 起始 AI 楼层（1-based，含） */
+    startAiFloor: number;
+    /** 结束 AI 楼层（1-based，含） */
+    endAiFloor: number;
+}
+
 /**
  * 从聊天中的已提交事实生成 catch-up 计划，不调用 AI、不写入数据。
  * 调用方可用于确认展示；真正执行时必须重新规划，以吸收确认期间的提交变化。
  */
-export async function prepareManualCatchUpPlan_ACU(targetKeys: string[]): Promise<ManualCatchUpPlanningResult_ACU> {
+export async function prepareManualCatchUpPlan_ACU(
+    targetKeys: string[],
+    options: ManualCatchUpPrepareOptions_ACU = {},
+): Promise<ManualCatchUpPlanningResult_ACU> {
     if (!Array.isArray(targetKeys) || targetKeys.length === 0) {
         return { success: false, error: '未选择需要追平的表格。' };
     }
@@ -3305,6 +3320,8 @@ export async function prepareManualCatchUpPlan_ACU(targetKeys: string[]): Promis
 
     const effectiveAiMessageIndices = collectEffectiveAiMessageIndices_ACU(chat);
     const isolationKey = getCurrentIsolationKey_ACU();
+    const rawBatchSize = options?.batchSize != null ? Number(options.batchSize) : Number(settings_ACU.updateBatchSize);
+    const resolvedBatchSize = Number.isFinite(rawBatchSize) && rawBatchSize >= 1 ? Math.trunc(rawBatchSize) : 1;
     const plan = planManualCatchUpWaves_ACU(effectiveAiMessageIndices, selectedSheetKeys.map(sheetKey => {
         const sheet = runtimeTableData?.[sheetKey] || templateData[sheetKey] || {};
         const history = resolveTableHistoryStateFromChat_ACU(chat, {
@@ -3320,12 +3337,15 @@ export async function prepareManualCatchUpPlan_ACU(targetKeys: string[]): Promis
             sheetKey,
             lastCompletedAiFloor: history.lastTrackedUpdateAiFloor,
             groupId,
-            batchSize: Math.max(1, Math.trunc(Number(settings_ACU.updateBatchSize) || 1)),
+            batchSize: resolvedBatchSize,
             requestOptions: preset ? { tableApiPreset: preset } : null,
             updateMode: 'manual_independent',
             executionKind: isSqliteMode() ? 'sql' as const : 'standard' as const,
         };
-    }));
+    }), {
+        fullBatchesOnly: options?.fullBatchesOnly === true,
+        maxBatches: options?.maxBatches,
+    });
 
     return { success: true, plan };
 }
@@ -3347,6 +3367,8 @@ export async function orchestrateManualCatchUp_ACU(
          * 或表集合变化，直接 fail-closed 阻断，防止展示回退/陈旧目标继续执行。
          */
         executionSnapshot?: { sheetKeys: string[] };
+        /** 追平规划选项（批大小、仅补满整批、最多补填批数）。 */
+        planOptions?: ManualCatchUpPrepareOptions_ACU;
     } = {},
 ): Promise<ManualUpdateResult> {
     if (isAutoUpdatingCard_ACU) {
@@ -3390,7 +3412,7 @@ export async function orchestrateManualCatchUp_ACU(
         logDebug_ACU('[手动追平] 已前置完成 legacy→V2 迁移并重载运行时，重新规划追平计划。');
     }
 
-    const planningResult = await prepareManualCatchUpPlan_ACU(targetKeys);
+    const planningResult = await prepareManualCatchUpPlan_ACU(targetKeys, options.planOptions);
     if (!planningResult.success || !planningResult.plan) {
         return { success: false, error: planningResult.error || '无法生成手动追平计划。' };
     }
@@ -4085,6 +4107,14 @@ export async function orchestrateManualUpdate_ACU(
          * 或表集合变化，直接 fail-closed 阻断，防止对已失效目标执行破坏性重填。
          */
         executionSnapshot?: { sheetKeys: string[] };
+        /**
+         * 指定重填的 AI 楼层区间 M~N（1-based，含首尾）。
+         * 采用方案 A：若 N 早于聊天末尾，清理范围覆盖 M~最新，仅重填 M~N 并停在第 N 层，
+         * 后续 N+1~最新楼层保持未填状态，由用户按需追平，避免旧增量 SQL 出现 row_id 错位。
+         */
+        floorRange?: ManualUpdateFloorRange_ACU | null;
+        /** 覆盖本次手动填表的合并批大小；未传时回退 settings_ACU.updateBatchSize。 */
+        batchSize?: number;
     } = {},
 ): Promise<ManualUpdateResult> {
     let committedBucketCount = 0;
@@ -4195,11 +4225,39 @@ export async function orchestrateManualUpdate_ACU(
         }
 
         const uiThreshold = settings_ACU.autoUpdateThreshold || 3;
-        const uiBatchSize = settings_ACU.updateBatchSize || 3;
+        const rawBatchSize = options.batchSize != null ? Number(options.batchSize) : Number(settings_ACU.updateBatchSize);
+        const uiBatchSize = Number.isFinite(rawBatchSize) && rawBatchSize >= 1 ? Math.trunc(rawBatchSize) : 3;
         const uiSkip = settings_ACU.skipUpdateFloors || 0;
 
         const effectiveAiIndices = uiSkip > 0 ? allAiMessageIndices.slice(0, -uiSkip) : allAiMessageIndices.slice();
-        const contextScopeIndices = uiThreshold > 0 ? effectiveAiIndices.slice(-uiThreshold) : effectiveAiIndices;
+        let contextScopeIndices: number[];
+        let clearScopeIndices: number[];
+        let stopsBeforeTail = false;
+
+        if (options.floorRange) {
+            const startAiFloor = Math.trunc(Number(options.floorRange.startAiFloor));
+            const endAiFloor = Math.trunc(Number(options.floorRange.endAiFloor));
+            if (
+                !Number.isInteger(startAiFloor)
+                || !Number.isInteger(endAiFloor)
+                || startAiFloor < 1
+                || endAiFloor < startAiFloor
+                || endAiFloor > effectiveAiIndices.length
+            ) {
+                return {
+                    success: false,
+                    error: `指定的重填楼层区间无效（AI 第 ${options.floorRange.startAiFloor}~${options.floorRange.endAiFloor} 层，当前可用 AI 楼层：1~${effectiveAiIndices.length}）。`,
+                };
+            }
+            contextScopeIndices = effectiveAiIndices.slice(startAiFloor - 1, endAiFloor);
+            // 方案 A：清理起点 M 到聊天末尾全部 AI 楼层的目标表旧数据，确保 N+1..latest 干净回退为未填，
+            // 避免旧增量 SQL 叠加在新重填的第 N 层快照上引发 row_id 错位或回放冲突。
+            clearScopeIndices = allAiMessageIndices.slice(startAiFloor - 1);
+            stopsBeforeTail = endAiFloor < effectiveAiIndices.length;
+        } else {
+            contextScopeIndices = uiThreshold > 0 ? effectiveAiIndices.slice(-uiThreshold) : effectiveAiIndices;
+            clearScopeIndices = contextScopeIndices;
+        }
 
         if (!contextScopeIndices.length) {
             return { success: false, error: '未找到可用的上下文进行手动更新，请检查阈值或跳过楼层设置。' };
@@ -4285,7 +4343,7 @@ export async function orchestrateManualUpdate_ACU(
             // commitManualRefillSheetSnapshotInRangeAtomic_ACU 以既有 fallbackRequired 分支重建根。
             const originalFullIndex = getLatestV2FullCheckpointMessageIndex_ACU(liveChat, currentIsolationKey);
             let requiresBoundaryStaging = originalFullIndex >= 0 && contextScopeIndices.length > 0 && contextScopeIndices[0] < originalFullIndex;
-            if (requiresBoundaryStaging && contextScopeIndices.includes(originalFullIndex)) {
+            if (requiresBoundaryStaging && clearScopeIndices.includes(originalFullIndex)) {
                 // 原 checkpoint 在重填范围内：检查清理是否会删除它（checkpoint.data 的
                 // sheet 键集合是否被 targetKeys 全量覆盖）。
                 const originalTag = readIsolatedTagData_ACU(liveChat[originalFullIndex], currentIsolationKey) as any;
@@ -4348,14 +4406,14 @@ export async function orchestrateManualUpdate_ACU(
             try {
                 // 破坏性清理不可逆：一旦开始，后续任何失败都不回滚、不恢复已删数据。
                 refillCleanupStarted = true;
-                await clearManualRefillSheetDataInRange_ACU(contextScopeIndices, targetKeys);
+                await clearManualRefillSheetDataInRange_ACU(clearScopeIndices, targetKeys);
             } catch (error: any) {
                 logError_ACU('[Manual Refill] 清理本次范围内选中表旧数据失败:', error);
                 const failureError = error?.message || '手动重填清理本次范围内选中表旧数据失败。';
                 // 清理已部分发生且不可逆：不回滚、不恢复已删数据，直接失败返回。
                 return { success: false, error: failureError };
             }
-            logDebug_ACU(`[Manual Refill] 已清理 AI 楼层 ${contextScopeIndices.join('、')} 上选中表的 checkpoint 与增量；将在全部重填成功后提交完整单表 checkpoint。`);
+            logDebug_ACU(`[Manual Refill] 已清理 AI 楼层 ${clearScopeIndices.join('、')} 上选中表的 checkpoint 与增量；将在重填 ${contextScopeIndices.join('、')} 全部成功后提交完整单表 checkpoint。`);
 
             // 手动重填临时根前置：全范围 + 全选表清理会删除范围内唯一整库 full checkpoint，
             // 此后任何 bucket 写入都会命中 persist 层 usesImplicitMigrationCheckpoint 守卫
@@ -4665,17 +4723,19 @@ export async function orchestrateManualUpdate_ACU(
         }
 
         let checkpointWarning: string | undefined;
-        try {
-            await loadAllChatMessages_ACU();
-            const boundaryCheckpoint = await ensureV2BoundaryCheckpointForRetainedBuffer_ACU({ reason: 'manual_refill', save: true });
-            if (!boundaryCheckpoint.success) {
-                checkpointWarning = boundaryCheckpoint.error || '边界 checkpoint 建立失败。';
-                logWarn_ACU(`[Manual Update] 手动填表完成，但边界 checkpoint 建立失败: ${checkpointWarning}`);
+        if (!(manualRefillEnabled && stopsBeforeTail)) {
+            try {
+                await loadAllChatMessages_ACU();
+                const boundaryCheckpoint = await ensureV2BoundaryCheckpointForRetainedBuffer_ACU({ reason: 'manual_refill', save: true });
+                if (!boundaryCheckpoint.success) {
+                    checkpointWarning = boundaryCheckpoint.error || '边界 checkpoint 建立失败。';
+                    logWarn_ACU(`[Manual Update] 手动填表完成，但边界 checkpoint 建立失败: ${checkpointWarning}`);
+                }
+            } catch (error: any) {
+                checkpointWarning = error?.message || String(error || '边界 checkpoint 建立异常。');
+                logWarn_ACU(`[Manual Update] 手动填表完成，但边界 checkpoint 建立异常: ${checkpointWarning}`);
+                logError_ACU('[Manual Update] 边界 checkpoint 建立异常详情:', error);
             }
-        } catch (error: any) {
-            checkpointWarning = error?.message || String(error || '边界 checkpoint 建立异常。');
-            logWarn_ACU(`[Manual Update] 手动填表完成，但边界 checkpoint 建立异常: ${checkpointWarning}`);
-            logError_ACU('[Manual Update] 边界 checkpoint 建立异常详情:', error);
         }
 
         // 手动更新完成后检测自动合并总结

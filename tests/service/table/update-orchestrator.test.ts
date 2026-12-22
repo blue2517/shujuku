@@ -1781,6 +1781,101 @@ describe('orchestrateManualUpdate_ACU', () => {
   });
 
 
+  it('手动重填支持指定历史区间 M~N（方案 A）：清理 M~最新，仅重填 M~N 并在第 N 层提交快照，不旋转越界 boundary checkpoint', async () => {
+    const { getChatArray_ACU, clearManualRefillSheetDataInRange_ACU, commitManualRefillSheetSnapshotInRangeAtomic_ACU, ensureV2BoundaryCheckpointForRetainedBuffer_ACU } = await import('../../../src/service/chat/chat-service');
+    vi.mocked(getChatArray_ACU).mockReturnValue([
+      { is_user: true, mes: 'U1' },
+      { is_user: false, mes: 'AI1' }, // index 1 -> AI floor 1
+      { is_user: true, mes: 'U2' },
+      { is_user: false, mes: 'AI2' }, // index 3 -> AI floor 2
+      { is_user: true, mes: 'U3' },
+      { is_user: false, mes: 'AI3' }, // index 5 -> AI floor 3
+      { is_user: true, mes: 'U4' },
+      { is_user: false, mes: 'AI4' }, // index 7 -> AI floor 4
+      { is_user: true, mes: 'U5' },
+      { is_user: false, mes: 'AI5' }, // index 9 -> AI floor 5
+    ]);
+    mockCurrentJsonTableData = {
+      sheet_0: { name: '测试表A', updateConfig: {}, content: [['row_id', '值']] },
+      sheet_1: { name: '测试表B', updateConfig: {}, content: [['row_id', '值']] },
+    };
+    mockCallCustomOpenAI.mockResolvedValue('<tableEdit>sheet_0</tableEdit>');
+    vi.mocked(clearManualRefillSheetDataInRange_ACU).mockClear();
+    vi.mocked(commitManualRefillSheetSnapshotInRangeAtomic_ACU).mockClear();
+    vi.mocked(ensureV2BoundaryCheckpointForRetainedBuffer_ACU).mockClear();
+
+    const result = await orchestrateManualUpdate_ACU(
+      ['sheet_0'],
+      vi.fn().mockResolvedValue({ success: true }),
+      mockRefreshData,
+      {
+        clearBeforeUpdate: true,
+        floorRange: { startAiFloor: 2, endAiFloor: 3 },
+        batchSize: 2,
+      },
+    );
+
+    expect(result.success, result.error).toBe(true);
+    // 方案 A：清理 AI 第 2~5 层（消息索引 3, 5, 7, 9）
+    expect(clearManualRefillSheetDataInRange_ACU).toHaveBeenCalledWith([3, 5, 7, 9], ['sheet_0']);
+    // 快照提交范围仅覆盖 M~N（消息索引 3, 5）
+    expect(commitManualRefillSheetSnapshotInRangeAtomic_ACU).toHaveBeenCalledWith(expect.objectContaining({
+      targetMessageIndices: [3, 5],
+      targetSheetKeys: ['sheet_0'],
+    }));
+    // 停在末尾前（N < 5）时不旋转越界 boundary checkpoint
+    expect(ensureV2BoundaryCheckpointForRetainedBuffer_ACU).not.toHaveBeenCalled();
+  });
+
+  it('prepareManualCatchUpPlan_ACU 支持覆盖 batchSize、fullBatchesOnly 与 maxBatches', async () => {
+    const { parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
+    const prevBatch = mockSettings.updateBatchSize;
+    mockSettings.updateBatchSize = 1;
+    mockCurrentJsonTableData = {
+      mate: { type: 'acu' },
+      sheet_0: { name: '表A', updateConfig: { groupId: 0 }, content: [['row_id', '值']] },
+    };
+    vi.mocked(parseTableTemplateJson_ACU).mockReturnValue(JSON.parse(JSON.stringify(mockCurrentJsonTableData)));
+    // 5 层 AI 回复均未填
+    mockGetChatArray_ACU.mockReturnValue([
+      { is_user: true, mes: 'U1' },
+      { is_user: false, mes: 'AI1' },
+      { is_user: true, mes: 'U2' },
+      { is_user: false, mes: 'AI2' },
+      { is_user: true, mes: 'U3' },
+      { is_user: false, mes: 'AI3' },
+      { is_user: true, mes: 'U4' },
+      { is_user: false, mes: 'AI4' },
+      { is_user: true, mes: 'U5' },
+      { is_user: false, mes: 'AI5' },
+    ] as any);
+
+    try {
+      const fullOnlyRes = await prepareManualCatchUpPlan_ACU(['sheet_0'], {
+        batchSize: 2,
+        fullBatchesOnly: true,
+        maxBatches: 0,
+      });
+      expect(fullOnlyRes.success, fullOnlyRes.error).toBe(true);
+      expect(fullOnlyRes.plan?.targetAiFloor).toBe(4);
+      expect(fullOnlyRes.plan?.skippedTailFloors).toBe(1);
+      expect(fullOnlyRes.plan?.waves).toHaveLength(1);
+      expect(fullOnlyRes.plan?.waves[0]).toMatchObject({ startAiFloor: 1, endAiFloor: 4 });
+
+      const cappedRes = await prepareManualCatchUpPlan_ACU(['sheet_0'], {
+        batchSize: 2,
+        fullBatchesOnly: true,
+        maxBatches: 1,
+      });
+      expect(cappedRes.success, cappedRes.error).toBe(true);
+      expect(cappedRes.plan?.targetAiFloor).toBe(2);
+      expect(cappedRes.plan?.truncatedByMaxBatches).toBe(true);
+      expect(cappedRes.plan?.waves[0]).toMatchObject({ startAiFloor: 1, endAiFloor: 2 });
+    } finally {
+      mockSettings.updateBatchSize = prevBatch;
+    }
+  });
+
   it('手动重填启动前无条件清理重填范围内选中表历史数据', async () => {
     const { getChatArray_ACU, clearManualRefillIncrementalDataInRange_ACU, clearManualRefillSheetDataInRange_ACU, clearTableDataAtFloors_ACU } = await import('../../../src/service/chat/chat-service');
     vi.mocked(getChatArray_ACU).mockReturnValue([

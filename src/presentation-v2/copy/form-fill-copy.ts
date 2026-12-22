@@ -29,7 +29,7 @@ export const formFillCopy = {
     manual: {
       title: "手动填表",
       description:
-        "可按指定上下文重填所选表，也可按已提交前沿追平尚未填写的后缀楼层。填表 API 使用「自动更新设置」中的配置。",
+        "支持「一键追平」按整批补填未填楼层，也支持指定 AI 楼层区间 M~N 重填。填表 API 使用「自动更新设置」中的配置。",
       runLabel: "执行手动填表",
       catchUpLabel: "一键追平所选表未填楼层",
       catchUpBusyLabel: "追平中...",

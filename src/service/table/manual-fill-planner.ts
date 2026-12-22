@@ -26,11 +26,29 @@ export interface ManualCatchUpWave_ACU {
   groups: ManualCatchUpGroup_ACU[];
 }
 
+export interface ManualCatchUpPlanOptions_ACU {
+  /**
+   * 仅补满整批：不足 batchSize 的尾部残层留空，不单独触发一次 AI 请求。
+   * 默认 false（向后兼容既有调用）。
+   */
+  fullBatchesOnly?: boolean;
+  /**
+   * 本次追平最多推进的楼层批数；0 或未指定表示不限制（追到终点）。
+   */
+  maxBatches?: number;
+}
+
 export interface ManualCatchUpPlan_ACU {
   targetAiFloor: number;
   targetMessageIndex: number | null;
   waves: ManualCatchUpWave_ACU[];
   planSignature: string;
+  /** 开启「仅补满整批」时留空未补的末尾残层数。 */
+  skippedTailFloors?: number;
+  /** 是否因「最多补填批数」而提前截断。 */
+  truncatedByMaxBatches?: boolean;
+  /** 截断/留空前的聊天最新可用 AI 楼层。 */
+  latestAvailableAiFloor?: number;
 }
 
 function normalizedPositiveInteger_ACU(value: unknown, fallback: number): number {
@@ -91,18 +109,22 @@ function buildGroup_ACU(key: string, inputs: ManualCatchUpSheetPlanInput_ACU[]):
 export function planManualCatchUpWaves_ACU(
   aiMessageIndices: number[],
   inputs: ManualCatchUpSheetPlanInput_ACU[],
+  options: ManualCatchUpPlanOptions_ACU = {},
 ): ManualCatchUpPlan_ACU {
   const normalizedIndices = normalizedAiMessageIndices_ACU(aiMessageIndices);
-  const targetAiFloor = normalizedIndices.length;
+  const latestAvailableAiFloor = normalizedIndices.length;
+  const fullBatchesOnly = options?.fullBatchesOnly === true;
+  const rawMaxBatches = Number(options?.maxBatches);
+  const maxBatches = Number.isInteger(rawMaxBatches) && rawMaxBatches > 0 ? rawMaxBatches : 0;
   const eligibleInputs = inputs
     .filter(input => typeof input.sheetKey === 'string' && input.sheetKey.length > 0)
     .sort((left, right) => left.sheetKey.localeCompare(right.sheetKey));
 
   const ranges = eligibleInputs
-    .map(input => ({ input, start: normalizedFloor_ACU(input.lastCompletedAiFloor) + 1, end: targetAiFloor }))
+    .map(input => ({ input, start: normalizedFloor_ACU(input.lastCompletedAiFloor) + 1, end: latestAvailableAiFloor }))
     .filter(range => range.start <= range.end);
   const boundaries = [...new Set(ranges.flatMap(range => [range.start, range.end + 1]))].sort((left, right) => left - right);
-  const waves: ManualCatchUpWave_ACU[] = [];
+  const rawWaves: ManualCatchUpWave_ACU[] = [];
 
   for (let index = 0; index < boundaries.length - 1; index += 1) {
     const startAiFloor = boundaries[index];
@@ -119,7 +141,7 @@ export function planManualCatchUpWaves_ACU(
     const groups = [...byCompatibility.entries()]
       .sort(([left], [right]) => left.localeCompare(right))
       .map(([key, groupInputs]) => buildGroup_ACU(key, groupInputs));
-    waves.push({
+    rawWaves.push({
       startAiFloor,
       endAiFloor,
       messageIndices: normalizedIndices.slice(startAiFloor - 1, endAiFloor),
@@ -128,7 +150,64 @@ export function planManualCatchUpWaves_ACU(
     });
   }
 
-  const targetMessageIndex = normalizedIndices.length > 0 ? normalizedIndices[normalizedIndices.length - 1] : null;
+  let waves = rawWaves;
+  let skippedTailFloors = 0;
+  if (fullBatchesOnly && waves.length > 0) {
+    const lastWave = waves[waves.length - 1];
+    const waveStep = Math.max(1, ...lastWave.groups.map(group => normalizedPositiveInteger_ACU(group.batchSize, 1)));
+    const remainder = lastWave.messageIndices.length % waveStep;
+    if (remainder > 0) {
+      skippedTailFloors = remainder;
+      const usableLen = lastWave.messageIndices.length - remainder;
+      if (usableLen <= 0) {
+        waves = waves.slice(0, -1);
+      } else {
+        waves = [
+          ...waves.slice(0, -1),
+          {
+            ...lastWave,
+            endAiFloor: lastWave.startAiFloor + usableLen - 1,
+            messageIndices: lastWave.messageIndices.slice(0, usableLen),
+          },
+        ];
+      }
+    }
+  }
+
+  let truncatedByMaxBatches = false;
+  if (maxBatches > 0 && waves.length > 0) {
+    const cappedWaves: ManualCatchUpWave_ACU[] = [];
+    let remainingBatches = maxBatches;
+    for (const wave of waves) {
+      if (remainingBatches <= 0) {
+        truncatedByMaxBatches = true;
+        break;
+      }
+      const waveStep = Math.max(1, ...wave.groups.map(group => normalizedPositiveInteger_ACU(group.batchSize, 1)));
+      const waveBatches = Math.ceil(wave.messageIndices.length / waveStep);
+      if (waveBatches <= remainingBatches) {
+        cappedWaves.push(wave);
+        remainingBatches -= waveBatches;
+      } else {
+        const allowedFloors = remainingBatches * waveStep;
+        cappedWaves.push({
+          ...wave,
+          endAiFloor: wave.startAiFloor + allowedFloors - 1,
+          messageIndices: wave.messageIndices.slice(0, allowedFloors),
+        });
+        remainingBatches = 0;
+        truncatedByMaxBatches = true;
+        break;
+      }
+    }
+    waves = cappedWaves;
+  }
+
+  const lastWave = waves.length > 0 ? waves[waves.length - 1] : null;
+  const targetAiFloor = lastWave ? lastWave.endAiFloor : latestAvailableAiFloor;
+  const targetMessageIndex = lastWave
+    ? (lastWave.messageIndices[lastWave.messageIndices.length - 1] ?? null)
+    : (normalizedIndices.length > 0 ? normalizedIndices[normalizedIndices.length - 1] : null);
   return {
     targetAiFloor,
     targetMessageIndex,
@@ -138,5 +217,8 @@ export function planManualCatchUpWaves_ACU(
       targetMessageIndex,
       waves: waves.map(wave => ({ startAiFloor: wave.startAiFloor, endAiFloor: wave.endAiFloor, sheetKeys: wave.sheetKeys, groups: wave.groups })),
     }),
+    ...(skippedTailFloors > 0 ? { skippedTailFloors } : {}),
+    ...(truncatedByMaxBatches ? { truncatedByMaxBatches } : {}),
+    latestAvailableAiFloor,
   };
 }
