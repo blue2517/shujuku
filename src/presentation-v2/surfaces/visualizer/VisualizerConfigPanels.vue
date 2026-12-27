@@ -428,6 +428,19 @@
           :role-options="config.placementRoleOptions"
           :update-field="(field, value) => config.updateGlobalPlacement('wrapperPlacement', field, value)"
         />
+        <AcuFormRow
+          label="全局包裹模板（全局共享）"
+          hint="用 $1 代表合并后的表格内容。留空沿用默认 <最新数据与记录> 文案；填成 $1 则去掉外层包裹。修改此处会与「数据库管理 → 全局注入配置」保持同步。"
+        >
+          <AcuTextarea
+            :model-value="config.getGlobalWrapperTemplate()"
+            :rows="4"
+            auto-resize
+            :placeholder="config.defaultGlobalWrapperTemplate"
+            data-acu-sheet-global-wrapper-template
+            @update:model-value="value => config.updateGlobalWrapperTemplate(value)"
+          />
+        </AcuFormRow>
       </template>
 
       <AcuFormRow

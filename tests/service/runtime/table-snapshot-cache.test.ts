@@ -64,6 +64,7 @@ vi.mock('../../../src/service/runtime/state-manager', () => ({
   get settings_ACU() {
     return mocks.settings;
   },
+  independentTableStates_ACU: {},
   getCurrentIsolationKey_ACU: () => '',
   isQuietLikeGeneration_ACU: (type: any, params: any) =>
     type === 'quiet' || (typeof params?.quiet_prompt === 'string' && params.quiet_prompt.trim().length > 0),
@@ -77,9 +78,13 @@ vi.mock('../../../src/service/table/storage-mode', () => ({
   isSqliteMode: () => false,
 }));
 
-vi.mock('../../../src/service/template/chat-scope', () => ({
-  getSortedSheetKeys_ACU: (data: Record<string, any>) => Object.keys(data || {}).filter((k) => k.startsWith('sheet_')),
-}));
+vi.mock('../../../src/service/template/chat-scope', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../src/service/template/chat-scope')>();
+  return {
+    ...actual,
+    getSortedSheetKeys_ACU: (data: Record<string, any>) => Object.keys(data || {}).filter((k) => k.startsWith('sheet_')),
+  };
+});
 
 import {
   __resetDynamicContextWindowStateForTests_ACU,
@@ -559,7 +564,7 @@ describe('table-snapshot-cache', () => {
     expect(latchRes.addedRowCount).toBe(0);
 
     const latchedState = mocks.chatMetadata[TABLE_SNAPSHOT_METADATA_FIELD_ACU]?.byIsolation?.default;
-    expect(latchedState?.version).toBe(4);
+    expect(latchedState?.version).toBe(5);
     expect(latchedState?.snapshotText).toContain('<最新数据与记录>');
     expect(latchedState?.snapshotText).not.toContain('STALE_V1_SNAPSHOT_WITHOUT_WRAPPER');
     expect(Object.keys(latchedState?.floorRecalls || {})).toHaveLength(0);
@@ -1041,5 +1046,389 @@ describe('table-snapshot-cache', () => {
     expect(resFromPlot.addedRowCount).toBe(2); // AM0001 (user_only) + 白鹤楼 (filtered); NOT AM0002 from prev AI <thinking>
     const floor5 = mocks.chatMetadata[TABLE_SNAPSHOT_METADATA_FIELD_ACU]?.byIsolation?.default?.floorRecalls?.['5'];
     expect(floor5?.rowKeys).toEqual(['sheet_chronicle::id::k1', 'sheet_filtered_lore::id::l1']);
+  });
+
+  it('at anchor=0 in a V2 chat, latches only init checkpoint baseline so in-window rows never leak into constant snapshot or recalls after toggle/recalc', async () => {
+    const initBaseline = {
+      mate: { type: 'chatSheets', version: 2 },
+      sheet_protagonist: {
+        uid: 'sheet_protagonist',
+        name: '主角信息',
+        content: [
+          ['row_id', '人物名称', '状态'],
+          ['p1', '徐羽', '开局初始状态'],
+        ],
+        exportConfig: { enabled: false },
+      },
+      sheet_chars: {
+        uid: 'sheet_chars',
+        name: '重要角色表',
+        content: [['row_id', '姓名', '一句话介绍', '是否离场']],
+        exportConfig: {
+          enabled: true,
+          splitByRow: true,
+          entryType: 'keyword',
+          keywords: '姓名',
+          dynamicWindowEnabled: true,
+          dynamicWindowFilterColumn: '是否离场',
+          dynamicWindowFilterValue: '否',
+        },
+      },
+      sheet_chronicle: {
+        uid: 'sheet_chronicle',
+        name: '纪要表',
+        content: [['row_id', '编码索引', '概览', '纪要']],
+        exportConfig: {
+          enabled: true,
+          splitByRow: true,
+          entryType: 'keyword',
+          keywords: '编码索引',
+          extraIndexEnabled: true,
+          extraIndexEntryName: '纪要索引',
+          extraIndexColumns: ['编码索引', '概览'],
+          extraIndexColumnModes: { 编码索引: 'both', 概览: 'index_only' },
+          extraIndexInjectionTemplate: '<已发生的事件概览>\n$1\n</已发生的事件概览>',
+          injectionTemplate: '<记忆回溯>\n$1\n</记忆回溯>',
+        },
+      },
+    };
+
+    const latestData = JSON.parse(JSON.stringify(initBaseline));
+    latestData.sheet_protagonist.content[1][2] = '第5轮已觉醒思维操纵';
+    latestData.sheet_chars.content.push(['c1', '苏梨', '客厅中的妹妹', '否']);
+    latestData.sheet_chronicle.content.push(
+      ['k1', 'AM0001', '徐羽退烧觉醒思维操纵', '第一段详细纪要'],
+      ['k2', 'AM0002', '客厅对峙', '第二段详细纪要'],
+    );
+    mocks.tableData = latestData;
+
+    mocks.chat = [
+      {
+        is_user: false,
+        is_system: false,
+        mes: '开场白第0层。',
+        send_date: 't0',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              checkpoint: {
+                kind: 'full',
+                createdAt: 1,
+                reason: 'init',
+                data: initBaseline,
+              },
+              logEntries: [],
+            },
+          },
+        },
+      },
+      { is_user: true, is_system: false, mes: '第一轮输入', send_date: 't1' },
+      {
+        is_user: false,
+        is_system: false,
+        mes: '第一轮回复提到苏梨。',
+        send_date: 't2',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              logEntries: [
+                {
+                  seq: 1,
+                  createdAt: 2,
+                  aiFloor: 2,
+                  source: 'auto_fill',
+                  filledSheetKeys: ['sheet_protagonist', 'sheet_chars', 'sheet_chronicle'],
+                  changedSheetKeys: ['sheet_protagonist', 'sheet_chars', 'sheet_chronicle'],
+                  operations: [
+                    { kind: 'row_upsert', sheetKey: 'sheet_protagonist', rowId: 'p1', cells: ['p1', '徐羽', '第5轮已觉醒思维操纵'] },
+                    { kind: 'row_upsert', sheetKey: 'sheet_chars', rowId: 'c1', cells: ['c1', '苏梨', '客厅中的妹妹', '否'] },
+                    { kind: 'row_upsert', sheetKey: 'sheet_chronicle', rowId: 'k1', cells: ['k1', 'AM0001', '徐羽退烧觉醒思维操纵', '第一段详细纪要'] },
+                    { kind: 'row_upsert', sheetKey: 'sheet_chronicle', rowId: 'k2', cells: ['k2', 'AM0002', '客厅对峙', '第二段详细纪要'] },
+                  ],
+                },
+              ],
+            },
+          },
+        },
+      },
+    ];
+
+    await setDynamicContextWindowPromptStartIndex_ACU(0, 'chat-snap-1');
+    await invalidateTableSnapshotEpoch_ACU();
+
+    // 1. Synchronous Prompt Viewer preview at anchor=0 must NOT leak in-window AM0001/AM0002 or 苏梨
+    armTableSnapshotPromptPass_ACU({ type: 'normal', dryRun: true });
+    const previewPrompt = {
+      dryRun: true,
+      chat: [
+        { role: 'system', content: 'Sys\n<!-- acu_cache_snapshot -->' },
+        { role: 'assistant', content: '开场白第0层。' },
+        { role: 'user', content: '第一轮输入' },
+        { role: 'assistant', content: '第一轮回复提到苏梨。' },
+      ],
+    };
+    applyTableSnapshotToPromptMessages_ACU(previewPrompt);
+    expect(previewPrompt.chat[0].content).toContain('开局初始状态');
+    expect(previewPrompt.chat[0].content).not.toContain('第5轮已觉醒思维操纵');
+    expect(previewPrompt.chat[0].content).not.toContain('苏梨');
+    expect(previewPrompt.chat[0].content).not.toContain('AM0001');
+    expect(previewPrompt.chat[0].content).not.toContain('<已发生的事件概览>');
+
+    // 2. Real Epoch latch at anchor=0 also excludes all in-window rows from snapshot AND recallableRowKeys
+    mocks.chat.push({ is_user: true, is_system: false, mes: '问问苏梨关于 AM0001 的事。', send_date: 't3' });
+    const latchRes = await collectIncrementalRecallBeforeGeneration_ACU({ type: 'normal' });
+    expect(latchRes.snapshotLatched).toBe(true);
+    const saved = mocks.chatMetadata[TABLE_SNAPSHOT_METADATA_FIELD_ACU]?.byIsolation?.default;
+    expect(saved?.snapshotText).toContain('开局初始状态');
+    expect(saved?.snapshotText).not.toContain('苏梨');
+    expect(saved?.snapshotText).not.toContain('AM0001');
+    expect(saved?.snapshotText).not.toContain('<已发生的事件概览>');
+    expect(saved?.recallableRowKeys).toEqual([]);
+
+    // 3. Subsequent turn mentioning 苏梨 & AM0001 still triggers 0 incremental recalls
+    mocks.chat.push({ is_user: false, is_system: false, mes: '继续推进。', send_date: 't4' });
+    mocks.chat.push({ is_user: true, is_system: false, mes: '再问问苏梨和 AM0001、AM0002。', send_date: 't5' });
+    mocks.recallSnapshot = {
+      chatKey: 'chat-snap-1',
+      isolationKey: '',
+      indexCodes: ['AM0001', 'AM0002'],
+      rowKeys: ['sheet_chronicle::id::k1'],
+      updatedAt: Date.now(),
+    };
+    const nextRes = await collectIncrementalRecallBeforeGeneration_ACU({ type: 'normal' });
+    expect(nextRes.applied).toBe(false);
+    expect(nextRes.addedRowCount).toBe(0);
+  });
+
+  it('at anchor > 0 in a V2 chat, latches strictly pre-window (anchor - 1) state while incrementally recalling pre-window rows at their latest state', async () => {
+    const initBaseline = {
+      mate: { type: 'chatSheets', version: 2 },
+      sheet_protagonist: {
+        uid: 'sheet_protagonist',
+        name: '主角信息',
+        content: [
+          ['row_id', '人物名称', '境界'],
+          ['p1', '林玄', '练气一层'],
+        ],
+        exportConfig: { enabled: false },
+      },
+      sheet_chars: {
+        uid: 'sheet_chars',
+        name: '重要角色表',
+        content: [['row_id', '姓名', '状态', '是否离场']],
+        exportConfig: {
+          enabled: true,
+          splitByRow: true,
+          entryType: 'keyword',
+          keywords: '姓名',
+          dynamicWindowEnabled: true,
+          dynamicWindowFilterColumn: '是否离场',
+          dynamicWindowFilterValue: '否',
+        },
+      },
+      sheet_chronicle: {
+        uid: 'sheet_chronicle',
+        name: '纪要表',
+        content: [['row_id', '编码索引', '概览', '纪要']],
+        exportConfig: {
+          enabled: true,
+          splitByRow: true,
+          entryType: 'keyword',
+          keywords: '编码索引',
+          extraIndexEnabled: true,
+          extraIndexEntryName: '纪要索引',
+          extraIndexColumns: ['编码索引', '概览'],
+          extraIndexColumnModes: { 编码索引: 'both', 概览: 'index_only' },
+          extraIndexInjectionTemplate: '<已发生的事件概览>\n$1\n</已发生的事件概览>',
+          injectionTemplate: '<记忆回溯>\n$1\n</记忆回溯>',
+        },
+      },
+    };
+
+    // Latest merged state (up to floor 8, inside active window [6..8])
+    const latestData = JSON.parse(JSON.stringify(initBaseline));
+    latestData.sheet_protagonist.content[1][2] = '筑基初期';
+    latestData.sheet_chars.content.push(
+      ['c1', '苏清寒', '已突破金丹（窗口内更新）', '否'],
+      ['c2', '顾长风', '已出关授艺（窗口内更新）', '是'],
+      ['c3', '沈薇', '窗口内新登场人物', '否'],
+    );
+    latestData.sheet_chronicle.content.push(
+      ['k1', 'AM0001', '窗口外旧事大比', '大比旧事详情（窗口内补充）'],
+      ['k2', 'AM0002', '窗口内新事件', '窗口内新事件详情'],
+    );
+    mocks.tableData = latestData;
+
+    mocks.chat = [
+      // floor 0 (AI1, outside window): init checkpoint
+      {
+        is_user: false,
+        is_system: false,
+        mes: '开场白。',
+        send_date: 't0',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              checkpoint: { kind: 'full', createdAt: 1, reason: 'init', data: initBaseline },
+              logEntries: [],
+            },
+          },
+        },
+      },
+      { is_user: true, is_system: false, mes: '第1轮用户输入', send_date: 't1' },
+      { is_user: false, is_system: false, mes: '第1轮AI回复', send_date: 't2' },
+      { is_user: true, is_system: false, mes: '第2轮用户输入', send_date: 't3' },
+      // floor 4 (AI3, outside window): pre-window fill
+      {
+        is_user: false,
+        is_system: false,
+        mes: '第2轮AI回复（窗口外填表落点）。',
+        send_date: 't4',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              logEntries: [
+                {
+                  seq: 1,
+                  createdAt: 2,
+                  aiFloor: 3,
+                  source: 'auto_fill',
+                  filledSheetKeys: ['sheet_protagonist', 'sheet_chars', 'sheet_chronicle'],
+                  changedSheetKeys: ['sheet_protagonist', 'sheet_chars', 'sheet_chronicle'],
+                  operations: [
+                    { kind: 'row_upsert', sheetKey: 'sheet_protagonist', rowId: 'p1', cells: ['p1', '林玄', '练气三层'] },
+                    { kind: 'row_upsert', sheetKey: 'sheet_chars', rowId: 'c1', cells: ['c1', '苏清寒', '初见师姐（窗口外状态）', '否'] },
+                    { kind: 'row_upsert', sheetKey: 'sheet_chars', rowId: 'c2', cells: ['c2', '顾长风', '闭关长老（窗口外状态）', '是'] },
+                    { kind: 'row_upsert', sheetKey: 'sheet_chronicle', rowId: 'k1', cells: ['k1', 'AM0001', '窗口外旧事大比', '大比旧事详情（窗口外状态）'] },
+                  ],
+                },
+              ],
+            },
+          },
+        },
+      },
+      { is_user: true, is_system: false, mes: '第3轮用户输入', send_date: 't5' },
+      // floor 6 (AI4 = anchorPromptStartIndex, inside active window!)
+      { is_user: false, is_system: false, mes: '窗口内首条回复：苏清寒突破金丹，林玄晋升筑基，沈薇登场。', send_date: 't6' },
+      { is_user: true, is_system: false, mes: '第4轮用户输入', send_date: 't7' },
+      // floor 8 (AI5, inside active window): in-window fill updating old rows & creating 沈薇 + AM0002
+      {
+        is_user: false,
+        is_system: false,
+        mes: '窗口内最新回复：沈薇递来请帖。',
+        send_date: 't8',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              logEntries: [
+                {
+                  seq: 2,
+                  createdAt: 3,
+                  aiFloor: 5,
+                  source: 'auto_fill',
+                  filledSheetKeys: ['sheet_protagonist', 'sheet_chars', 'sheet_chronicle'],
+                  changedSheetKeys: ['sheet_protagonist', 'sheet_chars', 'sheet_chronicle'],
+                  operations: [
+                    { kind: 'row_upsert', sheetKey: 'sheet_protagonist', rowId: 'p1', cells: ['p1', '林玄', '筑基初期'] },
+                    { kind: 'row_upsert', sheetKey: 'sheet_chars', rowId: 'c1', cells: ['c1', '苏清寒', '已突破金丹（窗口内更新）', '否'] },
+                    { kind: 'row_upsert', sheetKey: 'sheet_chars', rowId: 'c2', cells: ['c2', '顾长风', '已出关授艺（窗口内更新）', '是'] },
+                    { kind: 'row_upsert', sheetKey: 'sheet_chars', rowId: 'c3', cells: ['c3', '沈薇', '窗口内新登场人物', '否'] },
+                    { kind: 'row_upsert', sheetKey: 'sheet_chronicle', rowId: 'k1', cells: ['k1', 'AM0001', '窗口外旧事大比', '大比旧事详情（窗口内补充）'] },
+                    { kind: 'row_upsert', sheetKey: 'sheet_chronicle', rowId: 'k2', cells: ['k2', 'AM0002', '窗口内新事件', '窗口内新事件详情'] },
+                  ],
+                },
+              ],
+            },
+          },
+        },
+      },
+    ];
+
+    await setDynamicContextWindowPromptStartIndex_ACU(6, 'chat-snap-1');
+    await invalidateTableSnapshotEpoch_ACU();
+
+    // 1. Prompt Viewer sync preview uses pre-warmed anchor-1 baseline
+    armTableSnapshotPromptPass_ACU({ type: 'normal', dryRun: true });
+    const previewPrompt = {
+      dryRun: true,
+      chat: [
+        { role: 'system', content: 'Sys\n<!-- acu_cache_snapshot -->' },
+        { role: 'assistant', content: mocks.chat[6].mes },
+      ],
+    };
+    applyTableSnapshotToPromptMessages_ACU(previewPrompt);
+    expect(previewPrompt.chat[0].content).toContain('练气三层');
+    expect(previewPrompt.chat[0].content).not.toContain('筑基初期');
+    expect(previewPrompt.chat[0].content).toContain('初见师姐（窗口外状态）');
+    expect(previewPrompt.chat[0].content).not.toContain('已突破金丹');
+    expect(previewPrompt.chat[0].content).toContain('AM0001');
+    expect(previewPrompt.chat[0].content).not.toContain('AM0002');
+    expect(previewPrompt.chat[0].content).not.toContain('沈薇');
+
+    // 2. First real turn latches strict pre-window snapshot (anchor - 1 = floor 5 -> up to floor 4 fill)
+    mocks.chat.push({ is_user: true, is_system: false, mes: '继续与沈薇交谈。', send_date: 't9' });
+    const latchRes = await collectIncrementalRecallBeforeGeneration_ACU({ type: 'normal' });
+    expect(latchRes.snapshotLatched).toBe(true);
+    const saved = mocks.chatMetadata[TABLE_SNAPSHOT_METADATA_FIELD_ACU]?.byIsolation?.default;
+    expect(saved?.snapshotText).toContain('练气三层');
+    expect(saved?.snapshotText).not.toContain('筑基初期');
+    expect(saved?.snapshotText).toContain('初见师姐（窗口外状态）');
+    expect(saved?.snapshotText).not.toContain('沈薇');
+    expect(saved?.snapshotText).toContain('AM0001');
+    expect(saved?.snapshotText).not.toContain('AM0002');
+    expect(saved?.includedRowKeys).toContain('sheet_chars::id::c1');
+    expect(saved?.includedRowKeys).not.toContain('sheet_chars::id::c3');
+    expect(saved?.recallableRowKeys).toContain('sheet_chars::id::c2');
+    expect(saved?.recallableRowKeys).toContain('sheet_chronicle::id::k1');
+    expect(saved?.recallableRowKeys).not.toContain('sheet_chars::id::c3');
+    expect(saved?.recallableRowKeys).not.toContain('sheet_chronicle::id::k2');
+
+    // 3. Subsequent turn triggers incremental recall for pre-window rows (顾长风 + AM0001) at their LATEST state,
+    // while ignoring in-window new rows (沈薇 + AM0002)
+    mocks.chat.push({ is_user: false, is_system: false, mes: '沈薇离去。', send_date: 't10' });
+    mocks.chat.push({ is_user: true, is_system: false, mes: '去拜见顾长风，再问问沈薇以及 AM0001、AM0002。', send_date: 't11' });
+    const recallRes = await collectIncrementalRecallBeforeGeneration_ACU({ type: 'normal' });
+    expect(recallRes.applied).toBe(true);
+    expect(recallRes.addedRowCount).toBe(2); // ONLY 顾长风 + AM0001
+    const floor11 = mocks.chatMetadata[TABLE_SNAPSHOT_METADATA_FIELD_ACU]?.byIsolation?.default?.floorRecalls?.['11'];
+    expect(floor11?.rowKeys).toEqual(['sheet_chars::id::c2', 'sheet_chronicle::id::k1']);
+    expect(floor11?.renderedText).toContain('已出关授艺（窗口内更新）');
+    expect(floor11?.renderedText).toContain('大比旧事详情（窗口内补充）');
+    expect(floor11?.renderedText).not.toContain('沈薇');
+    expect(floor11?.renderedText).not.toContain('AM0002');
+  });
+
+  it('applies custom globalInjectionConfig.wrapperTemplate and strips outer wrapper when set to $1', async () => {
+    await setDynamicContextWindowPromptStartIndex_ACU(2, 'chat-snap-1');
+    mocks.tableData.mate = {
+      type: 'chatSheets',
+      version: 1,
+      globalInjectionConfig: {
+        readableEntryPlacement: { position: 'before_character_definition', depth: 2, order: 99981 },
+        wrapperPlacement: { position: 'before_character_definition', depth: 2, order: 99980 },
+        wrapperTemplate: '<当前档案>\n$1\n</当前档案>',
+      },
+    };
+
+    const customEpoch = await refreshTableSnapshotEpoch_ACU({ anchorPromptStartIndex: 2 });
+    expect(customEpoch.snapshotText).toContain('<当前档案>\n# 主角信息');
+    expect(customEpoch.snapshotText).toContain('</当前档案>');
+    expect(customEpoch.snapshotText).not.toContain('<最新数据与记录>');
+
+    mocks.tableData.mate.globalInjectionConfig.wrapperTemplate = '$1';
+    const bareEpoch = await refreshTableSnapshotEpoch_ACU({ anchorPromptStartIndex: 2 });
+    expect(bareEpoch.snapshotText).toContain('# 主角信息');
+    expect(bareEpoch.snapshotText).not.toContain('<最新数据与记录>');
+    expect(bareEpoch.snapshotText).not.toContain('<当前档案>');
   });
 });

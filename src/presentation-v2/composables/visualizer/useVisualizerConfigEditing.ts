@@ -21,6 +21,7 @@ import {
 import {
   DEFAULT_ENTRY_PLACEMENT_ACU,
   DEFAULT_EXTRA_INDEX_PLACEMENT_ACU,
+  DEFAULT_GLOBAL_WRAPPER_TEMPLATE_ACU,
   KEYWORD_SCAN_SCOPE_OPTIONS_ACU,
   buildDefaultGlobalInjectionConfig_ACU,
   ensureExportConfigDefaults_ACU,
@@ -420,6 +421,24 @@ export function useVisualizerConfigEditing() {
     markDirty();
   }
 
+  function getGlobalWrapperTemplate(): string {
+    return typeof (globalConfig.value as any)?.wrapperTemplate === 'string'
+      ? (globalConfig.value as any).wrapperTemplate
+      : '';
+  }
+
+  function updateGlobalWrapperTemplate(value: string): void {
+    if (!visualizer.tempData) return;
+    assertVisualizerDataOpsEditable_ACU(visualizer);
+    const cfg = getGlobalInjectionConfigFromData_ACU(visualizer.tempData, { ensureWriteBack: true });
+    cfg.wrapperTemplate = stringValue(value);
+    if (!visualizer.tempData.mate || typeof visualizer.tempData.mate !== 'object') {
+      visualizer.tempData.mate = { type: 'chatSheets', version: 1 };
+    }
+    visualizer.tempData.mate.globalInjectionConfig = cfg;
+    markDirty();
+  }
+
   return {
     isSQLite,
     currentSheet,
@@ -432,6 +451,7 @@ export function useVisualizerConfigEditing() {
     apiPresetOptions,
     currentTableApiPreset,
     globalConfig,
+    defaultGlobalWrapperTemplate: DEFAULT_GLOBAL_WRAPPER_TEMPLATE_ACU,
     placementOptions,
     placementRoleOptions,
     entryTypeOptions,
@@ -453,5 +473,7 @@ export function useVisualizerConfigEditing() {
     setExtraIndexColumnMode,
     getGlobalPlacement,
     updateGlobalPlacement,
+    getGlobalWrapperTemplate,
+    updateGlobalWrapperTemplate,
   };
 }

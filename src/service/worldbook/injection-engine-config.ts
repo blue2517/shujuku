@@ -168,11 +168,72 @@ export function buildDefaultExportConfig_ACU(tableName = '') {
     };
 }
 
+export const DEFAULT_GLOBAL_WRAPPER_START_ACU =
+    '<最新数据与记录>\n以下是在这个时间点，当前场景下剧情相关的最新数据与记录，你在进行剧情分析时必须以此最新的数据为准，以下数据与记录的优先级高于其他任何背景设定：';
+export const DEFAULT_GLOBAL_WRAPPER_END_ACU = '</最新数据与记录>';
+export const DEFAULT_GLOBAL_WRAPPER_TEMPLATE_ACU =
+    `${DEFAULT_GLOBAL_WRAPPER_START_ACU}\n\n$1\n\n${DEFAULT_GLOBAL_WRAPPER_END_ACU}`;
+
+/**
+ * 解析全局包裹模板为世界书 WrapperStart / WrapperEnd 两段内容：
+ * - 留空（或全空白）：沿用默认 <最新数据与记录> 包裹文案；
+ * - 含 $1：按第一个 $1 拆分为前缀与后缀；若填为 "$1" 则前后缀均为空（不生成包裹条目）；
+ * - 非空但不含 $1：视为仅自定义前置引导文案，后缀为空。
+ */
+export function resolveGlobalWrapperParts_ACU(wrapperTemplate?: string | null): { start: string; end: string } {
+    const raw = typeof wrapperTemplate === 'string' ? wrapperTemplate : '';
+    const trimmed = raw.trim();
+    if (!trimmed) {
+        return {
+            start: `${DEFAULT_GLOBAL_WRAPPER_START_ACU}\n\n`,
+            end: DEFAULT_GLOBAL_WRAPPER_END_ACU,
+        };
+    }
+    const markerIndex = trimmed.indexOf('$1');
+    if (markerIndex === -1) {
+        return {
+            start: `${trimmed}\n\n`,
+            end: '',
+        };
+    }
+    const startPart = trimmed.slice(0, markerIndex);
+    const endPart = trimmed.slice(markerIndex + 2);
+    return {
+        start: startPart.trim() ? startPart.replace(/^\s+/, '') : '',
+        end: endPart.trim() ? endPart.trim() : '',
+    };
+}
+
+/**
+ * 用全局包裹模板包裹合并后的全局表格正文（供表格快照锁存等单块输出场景使用）：
+ * - 留空（或全空白）：沿用默认 <最新数据与记录> 包裹；
+ * - 含 $1：将第一个 $1 替换为正文（填 "$1" 时直接输出正文，无外层包裹）；
+ * - 非空但不含 $1：将模板作为前缀拼在正文之前。
+ */
+export function applyGlobalWrapperTemplate_ACU(
+    wrapperTemplate: string | null | undefined,
+    bodyMarkdown: string,
+): string {
+    const trimmedBody = String(bodyMarkdown || '').trim();
+    if (!trimmedBody) return '';
+    const raw = typeof wrapperTemplate === 'string' ? wrapperTemplate : '';
+    const trimmedTpl = raw.trim();
+    if (!trimmedTpl) {
+        return `${DEFAULT_GLOBAL_WRAPPER_START_ACU}\n\n${trimmedBody}\n\n${DEFAULT_GLOBAL_WRAPPER_END_ACU}`;
+    }
+    const markerIndex = trimmedTpl.indexOf('$1');
+    if (markerIndex === -1) {
+        return `${trimmedTpl}\n\n${trimmedBody}`;
+    }
+    return `${trimmedTpl.slice(0, markerIndex)}${trimmedBody}${trimmedTpl.slice(markerIndex + 2)}`.trim();
+}
+
 export function buildDefaultGlobalInjectionConfig_ACU() {
     return {
         // [修复] 使用 API 期望的正确值 before_character_definition
         readableEntryPlacement: { position: 'before_character_definition', depth: 2, order: 99981 },
         wrapperPlacement: { position: 'before_character_definition', depth: 2, order: 99980 },
+        wrapperTemplate: '',
     };
 }
 
@@ -182,6 +243,7 @@ export function ensureGlobalInjectionConfigDefaults_ACU(rawConfig: any) {
     return {
         readableEntryPlacement: normalizePlacementConfig_ACU(raw.readableEntryPlacement, base.readableEntryPlacement),
         wrapperPlacement: normalizePlacementConfig_ACU(raw.wrapperPlacement, base.wrapperPlacement),
+        wrapperTemplate: typeof raw.wrapperTemplate === 'string' ? raw.wrapperTemplate : base.wrapperTemplate,
     };
 }
 
@@ -197,6 +259,7 @@ export function getGlobalInjectionConfigFromData_ACU(dataObj: any, { ensureWrite
     return {
         readableEntryPlacement: normalizePlacementConfig_ACU(cfg.readableEntryPlacement, defaults.readableEntryPlacement),
         wrapperPlacement: normalizePlacementConfig_ACU(cfg.wrapperPlacement, defaults.wrapperPlacement),
+        wrapperTemplate: cfg.wrapperTemplate,
     };
 }
 

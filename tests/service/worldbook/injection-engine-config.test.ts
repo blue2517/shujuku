@@ -17,6 +17,11 @@ import {
   buildDefaultGlobalInjectionConfig_ACU,
   ensureGlobalInjectionConfigDefaults_ACU,
   getGlobalInjectionConfigFromData_ACU,
+  DEFAULT_GLOBAL_WRAPPER_START_ACU,
+  DEFAULT_GLOBAL_WRAPPER_END_ACU,
+  DEFAULT_GLOBAL_WRAPPER_TEMPLATE_ACU,
+  resolveGlobalWrapperParts_ACU,
+  applyGlobalWrapperTemplate_ACU,
   ensureExportConfigDefaults_ACU,
   ensureSheetExportConfigDefaults_ACU,
   applyPlacementToEntry_ACU,
@@ -278,6 +283,7 @@ describe('buildDefaultGlobalInjectionConfig_ACU', () => {
     const config = buildDefaultGlobalInjectionConfig_ACU();
     expect(config.readableEntryPlacement.position).toBe('before_character_definition');
     expect(config.wrapperPlacement.position).toBe('before_character_definition');
+    expect(config.wrapperTemplate).toBe('');
   });
 });
 
@@ -286,15 +292,64 @@ describe('ensureGlobalInjectionConfigDefaults_ACU', () => {
   it('null 输入返回默认值', () => {
     const result = ensureGlobalInjectionConfigDefaults_ACU(null);
     expect(result.readableEntryPlacement.position).toBe('before_character_definition');
+    expect(result.wrapperTemplate).toBe('');
   });
 
-  it('部分输入补全缺失字段', () => {
+  it('部分输入补全缺失字段并保留合法 wrapperTemplate', () => {
     const result = ensureGlobalInjectionConfigDefaults_ACU({
       readableEntryPlacement: { position: 'at_depth_as_system', depth: 5, order: 100 },
+      wrapperTemplate: '<状态>\n$1\n</状态>',
     });
     expect(result.readableEntryPlacement.position).toBe('at_depth_as_system');
     expect(result.readableEntryPlacement.depth).toBe(5);
     expect(result.wrapperPlacement.position).toBe('before_character_definition');
+    expect(result.wrapperTemplate).toBe('<状态>\n$1\n</状态>');
+  });
+});
+
+// ═══ resolveGlobalWrapperParts_ACU & applyGlobalWrapperTemplate_ACU ═══
+describe('全局包裹模板解析与应用', () => {
+  it('留空或纯空白沿用默认 <最新数据与记录> 包裹文案', () => {
+    expect(resolveGlobalWrapperParts_ACU('')).toEqual({
+      start: `${DEFAULT_GLOBAL_WRAPPER_START_ACU}\n\n`,
+      end: DEFAULT_GLOBAL_WRAPPER_END_ACU,
+    });
+    expect(resolveGlobalWrapperParts_ACU('   \n  ')).toEqual({
+      start: `${DEFAULT_GLOBAL_WRAPPER_START_ACU}\n\n`,
+      end: DEFAULT_GLOBAL_WRAPPER_END_ACU,
+    });
+    expect(applyGlobalWrapperTemplate_ACU('', '# 主角信息\n\n| A |\n|---|\n| 1 |')).toBe(
+      `${DEFAULT_GLOBAL_WRAPPER_START_ACU}\n\n# 主角信息\n\n| A |\n|---|\n| 1 |\n\n${DEFAULT_GLOBAL_WRAPPER_END_ACU}`,
+    );
+    expect(DEFAULT_GLOBAL_WRAPPER_TEMPLATE_ACU).toContain('$1');
+  });
+
+  it('填成 $1 时去掉外层包裹（世界书前后缀为空，快照直出正文）', () => {
+    expect(resolveGlobalWrapperParts_ACU('$1')).toEqual({ start: '', end: '' });
+    expect(resolveGlobalWrapperParts_ACU('  $1  ')).toEqual({ start: '', end: '' });
+    expect(applyGlobalWrapperTemplate_ACU('$1', '# 主角信息\n\n| A |\n|---|\n| 1 |')).toBe(
+      '# 主角信息\n\n| A |\n|---|\n| 1 |',
+    );
+  });
+
+  it('自定义含 $1 模板正确拆分前后缀并安全替换包含 $& 的正文', () => {
+    expect(resolveGlobalWrapperParts_ACU('<实时面板>\n\n$1\n\n</实时面板>')).toEqual({
+      start: '<实时面板>\n\n',
+      end: '</实时面板>',
+    });
+    expect(applyGlobalWrapperTemplate_ACU('<实时面板>\n$1\n</实时面板>', '价格 $& 100')).toBe(
+      '<实时面板>\n价格 $& 100\n</实时面板>',
+    );
+  });
+
+  it('非空但未写 $1 时仅作为前缀引导文案', () => {
+    expect(resolveGlobalWrapperParts_ACU('以下是当前角色状态：')).toEqual({
+      start: '以下是当前角色状态：\n\n',
+      end: '',
+    });
+    expect(applyGlobalWrapperTemplate_ACU('以下是当前角色状态：', '# 主角信息')).toBe(
+      '以下是当前角色状态：\n\n# 主角信息',
+    );
   });
 });
 

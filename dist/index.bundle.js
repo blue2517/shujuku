@@ -818,7 +818,8 @@
                 position: "before_char",
                 depth: 2,
                 order: 99980
-            }
+            },
+            wrapperTemplate: ""
         }
     };
 
@@ -4843,11 +4844,65 @@ $CONTENT
             dynamicWindowPreventDuplicateInsert: false,
         };
     }
+    const DEFAULT_GLOBAL_WRAPPER_START_ACU = '<最新数据与记录>\n以下是在这个时间点，当前场景下剧情相关的最新数据与记录，你在进行剧情分析时必须以此最新的数据为准，以下数据与记录的优先级高于其他任何背景设定：';
+    const DEFAULT_GLOBAL_WRAPPER_END_ACU = '</最新数据与记录>';
+    const DEFAULT_GLOBAL_WRAPPER_TEMPLATE_ACU = `${DEFAULT_GLOBAL_WRAPPER_START_ACU}\n\n$1\n\n${DEFAULT_GLOBAL_WRAPPER_END_ACU}`;
+    /**
+     * 解析全局包裹模板为世界书 WrapperStart / WrapperEnd 两段内容：
+     * - 留空（或全空白）：沿用默认 <最新数据与记录> 包裹文案；
+     * - 含 $1：按第一个 $1 拆分为前缀与后缀；若填为 "$1" 则前后缀均为空（不生成包裹条目）；
+     * - 非空但不含 $1：视为仅自定义前置引导文案，后缀为空。
+     */
+    function resolveGlobalWrapperParts_ACU(wrapperTemplate) {
+        const raw = typeof wrapperTemplate === 'string' ? wrapperTemplate : '';
+        const trimmed = raw.trim();
+        if (!trimmed) {
+            return {
+                start: `${DEFAULT_GLOBAL_WRAPPER_START_ACU}\n\n`,
+                end: DEFAULT_GLOBAL_WRAPPER_END_ACU,
+            };
+        }
+        const markerIndex = trimmed.indexOf('$1');
+        if (markerIndex === -1) {
+            return {
+                start: `${trimmed}\n\n`,
+                end: '',
+            };
+        }
+        const startPart = trimmed.slice(0, markerIndex);
+        const endPart = trimmed.slice(markerIndex + 2);
+        return {
+            start: startPart.trim() ? startPart.replace(/^\s+/, '') : '',
+            end: endPart.trim() ? endPart.trim() : '',
+        };
+    }
+    /**
+     * 用全局包裹模板包裹合并后的全局表格正文（供表格快照锁存等单块输出场景使用）：
+     * - 留空（或全空白）：沿用默认 <最新数据与记录> 包裹；
+     * - 含 $1：将第一个 $1 替换为正文（填 "$1" 时直接输出正文，无外层包裹）；
+     * - 非空但不含 $1：将模板作为前缀拼在正文之前。
+     */
+    function applyGlobalWrapperTemplate_ACU(wrapperTemplate, bodyMarkdown) {
+        const trimmedBody = String(bodyMarkdown || '').trim();
+        if (!trimmedBody)
+            return '';
+        const raw = typeof wrapperTemplate === 'string' ? wrapperTemplate : '';
+        const trimmedTpl = raw.trim();
+        if (!trimmedTpl) {
+            return `${DEFAULT_GLOBAL_WRAPPER_START_ACU}\n\n${trimmedBody}\n\n${DEFAULT_GLOBAL_WRAPPER_END_ACU}`;
+        }
+        const markerIndex = trimmedTpl.indexOf('$1');
+        if (markerIndex === -1) {
+            return `${trimmedTpl}\n\n${trimmedBody}`;
+        }
+        return `${trimmedTpl.slice(0, markerIndex)}${trimmedBody}${trimmedTpl.slice(markerIndex + 2)}`.trim();
+    }
     function buildDefaultGlobalInjectionConfig_ACU() {
         return {
             // [修复] 使用 API 期望的正确值 before_character_definition
             readableEntryPlacement: { position: 'before_character_definition', depth: 2, order: 99981 },
             wrapperPlacement: { position: 'before_character_definition', depth: 2, order: 99980 },
+            wrapperTemplate: '',
         };
     }
     function ensureGlobalInjectionConfigDefaults_ACU(rawConfig) {
@@ -4856,6 +4911,7 @@ $CONTENT
         return {
             readableEntryPlacement: normalizePlacementConfig_ACU(raw.readableEntryPlacement, base.readableEntryPlacement),
             wrapperPlacement: normalizePlacementConfig_ACU(raw.wrapperPlacement, base.wrapperPlacement),
+            wrapperTemplate: typeof raw.wrapperTemplate === 'string' ? raw.wrapperTemplate : base.wrapperTemplate,
         };
     }
     function getGlobalInjectionConfigFromData_ACU(dataObj, { ensureWriteBack = false } = {}) {
@@ -4873,6 +4929,7 @@ $CONTENT
         return {
             readableEntryPlacement: normalizePlacementConfig_ACU(cfg.readableEntryPlacement, defaults.readableEntryPlacement),
             wrapperPlacement: normalizePlacementConfig_ACU(cfg.wrapperPlacement, defaults.wrapperPlacement),
+            wrapperTemplate: cfg.wrapperTemplate,
         };
     }
     function ensureExportConfigDefaults_ACU(exportConfig, tableName = '') {
@@ -77578,6 +77635,160 @@ $CONTENT
     function findKeepStartIndexForAiFloor_ACU(_chat, aiIndex, lowerBound) {
         return Math.max(lowerBound, aiIndex);
     }
+    function getSafeIsolationKeyForWindow_ACU(isolationKey) {
+        if (typeof isolationKey === 'string')
+            return isolationKey;
+        try {
+            if (typeof getCurrentIsolationKey_ACU === 'function') {
+                return String(getCurrentIsolationKey_ACU() || '');
+            }
+        }
+        catch (_) { }
+        return '';
+    }
+    function getSafeAutoUpdateFrequencyForWindow_ACU() {
+        try {
+            const raw = Number(settings_ACU?.autoUpdateFrequency);
+            return Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : 2;
+        }
+        catch (_) {
+            return 2;
+        }
+    }
+    /**
+     * 判断某条 AI 楼层是否是“已完成一次填表提交”的填表边界楼层。
+     * 用于在多楼层合填（如每 2 层填一次）时，将动态上下文窗口锚点对齐到最近的填表落点，
+     * 避免窗口外遗漏未填表的孤立楼层，同时也避免窗口内刚出现的新楼层提前泄露进锁存快照。
+     */
+    function isTableFillBoundaryMessage_ACU(msg, isolationKey) {
+        if (!msg || typeof msg !== 'object' || msg.is_user === true)
+            return false;
+        const resolvedIso = getSafeIsolationKeyForWindow_ACU(isolationKey);
+        const tagData = readIsolatedTagData_ACU(msg, resolvedIso);
+        if (!tagData || typeof tagData !== 'object')
+            return false;
+        if (isV2TagData_ACU(tagData)) {
+            const frame = tagData.storageFrame;
+            const logEntries = Array.isArray(frame?.logEntries) ? frame.logEntries : [];
+            for (const entry of logEntries) {
+                if (!entry || typeof entry !== 'object')
+                    continue;
+                if (Array.isArray(entry.filledSheetKeys) && entry.filledSheetKeys.length > 0)
+                    return true;
+                if (entry.source === 'auto_fill' || entry.source === 'manual_fill' || entry.source === 'group_fill')
+                    return true;
+            }
+            const ckpt = frame?.checkpoint;
+            if (ckpt && ckpt.kind === 'full') {
+                if (Array.isArray(ckpt.event?.filledSheetKeys) && ckpt.event.filledSheetKeys.length > 0)
+                    return true;
+                if (ckpt.reason && ckpt.reason !== 'init' && ckpt.reason !== 'schema_change')
+                    return true;
+            }
+            const perSheet = frame?.perSheetCheckpoints;
+            if (perSheet && typeof perSheet === 'object') {
+                for (const sc of Object.values(perSheet)) {
+                    if (Array.isArray(sc?.event?.filledSheetKeys) && sc.event.filledSheetKeys.length > 0)
+                        return true;
+                }
+            }
+            return false;
+        }
+        if (isDeltaTagData_ACU(tagData))
+            return true;
+        if (Array.isArray(tagData.modifiedKeys) && tagData.modifiedKeys.length > 0)
+            return true;
+        if (Array.isArray(tagData.updateGroupKeys) && tagData.updateGroupKeys.length > 0)
+            return true;
+        return false;
+    }
+    /**
+     * 将候选窗口起点（anchorPromptStartIndex）对齐到已完成的填表边界，处理多楼层合填跨界情况：
+     * - 若紧邻窗口前的最后一条被省略 AI 楼层本身已是填表落点，则无需偏移；
+     * - 否则优先向前回退到上一次填表落点之后的下一条 AI 楼层（多保留 1~(F-1) 轮，确保窗口外零遗漏、窗口内零提前剧透）；
+     * - 仅当向前回退会突破 maxAiRounds 空间上限（如 N=6、M=5）时，兜底向前推进到最近一次填表落点之后。
+     */
+    function alignPromptStartIndexToFillBoundary_ACU(chat, rawKeepStartIndex, options) {
+        const lowerBound = Math.max(0, Math.floor(options.lowerBound));
+        const clampedRaw = Math.max(lowerBound, Math.floor(rawKeepStartIndex));
+        if (clampedRaw <= 0 || !Array.isArray(chat) || chat.length === 0) {
+            return { promptStartIndex: clampedRaw, aligned: false, direction: 'none' };
+        }
+        const endIdx = Math.min(chat.length - 1, Math.floor(options.completedEndIndex));
+        const allAiIndices = [];
+        for (let i = 0; i <= endIdx; i += 1) {
+            const msg = chat[i];
+            if (!msg || isMessageUserManuallyHidden_ACU(chat, i, msg))
+                continue;
+            if (isCountableAiMessage_ACU(msg)) {
+                allAiIndices.push(i);
+            }
+        }
+        const rawPos = allAiIndices.findIndex((idx) => idx >= clampedRaw);
+        if (rawPos <= 0) {
+            return { promptStartIndex: clampedRaw, aligned: false, direction: 'none' };
+        }
+        const resolvedIso = getSafeIsolationKeyForWindow_ACU(options.isolationKey);
+        const prevAiIndex = allAiIndices[rawPos - 1];
+        if (isTableFillBoundaryMessage_ACU(chat[prevAiIndex], resolvedIso)) {
+            return { promptStartIndex: clampedRaw, aligned: false, direction: 'none' };
+        }
+        let lastFillPos = -1;
+        for (let p = rawPos - 2; p >= 0; p -= 1) {
+            if (isTableFillBoundaryMessage_ACU(chat[allAiIndices[p]], resolvedIso)) {
+                lastFillPos = p;
+                break;
+            }
+        }
+        let nextFillPos = -1;
+        for (let p = rawPos; p < allAiIndices.length; p += 1) {
+            if (isTableFillBoundaryMessage_ACU(chat[allAiIndices[p]], resolvedIso)) {
+                nextFillPos = p;
+                break;
+            }
+        }
+        if (lastFillPos < 0 && nextFillPos < 0) {
+            return { promptStartIndex: clampedRaw, aligned: false, direction: 'none' };
+        }
+        const maxAllowedActive = options.allowEqualMax
+            ? options.maxAiRounds
+            : Math.max(options.keepAiRounds, options.maxAiRounds - 1);
+        const autoFreqGap = Math.max(1, getSafeAutoUpdateFrequencyForWindow_ACU() - 1);
+        // 优先向前回退（多保留跨界的 1~(F-1) 轮），保证不低于 keepAiRounds 且窗口外 0 遗漏、窗口内 0 提前泄露
+        if (lastFillPos >= 0) {
+            const alignedBackPos = lastFillPos + 1;
+            const alignedBackIndex = allAiIndices[alignedBackPos];
+            const clampedBackIndex = Math.max(lowerBound, alignedBackIndex);
+            const activeAfterBack = allAiIndices.filter((idx) => idx >= clampedBackIndex).length;
+            const extraRounds = rawPos - alignedBackPos;
+            const hasCrossBoundaryBatch = nextFillPos >= rawPos;
+            const batchSpan = hasCrossBoundaryBatch ? (nextFillPos - lastFillPos) : 0;
+            const withinBatchPolicy = hasCrossBoundaryBatch
+                ? (batchSpan <= options.maxAiRounds)
+                : (extraRounds <= autoFreqGap);
+            if (clampedBackIndex < clampedRaw && withinBatchPolicy && activeAfterBack <= maxAllowedActive) {
+                return {
+                    promptStartIndex: clampedBackIndex,
+                    aligned: true,
+                    direction: 'backward',
+                };
+            }
+        }
+        // 兜底：若向前回退无空间（如 N=6、M=5 或此前无填表记录），且前方近期有填表落点，向前对齐到该落点之后
+        if (nextFillPos >= rawPos && nextFillPos < allAiIndices.length - 1) {
+            const alignedForwardPos = nextFillPos + 1;
+            const forwardDrop = alignedForwardPos - rawPos;
+            const activeAfterForward = allAiIndices.length - alignedForwardPos;
+            if (forwardDrop <= autoFreqGap && activeAfterForward >= 1) {
+                return {
+                    promptStartIndex: Math.max(lowerBound, allAiIndices[alignedForwardPos]),
+                    aligned: true,
+                    direction: 'forward',
+                };
+            }
+        }
+        return { promptStartIndex: clampedRaw, aligned: false, direction: 'none' };
+    }
     /**
      * 纯函数：按照「满 N 截回 M」的正常运行锯齿周期，从当前总 AI 轮数反推此时理应活跃的轮数与起点锚点。
      * 不读取既有 promptStartIndex，避免在删楼越界自动重算时产生递归。
@@ -77624,9 +77835,18 @@ $CONTENT
             };
         }
         const step = maxAiRounds - keepAiRounds + 1;
-        const targetActiveAiRounds = keepAiRounds + ((totalAiRounds - maxAiRounds - 1) % step);
-        const oldestKeptAiIndex = eligibleAiIndices[totalAiRounds - targetActiveAiRounds];
-        const targetPromptStartIndex = findKeepStartIndexForAiFloor_ACU(safeChat, oldestKeptAiIndex, boundaryStartIndex);
+        const rawTargetActiveAiRounds = keepAiRounds + ((totalAiRounds - maxAiRounds - 1) % step);
+        const oldestKeptAiIndex = eligibleAiIndices[totalAiRounds - rawTargetActiveAiRounds];
+        const rawPromptStartIndex = findKeepStartIndexForAiFloor_ACU(safeChat, oldestKeptAiIndex, boundaryStartIndex);
+        const aligned = alignPromptStartIndexToFillBoundary_ACU(safeChat, rawPromptStartIndex, {
+            lowerBound: boundaryStartIndex,
+            completedEndIndex,
+            maxAiRounds,
+            keepAiRounds,
+            allowEqualMax: true,
+        });
+        const targetPromptStartIndex = aligned.promptStartIndex;
+        const targetActiveAiRounds = eligibleAiIndices.filter((idx) => idx >= targetPromptStartIndex).length;
         return {
             totalAiRounds,
             targetActiveAiRounds,
@@ -77825,7 +78045,15 @@ $CONTENT
             };
         }
         const oldestKeptAiIndex = stats.activeAiIndices[stats.activeAiIndices.length - keepAiRounds];
-        const keepStartIndex = findKeepStartIndexForAiFloor_ACU(safeChat, oldestKeptAiIndex, stats.promptStartIndex);
+        const rawKeepStartIndex = findKeepStartIndexForAiFloor_ACU(safeChat, oldestKeptAiIndex, stats.promptStartIndex);
+        const aligned = alignPromptStartIndexToFillBoundary_ACU(safeChat, rawKeepStartIndex, {
+            lowerBound: stats.promptStartIndex,
+            completedEndIndex: stats.completedEndIndex,
+            maxAiRounds,
+            keepAiRounds,
+            allowEqualMax: false,
+        });
+        const keepStartIndex = aligned.promptStartIndex;
         const newlyExcludedCount = Math.max(0, keepStartIndex - stats.promptStartIndex);
         const reason = manualTriggered
             ? 'manual'
@@ -81721,6 +81949,7 @@ $CONTENT
                 const globalDefaults = buildDefaultGlobalInjectionConfig_ACU();
                 const globalFixedEntryPlacement = normalizePlacementConfig_ACU(globalCfgFromData?.readableEntryPlacement, globalDefaults.readableEntryPlacement);
                 const globalFixedIndexPlacement = normalizePlacementConfig_ACU(globalCfgFromData?.wrapperPlacement, globalDefaults.wrapperPlacement);
+                const { start: wrapperStartContent, end: wrapperEndContent } = resolveGlobalWrapperParts_ACU(globalCfgFromData?.wrapperTemplate);
                 const summaryCfg = ensureExportConfigDefaults_ACU(summaryTable?.exportConfig, summaryTable?.name || '总结表');
                 const summaryFixedEntryPlacement = normalizePlacementConfig_ACU(summaryCfg.fixedEntryPlacement, getFixedPlacementDefaultsForTable_ACU(summaryTable?.name || '总结表').entry);
                 const summaryFixedIndexPlacement = normalizePlacementConfig_ACU(summaryCfg.fixedIndexPlacement, getFixedPlacementDefaultsForTable_ACU(summaryTable?.name || '总结表').index);
@@ -81807,10 +82036,15 @@ $CONTENT
                     await createLorebookEntries_ACU(primaryLorebookName, [newDb2Entry]);
                     logDebug_ACU('Global readable lorebook entry not found. Created a new one.');
                 }
-                // [新增] 创建 WrapperStart 条目
+                // [新增] 创建/更新/清理 WrapperStart 条目
                 const wrapperStartEntry = entries.find(e => e.comment === WRAPPER_START_COMMENT);
-                const wrapperStartContent = '<最新数据与记录>\n以下是在这个时间点，当前场景下剧情相关的最新数据与记录，你在进行剧情分析时必须以此最新的数据为准，以下数据与记录的优先级高于其他任何背景设定：\n\n';
-                if (!wrapperStartEntry) {
+                if (!wrapperStartContent) {
+                    if (wrapperStartEntry) {
+                        await deleteLorebookEntries_ACU(primaryLorebookName, [wrapperStartEntry.uid]);
+                        logDebug_ACU('Deleted wrapper start entry because global wrapperTemplate has no prefix.');
+                    }
+                }
+                else if (!wrapperStartEntry) {
                     await createLorebookEntries_ACU(primaryLorebookName, [applyPlacementToEntry_ACU({
                             comment: WRAPPER_START_COMMENT,
                             content: wrapperStartContent,
@@ -81956,11 +82190,16 @@ $CONTENT
                         }
                     }
                 } // end of hasSummaryData
-                // [新增] 创建 WrapperEnd 条目
+                // [新增] 创建/更新/清理 WrapperEnd 条目
                 // [修复2026-03-29] 使用 globalWrapperBlockBase + 2 作为 wrapperEndOrder（已在上方通过 allocConsecutiveOrderBlock_ACU 分配）
                 const wrapperEndEntry = entries.find(e => e.comment === WRAPPER_END_COMMENT);
-                const wrapperEndContent = '</最新数据与记录>';
-                if (!wrapperEndEntry) {
+                if (!wrapperEndContent) {
+                    if (wrapperEndEntry) {
+                        await deleteLorebookEntries_ACU(primaryLorebookName, [wrapperEndEntry.uid]);
+                        logDebug_ACU('Deleted wrapper end entry because global wrapperTemplate has no suffix.');
+                    }
+                }
+                else if (!wrapperEndEntry) {
                     await createLorebookEntries_ACU(primaryLorebookName, [applyPlacementToEntry_ACU({
                             comment: WRAPPER_END_COMMENT,
                             content: wrapperEndContent,
@@ -106502,14 +106741,13 @@ $CONTENT
     const ACU_RECALL_START_TAG_ACU = '<!-- acu_recall_start -->';
     const ACU_RECALL_END_TAG_ACU = '<!-- acu_recall_end -->';
     const ACU_RECALL_MARKER_RE_ACU = /<!--\s*acu_recall_(?:start|end)\s*-->/i;
-    const TABLE_SNAPSHOT_STATE_VERSION_ACU = 4;
+    const TABLE_SNAPSHOT_STATE_VERSION_ACU = 5;
     const DYNAMIC_CONTEXT_START_RE_ACU = /<!--\s*dynamic_context_start\s*-->/i;
     const PROMPT_PASS_FAILSAFE_TIMEOUT_MS_ACU = 60000;
-    const READABLE_WRAPPER_START_ACU = '<最新数据与记录>\n以下是在这个时间点，当前场景下剧情相关的最新数据与记录，你在进行剧情分析时必须以此最新的数据为准，以下数据与记录的优先级高于其他任何背景设定：';
-    const READABLE_WRAPPER_END_ACU = '</最新数据与记录>';
     const LEGACY_MEMORY_WRAPPER_START_ACU = '<过往记忆>\n\n以下是你回忆起的跟当前剧情有关的过往的记忆，你要特地注意该记忆所标注的时间，以及分析与当前剧情的相关性，完美地将其融入本轮的剧情编写中：';
     const LEGACY_MEMORY_WRAPPER_END_ACU = '</过往记忆>';
     const epochStateByScope_ACU = new Map();
+    const preWindowBaselineCacheByScope_ACU = new Map();
     let activePromptPass_ACU = null;
     function getLiveChatMetadata_ACU() {
         const api = SillyTavern_API_ACU;
@@ -106552,9 +106790,14 @@ $CONTENT
         const runtimeChatId = String(currentChatFileIdentifier_ACU || '').trim();
         return runtimeChatId || '__default_chat__';
     }
+    function getRawIsolationKey_ACU(isolationKey) {
+        if (isolationKey !== undefined) {
+            return String(isolationKey);
+        }
+        return String(getCurrentIsolationKey_ACU() || '');
+    }
     function getResolvedIsolationKey_ACU(isolationKey) {
-        const raw = isolationKey !== undefined ? isolationKey : getCurrentIsolationKey_ACU();
-        return normalizeSummaryVectorIsolationKey_ACU(raw);
+        return normalizeSummaryVectorIsolationKey_ACU(getRawIsolationKey_ACU(isolationKey));
     }
     function makeScopeKey_ACU(chatKey, isolationKey) {
         return `${chatKey}::${isolationKey}`;
@@ -106562,10 +106805,168 @@ $CONTENT
     function __resetTableSnapshotCacheStateForTests_ACU() {
         disarmTableSnapshotPromptPass_ACU('test_reset');
         epochStateByScope_ACU.clear();
+        preWindowBaselineCacheByScope_ACU.clear();
     }
     function clearTableSnapshotMemoryState_ACU() {
         disarmTableSnapshotPromptPass_ACU('chat_changed');
         epochStateByScope_ACU.clear();
+        preWindowBaselineCacheByScope_ACU.clear();
+    }
+    function chatHasAnyV2Frames_ACU(chat, rawIsolationKey) {
+        if (!Array.isArray(chat) || chat.length === 0)
+            return false;
+        for (let i = 0; i < chat.length; i += 1) {
+            const msg = chat[i];
+            if (!msg || msg.is_user === true)
+                continue;
+            const tagData = readIsolatedTagData_ACU(msg, rawIsolationKey);
+            if (isV2TagData_ACU(tagData))
+                return true;
+        }
+        return false;
+    }
+    function extractInitCheckpointData_ACU(chat, rawIsolationKey) {
+        if (!Array.isArray(chat) || chat.length === 0)
+            return null;
+        const firstAiIndex = chat.findIndex((m) => m && m.is_user !== true);
+        if (firstAiIndex < 0)
+            return null;
+        const tagData = readIsolatedTagData_ACU(chat[firstAiIndex], rawIsolationKey);
+        if (!isV2TagData_ACU(tagData))
+            return null;
+        const ckpt = tagData.storageFrame?.checkpoint;
+        if (ckpt?.kind === 'full' && ckpt.reason === 'init' && ckpt.data && typeof ckpt.data === 'object') {
+            return ckpt.data;
+        }
+        return null;
+    }
+    function hasNonInitFullCheckpointAtOrAfter_ACU(chat, rawIsolationKey, minIndex) {
+        if (!Array.isArray(chat))
+            return false;
+        const start = Math.max(0, Math.floor(minIndex));
+        for (let i = start; i < chat.length; i += 1) {
+            const msg = chat[i];
+            if (!msg || msg.is_user === true)
+                continue;
+            const tagData = readIsolatedTagData_ACU(msg, rawIsolationKey);
+            if (!isV2TagData_ACU(tagData))
+                continue;
+            const ckpt = tagData.storageFrame?.checkpoint;
+            if (ckpt?.kind === 'full' && ckpt.reason !== 'init') {
+                return true;
+            }
+        }
+        return false;
+    }
+    /**
+     * 保留窗口外历史快照的行数据（content），同时将最新表的呈现/导出配置（exportConfig、globalInjectionConfig、orderNo）
+     * 同步到历史快照上，并剔除当前已被隐藏/删除的旧表，确保用户最新的导出设置始终生效且绝不引入窗口内新增行。
+     */
+    function syncPreWindowConfigFromLatest_ACU(preWindowData, latestData) {
+        if (!preWindowData || typeof preWindowData !== 'object')
+            return null;
+        const cloned = JSON.parse(JSON.stringify(preWindowData));
+        const hasLatestSheets = Boolean(latestData && typeof latestData === 'object'
+            && Object.keys(latestData).some((k) => k.startsWith('sheet_')));
+        if (latestData && typeof latestData === 'object' && latestData.mate?.globalInjectionConfig) {
+            cloned.mate = {
+                ...(cloned.mate && typeof cloned.mate === 'object' ? cloned.mate : {}),
+                globalInjectionConfig: JSON.parse(JSON.stringify(latestData.mate.globalInjectionConfig)),
+            };
+        }
+        for (const key of Object.keys(cloned)) {
+            if (!key.startsWith('sheet_'))
+                continue;
+            const sheet = cloned[key];
+            if (!sheet || typeof sheet !== 'object')
+                continue;
+            if (Array.isArray(sheet.content) && Array.isArray(sheet.content[0]) && sheet.content[0][0] === null) {
+                sheet.content[0][0] = 'row_id';
+            }
+            if (hasLatestSheets) {
+                const latestSheet = latestData[key];
+                if (!latestSheet || typeof latestSheet !== 'object') {
+                    delete cloned[key];
+                    continue;
+                }
+                if (latestSheet.exportConfig && typeof latestSheet.exportConfig === 'object') {
+                    sheet.exportConfig = JSON.parse(JSON.stringify(latestSheet.exportConfig));
+                }
+                if (Number.isFinite(latestSheet.orderNo)) {
+                    sheet.orderNo = latestSheet.orderNo;
+                }
+            }
+        }
+        return cloned;
+    }
+    /**
+     * 解析严格窗口外边界（anchorPromptStartIndex - 1）的表格状态作为 Epoch 锁存快照基线：
+     * - anchor === 0（所有楼层均在活跃窗口内）：仅保留开场白模板 init 基底（无则为空），窗口内新增条目不进快照也不进增量召回；
+     * - anchor > 0（已省略 [0..anchor-1]）：只读回放 V2 历史帧至 maxMessageIndex = anchor - 1，严格衔接窗口原文起点；
+     * - 非 V2 历史或被 compaction 折叠无法回放历史边界时，安全降级回 fallbackMergedData。
+     */
+    async function resolvePreWindowSnapshotSourceData_ACU(options) {
+        const { chat, anchorPromptStartIndex, chatKey, rawIsolationKey, normalizedIsolationKey, fallbackMergedData, } = options;
+        const scopeKey = makeScopeKey_ACU(chatKey, normalizedIsolationKey);
+        const cacheAndReturn = (data, source) => {
+            preWindowBaselineCacheByScope_ACU.set(scopeKey, {
+                anchorPromptStartIndex,
+                chatLength: Array.isArray(chat) ? chat.length : 0,
+                data,
+                source,
+            });
+            return { data, source };
+        };
+        if (!chatHasAnyV2Frames_ACU(chat, rawIsolationKey)) {
+            return cacheAndReturn(fallbackMergedData ?? null, 'fallback_latest');
+        }
+        if (anchorPromptStartIndex <= 0) {
+            const initData = extractInitCheckpointData_ACU(chat, rawIsolationKey);
+            if (initData) {
+                return cacheAndReturn(syncPreWindowConfigFromLatest_ACU(initData, fallbackMergedData), 'init_checkpoint');
+            }
+            return cacheAndReturn(null, 'empty_pre_window');
+        }
+        const boundaryIndex = anchorPromptStartIndex - 1;
+        try {
+            const preWindowData = await loadTableStateFromFramesV2_ACU(chat, rawIsolationKey, {
+                maxMessageIndex: boundaryIndex,
+                updateRuntimeState: false,
+                allowTemporaryTemplateBaseline: false,
+            });
+            if (preWindowData && typeof preWindowData === 'object') {
+                return cacheAndReturn(syncPreWindowConfigFromLatest_ACU(preWindowData, fallbackMergedData), 'pre_window_v2');
+            }
+        }
+        catch (error) {
+            logWarn_ACU(`[表格快照缓存] 回放窗口外历史边界 (maxMessageIndex=${boundaryIndex}) 失败，回退当前合并表:`, error);
+            return cacheAndReturn(fallbackMergedData ?? null, 'fallback_latest');
+        }
+        // 若窗口内存在非 init full checkpoint（如历史 compaction / migration 折叠了旧基底），回退最新表避免丢历史；
+        // 否则说明窗口外确实没有任何历史数据，返回空基线。
+        if (hasNonInitFullCheckpointAtOrAfter_ACU(chat, rawIsolationKey, anchorPromptStartIndex)) {
+            logDebug_ACU(`[表格快照缓存] 窗口外 [0..${boundaryIndex}] 无独立 V2 full checkpoint（已被后置 checkpoint 折叠），回退当前合并表`);
+            return cacheAndReturn(fallbackMergedData ?? null, 'fallback_latest');
+        }
+        return cacheAndReturn(null, 'empty_pre_window');
+    }
+    function resolvePreWindowSnapshotSourceDataSync_ACU(options) {
+        const { chat, anchorPromptStartIndex, chatKey, rawIsolationKey, normalizedIsolationKey, fallbackMergedData, } = options;
+        if (!chatHasAnyV2Frames_ACU(chat, rawIsolationKey)) {
+            return fallbackMergedData ?? null;
+        }
+        if (anchorPromptStartIndex <= 0) {
+            const initData = extractInitCheckpointData_ACU(chat, rawIsolationKey);
+            return initData ? syncPreWindowConfigFromLatest_ACU(initData, fallbackMergedData) : null;
+        }
+        const scopeKey = makeScopeKey_ACU(chatKey, normalizedIsolationKey);
+        const cached = preWindowBaselineCacheByScope_ACU.get(scopeKey);
+        if (cached && cached.anchorPromptStartIndex === anchorPromptStartIndex) {
+            return cached.data ? syncPreWindowConfigFromLatest_ACU(cached.data, fallbackMergedData) : null;
+        }
+        // 同步预览尚未预热时，后台异步预热供下次预览使用，本次先降级展示 fallbackMergedData
+        void resolvePreWindowSnapshotSourceData_ACU(options).catch(() => { });
+        return fallbackMergedData ?? null;
     }
     function armTableSnapshotPromptPass_ACU(options) {
         disarmTableSnapshotPromptPass_ACU('rearm');
@@ -106666,9 +107067,11 @@ $CONTENT
     }
     async function invalidateTableSnapshotEpoch_ACU(options) {
         const chatKey = getResolvedChatKey_ACU(options?.chatKey);
-        const isolationKey = getResolvedIsolationKey_ACU(options?.isolationKey);
+        const rawIsolationKey = getRawIsolationKey_ACU(options?.isolationKey);
+        const isolationKey = normalizeSummaryVectorIsolationKey_ACU(rawIsolationKey);
         const scopeKey = makeScopeKey_ACU(chatKey, isolationKey);
         const removedMemory = epochStateByScope_ACU.delete(scopeKey);
+        preWindowBaselineCacheByScope_ACU.delete(scopeKey);
         let removedMetadata = false;
         const metadata = getLiveChatMetadata_ACU();
         if (metadata) {
@@ -106695,6 +107098,22 @@ $CONTENT
         if (removedMemory || removedMetadata) {
             logDebug_ACU(`[表格快照缓存] 已作废旧 Epoch 锁存快照，将在下次生成组装上下文时重建 (chat=${chatKey}, isolation=${isolationKey})`);
         }
+        // 预热新锚点对应的窗口外基线缓存，便于用户在首次发送前通过提示词查看器直接预览准确快照
+        try {
+            const chat = getChatArray_ACU();
+            const currentAnchor = getDynamicContextWindowPromptStartIndex_ACU(chat, chatKey);
+            if (currentAnchor > 0 && chatHasAnyV2Frames_ACU(chat, rawIsolationKey)) {
+                await resolvePreWindowSnapshotSourceData_ACU({
+                    chat,
+                    anchorPromptStartIndex: currentAnchor,
+                    chatKey,
+                    rawIsolationKey,
+                    normalizedIsolationKey: isolationKey,
+                    fallbackMergedData: currentJsonTableData_ACU,
+                });
+            }
+        }
+        catch (_) { }
         return removedMemory || removedMetadata;
     }
     function escapeCell_ACU(v) {
@@ -106800,7 +107219,7 @@ $CONTENT
             return sheetDiff;
         return a.subOrder - b.subOrder;
     }
-    function resolveGlobalReadablePlacement_ACU(mergedData) {
+    function resolveGlobalInjectionConfig_ACU(mergedData) {
         let templateGlobalCfg = null;
         try {
             templateGlobalCfg = parseTableTemplateJson_ACU({ stripSeedRows: false })?.mate?.globalInjectionConfig;
@@ -106811,7 +107230,10 @@ $CONTENT
         const globalCfgRaw = mergedData?.mate?.globalInjectionConfig
             ?? currentJsonTableData_ACU?.mate?.globalInjectionConfig
             ?? templateGlobalCfg;
-        const globalCfg = ensureGlobalInjectionConfigDefaults_ACU(globalCfgRaw);
+        return ensureGlobalInjectionConfigDefaults_ACU(globalCfgRaw);
+    }
+    function resolveGlobalReadablePlacement_ACU(mergedData) {
+        const globalCfg = resolveGlobalInjectionConfig_ACU(mergedData);
         const defaults = buildDefaultGlobalInjectionConfig_ACU();
         const readablePlacement = normalizePlacementConfig_ACU(globalCfg?.readableEntryPlacement, defaults.readableEntryPlacement);
         const wrapperPlacement = normalizePlacementConfig_ACU(globalCfg?.wrapperPlacement, defaults.wrapperPlacement);
@@ -107213,13 +107635,16 @@ $CONTENT
             }
         }
         if (globalReadableParts.length > 0) {
-            const wrappedReadable = `${READABLE_WRAPPER_START_ACU}\n\n${globalReadableParts.join('\n\n')}\n\n${READABLE_WRAPPER_END_ACU}`;
-            positionedSections.push({
-                content: wrappedReadable,
-                placement: resolveGlobalReadablePlacement_ACU(projected),
-                sheetIndex: firstReadableSheetIndex >= 0 ? firstReadableSheetIndex : 0,
-                subOrder: 0,
-            });
+            const globalCfg = resolveGlobalInjectionConfig_ACU(projected);
+            const wrappedReadable = applyGlobalWrapperTemplate_ACU(globalCfg.wrapperTemplate, globalReadableParts.join('\n\n'));
+            if (wrappedReadable) {
+                positionedSections.push({
+                    content: wrappedReadable,
+                    placement: resolveGlobalReadablePlacement_ACU(projected),
+                    sheetIndex: firstReadableSheetIndex >= 0 ? firstReadableSheetIndex : 0,
+                    subOrder: 0,
+                });
+            }
         }
         positionedSections.sort(comparePositionedSections_ACU);
         return {
@@ -107231,12 +107656,21 @@ $CONTENT
     async function refreshTableSnapshotEpoch_ACU(options) {
         const chat = Array.isArray(options?.chatInput) ? options.chatInput : getChatArray_ACU();
         const chatKey = getResolvedChatKey_ACU(options?.chatKey);
-        const isolationKey = getResolvedIsolationKey_ACU(options?.isolationKey);
+        const rawIsolationKey = getRawIsolationKey_ACU(options?.isolationKey);
+        const isolationKey = normalizeSummaryVectorIsolationKey_ACU(rawIsolationKey);
         const anchorPromptStartIndex = options?.anchorPromptStartIndex !== undefined
             ? Math.max(0, Math.floor(Number(options.anchorPromptStartIndex) || 0))
             : getDynamicContextWindowPromptStartIndex_ACU(chat, chatKey);
         const mergedData = options?.mergedData !== undefined ? options.mergedData : currentJsonTableData_ACU;
-        const built = buildTableEpochSnapshot_ACU(mergedData, chat, anchorPromptStartIndex, {
+        const resolvedSource = await resolvePreWindowSnapshotSourceData_ACU({
+            chat,
+            anchorPromptStartIndex,
+            chatKey,
+            rawIsolationKey,
+            normalizedIsolationKey: isolationKey,
+            fallbackMergedData: mergedData,
+        });
+        const built = buildTableEpochSnapshot_ACU(resolvedSource.data, chat, anchorPromptStartIndex, {
             completedEndIndex: options?.completedEndIndex,
             extraScanText: options?.extraScanText,
             vectorIndexCodes: options?.vectorIndexCodes,
@@ -107254,7 +107688,7 @@ $CONTENT
             createdAt: Date.now(),
         };
         await persistEpochState_ACU(state);
-        logDebug_ACU(`[表格快照缓存] 已刷新 Epoch 锁存快照: anchor=${anchorPromptStartIndex}, seededRows=${state.includedRowKeys.length}, recallableRows=${state.recallableRowKeys.length}, chars=${state.snapshotText.length}`);
+        logDebug_ACU(`[表格快照缓存] 已刷新 Epoch 锁存快照: anchor=${anchorPromptStartIndex}, source=${resolvedSource.source}, seededRows=${state.includedRowKeys.length}, recallableRows=${state.recallableRowKeys.length}, chars=${state.snapshotText.length}`);
         return state;
     }
     function buildMessageStamp_ACU(_msg, text) {
@@ -107282,7 +107716,8 @@ $CONTENT
         }
         const chat = Array.isArray(options?.chatInput) ? options.chatInput : getChatArray_ACU();
         const chatKey = getResolvedChatKey_ACU(options?.chatKey);
-        const isolationKey = getResolvedIsolationKey_ACU(options?.isolationKey);
+        const rawIsolationKey = getRawIsolationKey_ACU(options?.isolationKey);
+        const isolationKey = normalizeSummaryVectorIsolationKey_ACU(rawIsolationKey);
         const currentAnchor = getDynamicContextWindowPromptStartIndex_ACU(chat, chatKey);
         const mergedData = options?.mergedData !== undefined ? options.mergedData : currentJsonTableData_ACU;
         let epochState = loadEpochStateFromMetadata_ACU(chatKey, isolationKey);
@@ -107295,7 +107730,7 @@ $CONTENT
                     mergedData,
                     chatInput: chat,
                     chatKey,
-                    isolationKey,
+                    isolationKey: rawIsolationKey,
                     anchorPromptStartIndex: currentAnchor,
                     completedEndIndex: swipeEnd,
                 });
@@ -107322,7 +107757,7 @@ $CONTENT
                         mergedData,
                         chatInput: chat,
                         chatKey,
-                        isolationKey,
+                        isolationKey: rawIsolationKey,
                         anchorPromptStartIndex: currentAnchor,
                         completedEndIndex: regenEnd,
                     });
@@ -107351,7 +107786,7 @@ $CONTENT
                 mergedData,
                 chatInput: chat,
                 chatKey,
-                isolationKey,
+                isolationKey: rawIsolationKey,
                 anchorPromptStartIndex: currentAnchor,
                 completedEndIndex: targetFloorIndex - 1,
                 extraScanText: userInputText,
@@ -107512,7 +107947,8 @@ $CONTENT
             return 0;
         const chat = Array.isArray(options?.chatInput) ? options.chatInput : getChatArray_ACU();
         const chatKey = getResolvedChatKey_ACU(options?.chatKey);
-        const isolationKey = getResolvedIsolationKey_ACU(options?.isolationKey);
+        const rawIsolationKey = getRawIsolationKey_ACU(options?.isolationKey);
+        const isolationKey = normalizeSummaryVectorIsolationKey_ACU(rawIsolationKey);
         const epochState = loadEpochStateFromMetadata_ACU(chatKey, isolationKey);
         if (!epochState)
             return 0;
@@ -107520,7 +107956,7 @@ $CONTENT
         if (epochState.anchorPromptStartIndex !== currentAnchor) {
             await invalidateTableSnapshotEpoch_ACU({
                 chatKey,
-                isolationKey,
+                isolationKey: rawIsolationKey,
             });
             return Object.keys(epochState.floorRecalls).length;
         }
@@ -107626,14 +108062,23 @@ $CONTENT
         }
         const chat = Array.isArray(options?.chatInput) ? options.chatInput : getChatArray_ACU();
         const chatKey = getResolvedChatKey_ACU(options?.chatKey);
-        const isolationKey = getResolvedIsolationKey_ACU(options?.isolationKey);
+        const rawIsolationKey = getRawIsolationKey_ACU(options?.isolationKey);
+        const isolationKey = normalizeSummaryVectorIsolationKey_ACU(rawIsolationKey);
         const currentAnchor = getDynamicContextWindowPromptStartIndex_ACU(chat, chatKey);
         let epochState = null;
         if (tableModeActive) {
             epochState = loadEpochStateFromMetadata_ACU(chatKey, isolationKey);
             if (!epochState || epochState.anchorPromptStartIndex !== currentAnchor) {
                 const mergedData = options?.mergedData !== undefined ? options.mergedData : currentJsonTableData_ACU;
-                const built = buildTableEpochSnapshot_ACU(mergedData, chat, currentAnchor);
+                const previewSourceData = resolvePreWindowSnapshotSourceDataSync_ACU({
+                    chat,
+                    anchorPromptStartIndex: currentAnchor,
+                    chatKey,
+                    rawIsolationKey,
+                    normalizedIsolationKey: isolationKey,
+                    fallbackMergedData: mergedData,
+                });
+                const built = buildTableEpochSnapshot_ACU(previewSourceData, chat, currentAnchor);
                 // 仅用于本次 Prompt 渲染/提示词查看器预览，绝不写入 epochStateByScope_ACU 或 chatMetadata，
                 // 避免提示词查看器（即便未传 dryRun=true）提前消耗新 Epoch 首轮真实发送的锁存机会。
                 epochState = {
@@ -130619,7 +131064,7 @@ Expected function or array of functions, received type ${typeof value}.`
 	"disabled",
 	"title"
     ];
-    const _hoisted_2$V = {
+    const _hoisted_2$W = {
 	key: 0,
 	class: "fa-solid fa-spinner fa-spin acu-btn__spinner"
     };
@@ -130638,7 +131083,7 @@ Expected function or array of functions, received type ${typeof value}.`
 			}
 		]]),
 		onClick: _cache[0] || (_cache[0] = ($event) => _ctx.$emit("click", $event))
-	}, [$props.loading ? (openBlock(), createElementBlock("i", _hoisted_2$V)) : createCommentVNode("v-if", true), !$props.loading ? renderSlot(_ctx.$slots, "default", { key: 1 }, undefined, true) : renderSlot(_ctx.$slots, "loading-text", { key: 2 }, undefined, true)], 10, _hoisted_1$14);
+	}, [$props.loading ? (openBlock(), createElementBlock("i", _hoisted_2$W)) : createCommentVNode("v-if", true), !$props.loading ? renderSlot(_ctx.$slots, "default", { key: 1 }, undefined, true) : renderSlot(_ctx.$slots, "loading-text", { key: 2 }, undefined, true)], 10, _hoisted_1$14);
     }
     var AcuButton = /*#__PURE__*/ _export_sfc(_sfc_main$18, [["render", _sfc_render$18], ["__scopeId", "data-v-0ac61136"]]);
 
@@ -130670,7 +131115,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var AcuCheckbox_vue_vue_type_style_index_0_scoped_8a9ddddb_lang = null;
 
     const _hoisted_1$13 = ["aria-checked", "disabled"];
-    const _hoisted_2$U = {
+    const _hoisted_2$V = {
 	key: 0,
 	class: "acu-checkbox__label"
     };
@@ -130699,7 +131144,7 @@ Expected function or array of functions, received type ${typeof value}.`
 		/* CACHED */
 	)), $props.label ? (openBlock(), createElementBlock(
 		"span",
-		_hoisted_2$U,
+		_hoisted_2$V,
 		toDisplayString($props.label),
 		1
 		/* TEXT */
@@ -130771,7 +131216,7 @@ Expected function or array of functions, received type ${typeof value}.`
 	"step",
 	"autocomplete"
     ];
-    const _hoisted_2$T = {
+    const _hoisted_2$U = {
 	key: 0,
 	class: "acu-input__number-indicator",
 	"aria-hidden": "true"
@@ -130797,7 +131242,7 @@ Expected function or array of functions, received type ${typeof value}.`
 			onInput: $setup.onInput,
 			onChange: $setup.onChangeEvent,
 			onWheel: $setup.onWheel
-		}, null, 42, _hoisted_1$12), $props.type === "number" ? (openBlock(), createElementBlock("span", _hoisted_2$T, [..._cache[0] || (_cache[0] = [createBaseVNode(
+		}, null, 42, _hoisted_1$12), $props.type === "number" ? (openBlock(), createElementBlock("span", _hoisted_2$U, [..._cache[0] || (_cache[0] = [createBaseVNode(
 			"span",
 			{ class: "acu-input__number-caret acu-input__number-caret--up" },
 			null,
@@ -130862,7 +131307,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var AcuDialogHost_vue_vue_type_style_index_0_scoped_2a6a0bee_lang = null;
 
     const _hoisted_1$11 = { class: "acu-dialog__header" };
-    const _hoisted_2$S = { class: "acu-dialog__message" };
+    const _hoisted_2$T = { class: "acu-dialog__message" };
     const _hoisted_3$K = {
 	key: 0,
 	class: "acu-dialog__danger-message"
@@ -130919,7 +131364,7 @@ Expected function or array of functions, received type ${typeof value}.`
 			}, 8, ["variant"])) : createCommentVNode("v-if", true)]),
 			createBaseVNode(
 				"p",
-				_hoisted_2$S,
+				_hoisted_2$T,
 				toDisplayString($setup.renderedDialog.message),
 				1
 				/* TEXT */
@@ -131213,7 +131658,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var AcuSegmentedControl_vue_vue_type_style_index_0_scoped_e3d985dd_lang = null;
 
     const _hoisted_1$_ = ["aria-label"];
-    const _hoisted_2$R = [
+    const _hoisted_2$S = [
 	"aria-checked",
 	"disabled",
 	"onClick"
@@ -131258,7 +131703,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				toDisplayString(opt.label),
 				1
 				/* TEXT */
-			)], 42, _hoisted_2$R);
+			)], 42, _hoisted_2$S);
 		}),
 		128
 		/* KEYED_FRAGMENT */
@@ -131503,7 +131948,7 @@ Expected function or array of functions, received type ${typeof value}.`
 	"aria-label": "通知",
 	style: { zIndex: 9410 }
     };
-    const _hoisted_2$Q = { class: "acu-toast-viewport__list" };
+    const _hoisted_2$R = { class: "acu-toast-viewport__list" };
     const _hoisted_3$I = ["role"];
     const _hoisted_4$B = {
 	class: "acu-v2-toast__icon",
@@ -131514,7 +131959,7 @@ Expected function or array of functions, received type ${typeof value}.`
 	return $setup.portalTarget ? (openBlock(), createBlock(Teleport, {
 		key: 0,
 		to: $setup.portalTarget
-	}, [$setup.renderedItems.length ? (openBlock(), createElementBlock("div", _hoisted_1$Z, [createBaseVNode("ol", _hoisted_2$Q, [(openBlock(true), createElementBlock(
+	}, [$setup.renderedItems.length ? (openBlock(), createElementBlock("div", _hoisted_1$Z, [createBaseVNode("ol", _hoisted_2$R, [(openBlock(true), createElementBlock(
 		Fragment,
 		null,
 		renderList($setup.renderedItems, (entry) => {
@@ -131757,7 +132202,7 @@ Expected function or array of functions, received type ${typeof value}.`
 	class: "acu-mobile-panel-nav",
 	"aria-label": "页面板块"
     };
-    const _hoisted_2$P = {
+    const _hoisted_2$Q = {
 	ref: "trackRef",
 	class: "acu-mobile-panel-nav__track",
 	role: "list"
@@ -131769,7 +132214,7 @@ Expected function or array of functions, received type ${typeof value}.`
 		_hoisted_1$Y,
 		[createBaseVNode(
 			"div",
-			_hoisted_2$P,
+			_hoisted_2$Q,
 			[(openBlock(true), createElementBlock(
 				Fragment,
 				null,
@@ -132135,7 +132580,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var AcuFormRow_vue_vue_type_style_index_0_scoped_16cf0b7e_lang = null;
 
     const _hoisted_1$X = { class: "acu-form-row" };
-    const _hoisted_2$O = {
+    const _hoisted_2$P = {
 	key: 0,
 	class: "acu-form-row__label"
     };
@@ -132147,7 +132592,7 @@ Expected function or array of functions, received type ${typeof value}.`
 	return openBlock(), createElementBlock("div", _hoisted_1$X, [
 		$props.label ? (openBlock(), createElementBlock(
 			"span",
-			_hoisted_2$O,
+			_hoisted_2$P,
 			toDisplayString($props.label),
 			1
 			/* TEXT */
@@ -132434,7 +132879,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var AcuPanel_vue_vue_type_style_index_0_scoped_c4139d23_lang = null;
 
     const _hoisted_1$V = { class: "acu-panel" };
-    const _hoisted_2$N = {
+    const _hoisted_2$O = {
 	key: 0,
 	class: "acu-panel__title"
     };
@@ -132457,7 +132902,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				key: 0,
 				class: normalizeClass(["acu-panel__header", { "acu-panel__header--description-open": $setup.descriptionOpen }])
 			},
-			[$props.title || _ctx.$slots.title ? (openBlock(), createElementBlock("h3", _hoisted_2$N, [renderSlot(_ctx.$slots, "title", {}, () => [createTextVNode(
+			[$props.title || _ctx.$slots.title ? (openBlock(), createElementBlock("h3", _hoisted_2$O, [renderSlot(_ctx.$slots, "title", {}, () => [createTextVNode(
 				toDisplayString($props.title),
 				1
 				/* TEXT */
@@ -132736,7 +133181,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var AcuPresetDropdown_vue_vue_type_style_index_0_scoped_da92b393_lang = null;
 
     const _hoisted_1$T = ["disabled"];
-    const _hoisted_2$M = { class: "acu-preset-dd__label" };
+    const _hoisted_2$N = { class: "acu-preset-dd__label" };
     const _hoisted_3$E = {
 	key: 0,
 	class: "acu-preset-dd__menu"
@@ -132770,7 +133215,7 @@ Expected function or array of functions, received type ${typeof value}.`
 			onClick: $setup.toggleOpen
 		}, [createBaseVNode(
 			"span",
-			_hoisted_2$M,
+			_hoisted_2$N,
 			toDisplayString($setup.selectedLabel),
 			1
 			/* TEXT */
@@ -132886,7 +133331,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var AcuSelect_vue_vue_type_style_index_0_scoped_3e076803_lang = null;
 
     const _hoisted_1$S = ["disabled"];
-    const _hoisted_2$L = {
+    const _hoisted_2$M = {
 	key: 0,
 	class: "acu-select__menu"
     };
@@ -132919,7 +133364,7 @@ Expected function or array of functions, received type ${typeof value}.`
 			null,
 			2
 			/* CLASS */
-		)], 8, _hoisted_1$S), $setup.open ? (openBlock(), createElementBlock("ul", _hoisted_2$L, [(openBlock(true), createElementBlock(
+		)], 8, _hoisted_1$S), $setup.open ? (openBlock(), createElementBlock("ul", _hoisted_2$M, [(openBlock(true), createElementBlock(
 			Fragment,
 			null,
 			renderList($props.options, (opt) => {
@@ -133127,7 +133572,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var ApiConfigPanel_vue_vue_type_style_index_0_scoped_c5ac9de0_lang = null;
 
     const _hoisted_1$R = { class: "acu-api-config-panel__select-row" };
-    const _hoisted_2$K = { class: "acu-api-config-panel__editor-section" };
+    const _hoisted_2$L = { class: "acu-api-config-panel__editor-section" };
     const _hoisted_3$C = { class: "acu-api-config-panel__inline-action" };
     const _hoisted_4$x = {
 	key: 0,
@@ -133224,7 +133669,7 @@ Expected function or array of functions, received type ${typeof value}.`
 						}, null, 8, ["modelValue"])]),
 						_: 1
 					}),
-					createBaseVNode("div", _hoisted_2$K, [
+					createBaseVNode("div", _hoisted_2$L, [
 						createVNode($setup["AcuFormRow"], { label: "连接方式" }, {
 							default: withCtx(() => [createVNode($setup["AcuSegmentedControl"], {
 								options: $setup.connectionModeOptions,
@@ -134865,7 +135310,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var AcuDisclosureGroup_vue_vue_type_style_index_0_scoped_621985bb_lang = null;
 
     const _hoisted_1$Q = ["aria-expanded", "aria-controls"];
-    const _hoisted_2$J = [
+    const _hoisted_2$K = [
 	"id",
 	"aria-hidden",
 	"inert"
@@ -134937,7 +135382,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				style: normalizeStyle($setup.bodyStyle),
 				"aria-hidden": !$props.expanded ? "true" : undefined,
 				inert: !$props.expanded ? true : undefined
-			}, [renderSlot(_ctx.$slots, "default", {}, undefined, true)], 14, _hoisted_2$J)), [[vShow, $props.expanded]]) : createCommentVNode("v-if", true)]),
+			}, [renderSlot(_ctx.$slots, "default", {}, undefined, true)], 14, _hoisted_2$K)), [[vShow, $props.expanded]]) : createCommentVNode("v-if", true)]),
 			_: 3
 		})],
 		2
@@ -134974,7 +135419,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var AcuToggle_vue_vue_type_style_index_0_scoped_61c4c790_lang = null;
 
     const _hoisted_1$P = ["aria-checked", "disabled"];
-    const _hoisted_2$I = {
+    const _hoisted_2$J = {
 	key: 0,
 	class: "acu-toggle__label"
     };
@@ -134999,7 +135444,7 @@ Expected function or array of functions, received type ${typeof value}.`
 		/* CACHED */
 	)), $props.label ? (openBlock(), createElementBlock(
 		"span",
-		_hoisted_2$I,
+		_hoisted_2$J,
 		toDisplayString($props.label),
 		1
 		/* TEXT */
@@ -135093,14 +135538,14 @@ Expected function or array of functions, received type ${typeof value}.`
     var FormFillUpdateSettingsPanel_vue_vue_type_style_index_0_scoped_eaa556c7_lang = null;
 
     const _hoisted_1$O = { class: "acu-form-fill-update-settings-panel__settings-groups" };
-    const _hoisted_2$H = { class: "acu-form-fill-update-settings-panel__setting-group" };
+    const _hoisted_2$I = { class: "acu-form-fill-update-settings-panel__setting-group" };
     const _hoisted_3$B = { class: "acu-form-fill-update-settings-panel__number-grid" };
     function _sfc_render$Q(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createBlock($setup["AcuPanel"], {
 		title: $setup.formFillCopy.panels.update.title,
 		description: $setup.formFillCopy.panels.update.description
 	}, {
-		default: withCtx(() => [createBaseVNode("div", _hoisted_1$O, [createBaseVNode("section", _hoisted_2$H, [
+		default: withCtx(() => [createBaseVNode("div", _hoisted_1$O, [createBaseVNode("section", _hoisted_2$I, [
 			createVNode($setup["AcuFormRow"], {
 				label: "填表 API 预设",
 				hint: "默认使用当前 API，选择后仅影响填表功能。"
@@ -136655,7 +137100,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var AcuDrawer_vue_vue_type_style_index_0_scoped_882382df_lang = null;
 
     const _hoisted_1$N = { class: "acu-v2-drawer__header" };
-    const _hoisted_2$G = { class: "acu-v2-drawer__header-left" };
+    const _hoisted_2$H = { class: "acu-v2-drawer__header-left" };
     const _hoisted_3$A = { class: "acu-v2-drawer__body" };
     function _sfc_render$O(_ctx, _cache, $props, $setup, $data, $options) {
 	return $setup.isRendered ? (openBlock(), createElementBlock(
@@ -136676,7 +137121,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				role: "dialog",
 				onClick: _cache[0] || (_cache[0] = withModifiers(() => {}, ["stop"]))
 			},
-			[createBaseVNode("header", _hoisted_1$N, [createBaseVNode("div", _hoisted_2$G, [$props.showBack ? (openBlock(), createBlock($setup["AcuIconButton"], {
+			[createBaseVNode("header", _hoisted_1$N, [createBaseVNode("div", _hoisted_2$H, [$props.showBack ? (openBlock(), createBlock($setup["AcuIconButton"], {
 				key: 0,
 				icon: "fa-solid fa-arrow-left",
 				title: "返回",
@@ -136757,7 +137202,7 @@ Expected function or array of functions, received type ${typeof value}.`
 	key: 0,
 	class: "acu-rule-pair-list__empty"
     };
-    const _hoisted_2$F = {
+    const _hoisted_2$G = {
 	key: 1,
 	class: "acu-rule-pair-list acu-rule-pair-list--standalone"
     };
@@ -136857,7 +137302,7 @@ Expected function or array of functions, received type ${typeof value}.`
 		"label",
 		"meta",
 		"expanded"
-	])) : (openBlock(), createElementBlock("div", _hoisted_2$F, [createBaseVNode("div", _hoisted_3$z, [
+	])) : (openBlock(), createElementBlock("div", _hoisted_2$G, [createBaseVNode("div", _hoisted_3$z, [
 		(openBlock(true), createElementBlock(
 			Fragment,
 			null,
@@ -136957,7 +137402,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var PlotMatchReplaceFields_vue_vue_type_style_index_0_scoped_456055ec_lang = null;
 
     const _hoisted_1$L = { class: "acu-v2-plot-match-fields" };
-    const _hoisted_2$E = { class: "acu-v2-plot-match-fields__grid" };
+    const _hoisted_2$F = { class: "acu-v2-plot-match-fields__grid" };
     const _hoisted_3$y = { class: "acu-v2-plot-match-fields__toggle-row" };
     function _sfc_render$M(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createElementBlock("fieldset", _hoisted_1$L, [
@@ -136979,7 +137424,7 @@ Expected function or array of functions, received type ${typeof value}.`
 			)])]),
 			_: 1
 		}),
-		createBaseVNode("div", _hoisted_2$E, [
+		createBaseVNode("div", _hoisted_2$F, [
 			createVNode($setup["AcuFormRow"], { label: "sulv1" }, {
 				default: withCtx(() => [createVNode($setup["AcuInput"], {
 					type: "number",
@@ -137080,7 +137525,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var AcuPromptSegments_vue_vue_type_style_index_0_scoped_573cb4fb_lang = null;
 
     const _hoisted_1$K = { class: "acu-prompt-segs" };
-    const _hoisted_2$D = { class: "acu-prompt-segs__add" };
+    const _hoisted_2$E = { class: "acu-prompt-segs__add" };
     const _hoisted_3$x = { class: "acu-prompt-segs__list" };
     const _hoisted_4$v = { class: "acu-prompt-segs__item-head" };
     const _hoisted_5$p = { class: "acu-prompt-segs__index" };
@@ -137092,7 +137537,7 @@ Expected function or array of functions, received type ${typeof value}.`
     const _hoisted_8$k = { class: "acu-prompt-segs__add" };
     function _sfc_render$L(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createElementBlock("div", _hoisted_1$K, [
-		createBaseVNode("div", _hoisted_2$D, [createVNode($setup["AcuButton"], {
+		createBaseVNode("div", _hoisted_2$E, [createVNode($setup["AcuButton"], {
 			size: "sm",
 			class: "acu-prompt-segs__add-btn",
 			onClick: _cache[0] || (_cache[0] = ($event) => _ctx.$emit("add", "top"))
@@ -137327,7 +137772,7 @@ Expected function or array of functions, received type ${typeof value}.`
 	key: 0,
 	class: "acu-v2-plot-task-editor"
     };
-    const _hoisted_2$C = { class: "acu-v2-plot-task-editor__section" };
+    const _hoisted_2$D = { class: "acu-v2-plot-task-editor__section" };
     const _hoisted_3$w = { class: "acu-v2-plot-task-editor__grid" };
     const _hoisted_4$u = { class: "acu-v2-plot-task-editor__grid" };
     const _hoisted_5$o = { class: "acu-v2-plot-task-editor__section" };
@@ -137343,7 +137788,7 @@ Expected function or array of functions, received type ${typeof value}.`
     };
     function _sfc_render$J(_ctx, _cache, $props, $setup, $data, $options) {
 	return $props.task ? (openBlock(), createElementBlock("div", _hoisted_1$J, [
-		createBaseVNode("fieldset", _hoisted_2$C, [
+		createBaseVNode("fieldset", _hoisted_2$D, [
 			_cache[23] || (_cache[23] = createBaseVNode(
 				"legend",
 				null,
@@ -137611,7 +138056,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var PlotTaskList_vue_vue_type_style_index_0_scoped_ee3c6f4c_lang = null;
 
     const _hoisted_1$I = { class: "acu-v2-plot-tasks" };
-    const _hoisted_2$B = { class: "acu-v2-plot-tasks__toolbar" };
+    const _hoisted_2$C = { class: "acu-v2-plot-tasks__toolbar" };
     const _hoisted_3$v = { class: "acu-v2-plot-tasks__cards" };
     const _hoisted_4$t = ["onClick"];
     const _hoisted_5$n = { class: "acu-v2-plot-tasks__name" };
@@ -137635,7 +138080,7 @@ Expected function or array of functions, received type ${typeof value}.`
 		"剧情任务列表",
 		-1
 		/* CACHED */
-	)), createBaseVNode("span", _hoisted_2$B, [
+	)), createBaseVNode("span", _hoisted_2$C, [
 		createVNode($setup["AcuIconButton"], {
 			icon: "fa-solid fa-arrow-left",
 			size: "sm",
@@ -137748,7 +138193,7 @@ Expected function or array of functions, received type ${typeof value}.`
 	key: 0,
 	class: "acu-v2-manage-list"
     };
-    const _hoisted_2$A = { class: "acu-v2-manage-item__info" };
+    const _hoisted_2$B = { class: "acu-v2-manage-item__info" };
     const _hoisted_3$u = { class: "acu-v2-manage-item__actions" };
     const _hoisted_4$s = { class: "acu-v2-form__section" };
     const _hoisted_5$m = { class: "acu-v2-form__section" };
@@ -137792,7 +138237,7 @@ Expected function or array of functions, received type ${typeof value}.`
 					return openBlock(), createElementBlock("li", {
 						key: meta.name,
 						class: "acu-v2-manage-item"
-					}, [createBaseVNode("div", _hoisted_2$A, [createVNode(
+					}, [createBaseVNode("div", _hoisted_2$B, [createVNode(
 						$setup["AcuText"],
 						{
 							as: "span",
@@ -138194,7 +138639,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var PlotPresetPanel_vue_vue_type_style_index_0_scoped_b4847347_lang = null;
 
     const _hoisted_1$G = { class: "acu-text__value" };
-    const _hoisted_2$z = { class: "acu-text__value" };
+    const _hoisted_2$A = { class: "acu-text__value" };
     const _hoisted_3$t = { class: "acu-plot-preset-panel__select-row" };
     const _hoisted_4$r = {
 	key: 1,
@@ -138261,7 +138706,7 @@ Expected function or array of functions, received type ${typeof value}.`
 							/* CACHED */
 						)), createBaseVNode(
 							"strong",
-							_hoisted_2$z,
+							_hoisted_2$A,
 							toDisplayString($setup.store.defaultPresetName),
 							1
 							/* TEXT */
@@ -138604,7 +139049,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var TablePresetDrawer_vue_vue_type_style_index_0_scoped_c3883113_lang = null;
 
     const _hoisted_1$F = { class: "acu-v2-table-drawer__top-actions" };
-    const _hoisted_2$y = {
+    const _hoisted_2$z = {
 	key: 1,
 	class: "acu-v2-manage-list"
     };
@@ -138647,7 +139092,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				)])]),
 				_: 1
 			}, 8, ["disabled"])]),
-			$props.presetMeta.length ? (openBlock(), createElementBlock("ul", _hoisted_2$y, [(openBlock(true), createElementBlock(
+			$props.presetMeta.length ? (openBlock(), createElementBlock("ul", _hoisted_2$z, [(openBlock(true), createElementBlock(
 				Fragment,
 				null,
 				renderList($props.presetMeta, (meta) => {
@@ -140854,7 +141299,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var TableTemplatePresetPanel_vue_vue_type_style_index_0_scoped_c1d089c4_lang = null;
 
     const _hoisted_1$E = { class: "acu-text__value" };
-    const _hoisted_2$x = { class: "acu-text__value" };
+    const _hoisted_2$y = { class: "acu-text__value" };
     const _hoisted_3$r = { class: "acu-table-template-panel__preset-row" };
     const _hoisted_4$p = { class: "acu-table-template-panel__action-area" };
     function _sfc_render$E(_ctx, _cache, $props, $setup, $data, $options) {
@@ -140911,7 +141356,7 @@ Expected function or array of functions, received type ${typeof value}.`
 							/* CACHED */
 						)), createBaseVNode(
 							"strong",
-							_hoisted_2$x,
+							_hoisted_2$y,
 							toDisplayString($setup.templates.selectedGlobalPreset.value),
 							1
 							/* TEXT */
@@ -141405,7 +141850,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var DashboardStorageModeSection_vue_vue_type_style_index_0_scoped_12a63c98_lang = null;
 
     const _hoisted_1$C = ["aria-label"];
-    const _hoisted_2$w = { class: "acu-dashboard-storage-mode__head" };
+    const _hoisted_2$x = { class: "acu-dashboard-storage-mode__head" };
     const _hoisted_3$q = { class: "acu-dashboard-storage-mode__label" };
     const _hoisted_4$o = { class: "acu-dashboard-storage-mode__desc-main" };
     const _hoisted_5$k = { class: "acu-dashboard-storage-mode__cards" };
@@ -141423,7 +141868,7 @@ Expected function or array of functions, received type ${typeof value}.`
 		class: "acu-dashboard-storage-mode",
 		"aria-label": $setup.dashboardCopy.storage.sectionLabel
 	}, [
-		createBaseVNode("div", _hoisted_2$w, [createBaseVNode(
+		createBaseVNode("div", _hoisted_2$x, [createBaseVNode(
 			"span",
 			_hoisted_3$q,
 			toDisplayString($setup.dashboardCopy.storage.sectionLabel),
@@ -141519,14 +141964,14 @@ Expected function or array of functions, received type ${typeof value}.`
     var DashboardToggleRow_vue_vue_type_style_index_0_scoped_b8c9bc26_lang = null;
 
     const _hoisted_1$B = { class: "acu-dashboard-toggle-row" };
-    const _hoisted_2$v = { class: "acu-dashboard-toggle-row__head" };
+    const _hoisted_2$w = { class: "acu-dashboard-toggle-row__head" };
     const _hoisted_3$p = { class: "acu-dashboard-toggle-row__label" };
     const _hoisted_4$n = {
 	key: 0,
 	class: "acu-dashboard-toggle-row__desc"
     };
     function _sfc_render$B(_ctx, _cache, $props, $setup, $data, $options) {
-	return openBlock(), createElementBlock("div", _hoisted_1$B, [createBaseVNode("div", _hoisted_2$v, [createBaseVNode(
+	return openBlock(), createElementBlock("div", _hoisted_1$B, [createBaseVNode("div", _hoisted_2$w, [createBaseVNode(
 		"span",
 		_hoisted_3$p,
 		toDisplayString($props.item.label),
@@ -142798,7 +143243,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var DashboardPage_vue_vue_type_style_index_0_scoped_8ff0640c_lang = null;
 
     const _hoisted_1$A = { class: "acu-v2-dashboard-page" };
-    const _hoisted_2$u = { class: "acu-v2-dashboard-page__health-list" };
+    const _hoisted_2$v = { class: "acu-v2-dashboard-page__health-list" };
     const _hoisted_3$o = {
 	class: "acu-v2-dashboard-page__health-icon",
 	"aria-hidden": "true"
@@ -142813,7 +143258,7 @@ Expected function or array of functions, received type ${typeof value}.`
 			title: $setup.dashboardCopy.panels.healthTitle,
 			description: $setup.dashboardCopy.panels.healthDescription
 		}, {
-			default: withCtx(() => [createBaseVNode("div", _hoisted_2$u, [(openBlock(true), createElementBlock(
+			default: withCtx(() => [createBaseVNode("div", _hoisted_2$v, [(openBlock(true), createElementBlock(
 				Fragment,
 				null,
 				renderList($setup.dashboard.healthItems.value, (item) => {
@@ -142987,7 +143432,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var TableSelector_vue_vue_type_style_index_0_scoped_d188b9fa_lang = null;
 
     const _hoisted_1$z = { class: "acu-v2-table-selector" };
-    const _hoisted_2$t = {
+    const _hoisted_2$u = {
 	key: 0,
 	class: "acu-v2-table-selector__empty"
     };
@@ -143001,7 +143446,7 @@ Expected function or array of functions, received type ${typeof value}.`
     function _sfc_render$z(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createElementBlock("div", _hoisted_1$z, [!$props.sheetKeys.length ? (openBlock(), createElementBlock(
 		"div",
-		_hoisted_2$t,
+		_hoisted_2$u,
 		toDisplayString($setup.emptyText),
 		1
 		/* TEXT */
@@ -143915,7 +144360,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var FormFillPage_vue_vue_type_style_index_0_scoped_e1f06f9f_lang = null;
 
     const _hoisted_1$y = { class: "acu-v2-form-fill-page" };
-    const _hoisted_2$s = ["title"];
+    const _hoisted_2$t = ["title"];
     const _hoisted_3$m = { class: "acu-text__value" };
     const _hoisted_4$k = { class: "acu-text__value acu-v2-form-fill-page__checkpoint-label" };
     const _hoisted_5$h = { class: "acu-v2-form-fill-page__table-wrap" };
@@ -143950,7 +144395,7 @@ Expected function or array of functions, received type ${typeof value}.`
 							createBaseVNode("strong", {
 								class: "acu-text__value acu-v2-form-fill-page__status-chat",
 								title: $setup.dashboard.chatFileIdentifier.value || "未初始化"
-							}, toDisplayString($setup.dashboard.chatFileIdentifier.value || "未初始化"), 9, _hoisted_2$s),
+							}, toDisplayString($setup.dashboard.chatFileIdentifier.value || "未初始化"), 9, _hoisted_2$t),
 							_cache[8] || (_cache[8] = createTextVNode(
 								" · AI回复累计层数: ",
 								-1
@@ -144305,7 +144750,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var FormFillPromptDrawer_vue_vue_type_style_index_0_scoped_2d4e260e_lang = null;
 
     const _hoisted_1$x = { class: "acu-form-fill-prompt-drawer__toolbar" };
-    const _hoisted_2$r = { class: "acu-form-fill-prompt-drawer__actions" };
+    const _hoisted_2$s = { class: "acu-form-fill-prompt-drawer__actions" };
     function _sfc_render$x(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createBlock($setup["AcuDrawer"], {
 		"is-open": $props.isOpen,
@@ -144381,7 +144826,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				onDelete: _cache[4] || (_cache[4] = ($event) => _ctx.$emit("delete", $event)),
 				onUpdate: _cache[5] || (_cache[5] = (index, patch) => _ctx.$emit("update", index, patch))
 			}, null, 8, ["segments"]),
-			createBaseVNode("footer", _hoisted_2$r, [createVNode($setup["AcuButton"], { onClick: $setup.requestClose }, {
+			createBaseVNode("footer", _hoisted_2$s, [createVNode($setup["AcuButton"], { onClick: $setup.requestClose }, {
 				default: withCtx(() => [..._cache[11] || (_cache[11] = [createTextVNode(
 					"关闭",
 					-1
@@ -144537,7 +144982,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var WorldbookSourcePicker_vue_vue_type_style_index_0_scoped_3bd327f1_lang = null;
 
     const _hoisted_1$v = { class: "acu-v2-wb-source-picker" };
-    const _hoisted_2$q = [
+    const _hoisted_2$r = [
 	"aria-checked",
 	"disabled",
 	"onClick"
@@ -144602,7 +145047,7 @@ Expected function or array of functions, received type ${typeof value}.`
 							null,
 							-1
 							/* CACHED */
-						))], 10, _hoisted_2$q);
+						))], 10, _hoisted_2$r);
 					}),
 					128
 					/* KEYED_FRAGMENT */
@@ -144742,7 +145187,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var WorldbookEntryList_vue_vue_type_style_index_0_scoped_c56bd63a_lang = null;
 
     const _hoisted_1$u = { class: "acu-v2-wb-entries" };
-    const _hoisted_2$p = {
+    const _hoisted_2$q = {
 	key: 0,
 	class: "acu-v2-wb-entries__status"
     };
@@ -144778,7 +145223,7 @@ Expected function or array of functions, received type ${typeof value}.`
     };
     const _hoisted_11$a = { class: "acu-v2-wb-entry-skill__actions" };
     function _sfc_render$u(_ctx, _cache, $props, $setup, $data, $options) {
-	return openBlock(), createElementBlock("div", _hoisted_1$u, [$props.loading ? (openBlock(), createElementBlock("div", _hoisted_2$p, "正在加载条目...")) : $props.status === "error" ? (openBlock(), createElementBlock(
+	return openBlock(), createElementBlock("div", _hoisted_1$u, [$props.loading ? (openBlock(), createElementBlock("div", _hoisted_2$q, "正在加载条目...")) : $props.status === "error" ? (openBlock(), createElementBlock(
 		"div",
 		_hoisted_3$k,
 		toDisplayString($props.error || "加载条目失败"),
@@ -145060,7 +145505,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var WorldbookEntryPickerBody_vue_vue_type_style_index_0_scoped_648a8ff3_lang = null;
 
     const _hoisted_1$s = { class: "acu-v2-wb-entry-picker" };
-    const _hoisted_2$o = { class: "acu-v2-wb-entry-picker__hint" };
+    const _hoisted_2$p = { class: "acu-v2-wb-entry-picker__hint" };
     function _sfc_render$s(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createElementBlock("div", _hoisted_1$s, [
 		createVNode($setup["WorldbookSourcePicker"], {
@@ -145080,7 +145525,7 @@ Expected function or array of functions, received type ${typeof value}.`
 			"error",
 			"filterable"
 		]),
-		createBaseVNode("p", _hoisted_2$o, [_cache[7] || (_cache[7] = createTextVNode(
+		createBaseVNode("p", _hoisted_2$p, [_cache[7] || (_cache[7] = createTextVNode(
 			" 目前已选: ",
 			-1
 			/* CACHED */
@@ -145678,7 +146123,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var TablePage_vue_vue_type_style_index_0_scoped_7cb55cc9_lang = null;
 
     const _hoisted_1$r = { class: "acu-v2-table-page" };
-    const _hoisted_2$n = { class: "acu-v2-table-page__col" };
+    const _hoisted_2$o = { class: "acu-v2-table-page__col" };
     const _hoisted_3$j = { class: "acu-v2-table-page__actions" };
     const _hoisted_4$h = { class: "acu-v2-table-page__col" };
     const _hoisted_5$f = { class: "acu-v2-table-page__filter" };
@@ -145691,7 +146136,7 @@ Expected function or array of functions, received type ${typeof value}.`
 	return openBlock(), createElementBlock("section", _hoisted_1$r, [
 		createVNode($setup["AcuMobilePanelNav"], { items: $setup.panelNavItems }),
 		createVNode($setup["AcuPanelGrid"], { class: "acu-v2-table-page__grid" }, {
-			default: withCtx(() => [createBaseVNode("div", _hoisted_2$n, [createVNode($setup["AcuPanel"], {
+			default: withCtx(() => [createBaseVNode("div", _hoisted_2$o, [createVNode($setup["AcuPanel"], {
 				id: "table-entries-panel",
 				title: $setup.tableCopy.panels.entries.title,
 				description: $setup.tableCopy.panels.entries.description
@@ -146483,7 +146928,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var WorldbookAgentAdvancedPanel_vue_vue_type_style_index_0_scoped_3b704071_lang = null;
 
     const _hoisted_1$o = { class: "acu-agent-advanced" };
-    const _hoisted_2$m = { class: "acu-agent-advanced__section" };
+    const _hoisted_2$n = { class: "acu-agent-advanced__section" };
     const _hoisted_3$i = { class: "acu-agent-advanced__section-head" };
     const _hoisted_4$g = { class: "acu-agent-advanced__section" };
     const _hoisted_5$e = { class: "acu-agent-advanced__section-head" };
@@ -146517,7 +146962,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				)]),
 				_: 1
 			}),
-			createBaseVNode("section", _hoisted_2$m, [createBaseVNode("header", _hoisted_3$i, [createBaseVNode("div", null, [createBaseVNode(
+			createBaseVNode("section", _hoisted_2$n, [createBaseVNode("header", _hoisted_3$i, [createBaseVNode("div", null, [createBaseVNode(
 				"h4",
 				null,
 				toDisplayString($setup.plotCopy.agentControl.executionMode.label),
@@ -146856,7 +147301,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var WorldbookAgentControlBar_vue_vue_type_style_index_0_scoped_d7a31c7e_lang = null;
 
     const _hoisted_1$n = { class: "acu-v2-agent-wb-control" };
-    const _hoisted_2$l = { class: "acu-v2-agent-wb-control__head" };
+    const _hoisted_2$m = { class: "acu-v2-agent-wb-control__head" };
     const _hoisted_3$h = { class: "acu-v2-agent-wb-control__title" };
     const _hoisted_4$f = { class: "acu-v2-agent-wb-control__desc" };
     const _hoisted_5$d = { class: "acu-v2-agent-wb-control__body" };
@@ -146865,7 +147310,7 @@ Expected function or array of functions, received type ${typeof value}.`
     const _hoisted_8$a = { class: "acu-v2-agent-wb-control__actions" };
     function _sfc_render$n(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createElementBlock("section", _hoisted_1$n, [
-		createBaseVNode("div", _hoisted_2$l, [createBaseVNode("div", null, [createBaseVNode(
+		createBaseVNode("div", _hoisted_2$m, [createBaseVNode("div", null, [createBaseVNode(
 			"div",
 			_hoisted_3$h,
 			toDisplayString($setup.plotCopy.agentControl.title),
@@ -147817,7 +148262,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var AgentPage_vue_vue_type_style_index_0_scoped_ba3c93cd_lang = null;
 
     const _hoisted_1$m = { class: "acu-v2-agent-page" };
-    const _hoisted_2$k = { class: "acu-v2-agent-page__hint" };
+    const _hoisted_2$l = { class: "acu-v2-agent-page__hint" };
     function _sfc_render$m(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createElementBlock("section", _hoisted_1$m, [createVNode($setup["AcuPanelGrid"], { class: "acu-v2-agent-page__grid" }, {
 		default: withCtx(() => [createVNode($setup["AcuPanel"], {
@@ -147844,7 +148289,7 @@ Expected function or array of functions, received type ${typeof value}.`
 					"status",
 					"error"
 				]),
-				createBaseVNode("p", _hoisted_2$k, [_cache[5] || (_cache[5] = createTextVNode(
+				createBaseVNode("p", _hoisted_2$l, [_cache[5] || (_cache[5] = createTextVNode(
 					"当前范围: ",
 					-1
 					/* CACHED */
@@ -148343,7 +148788,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var ImportPage_vue_vue_type_style_index_0_scoped_edb6577d_lang = null;
 
     const _hoisted_1$l = { class: "acu-v2-import-page" };
-    const _hoisted_2$j = { class: "acu-v2-import-page__action-grid" };
+    const _hoisted_2$k = { class: "acu-v2-import-page__action-grid" };
     function _sfc_render$l(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createElementBlock("section", _hoisted_1$l, [createVNode($setup["AcuPanelGrid"], { class: "acu-v2-import-page__grid" }, {
 		default: withCtx(() => [
@@ -148423,7 +148868,7 @@ Expected function or array of functions, received type ${typeof value}.`
 						/* TEXT */
 					)]),
 					_: 1
-				}, 8, ["kind"]), createBaseVNode("div", _hoisted_2$j, [
+				}, 8, ["kind"]), createBaseVNode("div", _hoisted_2$k, [
 					createVNode($setup["AcuFileButton"], {
 						variant: "primary",
 						block: "",
@@ -148591,7 +149036,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var VectorIndexPromptDrawer_vue_vue_type_style_index_0_scoped_75f9cd80_lang = null;
 
     const _hoisted_1$j = { class: "acu-vector-prompt-drawer__toolbar" };
-    const _hoisted_2$i = { class: "acu-vector-prompt-drawer__actions" };
+    const _hoisted_2$j = { class: "acu-vector-prompt-drawer__actions" };
     function _sfc_render$j(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createBlock($setup["AcuDrawer"], {
 		"is-open": $props.isOpen,
@@ -148633,7 +149078,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				onDelete: _cache[2] || (_cache[2] = ($event) => _ctx.$emit("delete", $event)),
 				onUpdate: _cache[3] || (_cache[3] = (index, patch) => _ctx.$emit("update", index, patch))
 			}, null, 8, ["segments", "role-options"]),
-			createBaseVNode("footer", _hoisted_2$i, [createVNode($setup["AcuButton"], { onClick: $setup.requestClose }, {
+			createBaseVNode("footer", _hoisted_2$j, [createVNode($setup["AcuButton"], { onClick: $setup.requestClose }, {
 				default: withCtx(() => [..._cache[7] || (_cache[7] = [createTextVNode(
 					"关闭",
 					-1
@@ -149550,7 +149995,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var VectorIndexPage_vue_vue_type_style_index_0_scoped_daa96f2b_lang = null;
 
     const _hoisted_1$i = { class: "acu-v2-vector-index-page" };
-    const _hoisted_2$h = { class: "acu-v2-vector-index-page__panel-stack" };
+    const _hoisted_2$i = { class: "acu-v2-vector-index-page__panel-stack" };
     const _hoisted_3$g = { class: "acu-v2-vector-index-page__subconfig" };
     const _hoisted_4$e = { class: "acu-v2-vector-index-page__checkbox-group" };
     const _hoisted_5$c = { class: "acu-v2-vector-index-page__checkbox-group" };
@@ -149630,7 +150075,7 @@ Expected function or array of functions, received type ${typeof value}.`
 	return openBlock(), createElementBlock("section", _hoisted_1$i, [
 		createVNode($setup["AcuMobilePanelNav"], { items: $setup.panelNavItems }, null, 8, ["items"]),
 		createVNode($setup["AcuPanelGrid"], { class: "acu-v2-vector-index-page__main-grid" }, {
-			default: withCtx(() => [createBaseVNode("div", _hoisted_2$h, [createVNode($setup["AcuPanel"], {
+			default: withCtx(() => [createBaseVNode("div", _hoisted_2$i, [createVNode($setup["AcuPanel"], {
 				id: "vector-index-status-panel",
 				title: $setup.vectorIndexCopy.panels.status.title,
 				description: $setup.vectorIndexCopy.panels.status.description
@@ -150777,7 +151222,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var WorldbookCachePage_vue_vue_type_style_index_0_scoped_7a13662c_lang = null;
 
     const _hoisted_1$h = { class: "acu-v2-worldbook-cache-page" };
-    const _hoisted_2$g = { class: "acu-v2-worldbook-cache-page__gate-banner" };
+    const _hoisted_2$h = { class: "acu-v2-worldbook-cache-page__gate-banner" };
     const _hoisted_3$f = { class: "acu-v2-worldbook-cache-page__position-grid" };
     const _hoisted_4$d = { class: "acu-v2-worldbook-cache-page__position-desc" };
     const _hoisted_5$b = { class: "acu-v2-worldbook-cache-page__depth-row" };
@@ -150824,7 +151269,7 @@ Expected function or array of functions, received type ${typeof value}.`
 			key: 0,
 			kind: "warning"
 		}, {
-			default: withCtx(() => [createBaseVNode("div", _hoisted_2$g, [_cache[4] || (_cache[4] = createBaseVNode(
+			default: withCtx(() => [createBaseVNode("div", _hoisted_2$h, [_cache[4] || (_cache[4] = createBaseVNode(
 				"span",
 				null,
 				" 当前未开启记忆优化模式（「动态上下文窗口（缓存优化）」）。请先在「剧情推进」页开启缓存优化后，世界书记忆优化管理才会激活。 ",
@@ -152637,7 +153082,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var DataMgmtPage_vue_vue_type_style_index_0_scoped_3b9b86f0_lang = null;
 
     const _hoisted_1$g = { class: "acu-v2-data-mgmt-page" };
-    const _hoisted_2$f = { class: "acu-v2-data-mgmt-page__panel-stack" };
+    const _hoisted_2$g = { class: "acu-v2-data-mgmt-page__panel-stack" };
     const _hoisted_3$e = { class: "acu-v2-data-mgmt-page__form-stack" };
     const _hoisted_4$c = {
     	key: 0,
@@ -152731,7 +153176,7 @@ Expected function or array of functions, received type ${typeof value}.`
     		)]),
     		_: 1
     	}, 8, ["kind"])) : createCommentVNode("v-if", true), createVNode($setup["AcuPanelGrid"], { class: "acu-v2-data-mgmt-page__layout" }, {
-    		default: withCtx(() => [createBaseVNode("div", _hoisted_2$f, [$setup.SHOW_LEGACY_DATA_MGMT_UI ? (openBlock(), createBlock($setup["AcuPanel"], {
+    		default: withCtx(() => [createBaseVNode("div", _hoisted_2$g, [$setup.SHOW_LEGACY_DATA_MGMT_UI ? (openBlock(), createBlock($setup["AcuPanel"], {
     			key: 0,
     			title: $setup.dataMgmtCopy.panels.isolation.title,
     			description: $setup.dataMgmtCopy.panels.isolation.description
@@ -153433,7 +153878,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var ContentReplacePresetDrawer_vue_vue_type_style_index_0_scoped_6492496d_lang = null;
 
     const _hoisted_1$f = { class: "acu-content-replace-preset-drawer__top-actions" };
-    const _hoisted_2$e = {
+    const _hoisted_2$f = {
     	key: 1,
     	class: "acu-v2-manage-list"
     };
@@ -153476,7 +153921,7 @@ Expected function or array of functions, received type ${typeof value}.`
     				)])]),
     				_: 1
     			})]),
-    			$props.presets.length ? (openBlock(), createElementBlock("ul", _hoisted_2$e, [(openBlock(true), createElementBlock(
+    			$props.presets.length ? (openBlock(), createElementBlock("ul", _hoisted_2$f, [(openBlock(true), createElementBlock(
     				Fragment,
     				null,
     				renderList($props.presets, (preset) => {
@@ -153610,7 +154055,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var ContentReplacePromptDrawer_vue_vue_type_style_index_0_scoped_c737de28_lang = null;
 
     const _hoisted_1$e = { class: "acu-content-replace-prompt-drawer__meta" };
-    const _hoisted_2$d = { class: "acu-content-replace-prompt-drawer__toolbar" };
+    const _hoisted_2$e = { class: "acu-content-replace-prompt-drawer__toolbar" };
     const _hoisted_3$c = { class: "acu-content-replace-prompt-drawer__actions" };
     function _sfc_render$e(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createBlock($setup["AcuDrawer"], {
@@ -153697,7 +154142,7 @@ Expected function or array of functions, received type ${typeof value}.`
 					/* CACHED */
 				))
 			]),
-			createBaseVNode("div", _hoisted_2$d, [createVNode($setup["AcuButton"], {
+			createBaseVNode("div", _hoisted_2$e, [createVNode($setup["AcuButton"], {
 				size: "sm",
 				onClick: _cache[0] || (_cache[0] = ($event) => _ctx.$emit("reset"))
 			}, {
@@ -154514,7 +154959,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var ContentReplacePage_vue_vue_type_style_index_0_scoped_db464554_lang = null;
 
     const _hoisted_1$d = { class: "acu-v2-content-replace-page" };
-    const _hoisted_2$c = { class: "acu-v2-content-replace-page__number-grid" };
+    const _hoisted_2$d = { class: "acu-v2-content-replace-page__number-grid" };
     const _hoisted_3$b = { class: "acu-v2-content-replace-page__choice-list" };
     const _hoisted_4$a = { class: "acu-v2-content-replace-page__mini-status" };
     const _hoisted_5$9 = { class: "acu-v2-content-replace-page__actions" };
@@ -154564,7 +155009,7 @@ Expected function or array of functions, received type ${typeof value}.`
 							"placeholder"
 						])]),
 						_: 1
-					}), createBaseVNode("div", _hoisted_2$c, [
+					}), createBaseVNode("div", _hoisted_2$d, [
 						createVNode($setup["AcuFormRow"], {
 							label: "最小正文长度",
 							hint: "低于此值跳过优化。"
@@ -155328,7 +155773,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var AdvancedToolsPage_vue_vue_type_style_index_0_scoped_51eb8cd3_lang = null;
 
     const _hoisted_1$c = { class: "acu-v2-advanced-tools-page" };
-    const _hoisted_2$b = {
+    const _hoisted_2$c = {
 	class: "acu-v2-advanced-tools-page__quick-actions",
 	"aria-label": "SQL 快捷操作"
     };
@@ -155405,7 +155850,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				_: 1
 			}, 8, ["variant"])]),
 			default: withCtx(() => [
-				createBaseVNode("div", _hoisted_2$b, [createVNode($setup["AcuButton"], {
+				createBaseVNode("div", _hoisted_2$c, [createVNode($setup["AcuButton"], {
 					size: "sm",
 					disabled: !!$setup.sqlFlow.busyAction.value,
 					onClick: $setup.sqlFlow.showTables
@@ -155880,7 +156325,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var DeveloperPage_vue_vue_type_style_index_0_scoped_03c9a3ff_lang = null;
 
     const _hoisted_1$b = { class: "acu-v2-developer-page" };
-    const _hoisted_2$a = { class: "acu-v2-developer-page__toggle-list" };
+    const _hoisted_2$b = { class: "acu-v2-developer-page__toggle-list" };
     const _hoisted_3$9 = { class: "acu-v2-developer-page__toggle-list" };
     function _sfc_render$b(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createElementBlock("section", _hoisted_1$b, [createVNode($setup["AcuPanelGrid"], { class: "acu-v2-developer-page__grid" }, {
@@ -155889,7 +156334,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				title: $setup.developerCopy.panels.gatedFields.title,
 				description: $setup.developerCopy.panels.gatedFields.description
 			}, {
-				default: withCtx(() => [createBaseVNode("div", _hoisted_2$a, [(openBlock(true), createElementBlock(
+				default: withCtx(() => [createBaseVNode("div", _hoisted_2$b, [(openBlock(true), createElementBlock(
 					Fragment,
 					null,
 					renderList($setup.toggles, (item) => {
@@ -156217,7 +156662,7 @@ Expected function or array of functions, received type ${typeof value}.`
 	class: "acu-v2-main",
 	"data-acu-main": ""
     };
-    const _hoisted_2$9 = {
+    const _hoisted_2$a = {
 	key: 1,
 	class: "acu-v2-main__empty"
     };
@@ -156225,7 +156670,7 @@ Expected function or array of functions, received type ${typeof value}.`
 	return openBlock(), createElementBlock(
 		"main",
 		_hoisted_1$a,
-		[$setup.router.activePage ? (openBlock(), createBlock(resolveDynamicComponent($setup.router.activePage.component), { key: `${$setup.router.activePageId}:${$setup.shell.openRefreshTick}` })) : (openBlock(), createElementBlock("p", _hoisted_2$9, "没有可显示的页面（路由 store 异常）"))],
+		[$setup.router.activePage ? (openBlock(), createBlock(resolveDynamicComponent($setup.router.activePage.component), { key: `${$setup.router.activePageId}:${$setup.shell.openRefreshTick}` })) : (openBlock(), createElementBlock("p", _hoisted_2$a, "没有可显示的页面（路由 store 异常）"))],
 		512
 		/* NEED_PATCH */
 	);
@@ -156262,7 +156707,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var Sidebar_vue_vue_type_style_index_0_scoped_f111a7c6_lang = null;
 
     const _hoisted_1$9 = { class: "acu-v2-sidebar__brand" };
-    const _hoisted_2$8 = { class: "acu-v2-sidebar__brand-copy" };
+    const _hoisted_2$9 = { class: "acu-v2-sidebar__brand-copy" };
     const _hoisted_3$8 = { class: "acu-v2-sidebar__brand-tag" };
     const _hoisted_4$8 = {
 	key: 0,
@@ -156291,7 +156736,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				"SP",
 				-1
 				/* CACHED */
-			)), createBaseVNode("span", _hoisted_2$8, [_cache[0] || (_cache[0] = createBaseVNode(
+			)), createBaseVNode("span", _hoisted_2$9, [_cache[0] || (_cache[0] = createBaseVNode(
 				"span",
 				{ class: "acu-v2-sidebar__brand-title" },
 				"SP·数据库 VIII",
@@ -157140,6 +157585,23 @@ Expected function or array of functions, received type ${typeof value}.`
             visualizer.tempData.mate.globalInjectionConfig = cfg;
             markDirty();
         }
+        function getGlobalWrapperTemplate() {
+            return typeof globalConfig.value?.wrapperTemplate === 'string'
+                ? globalConfig.value.wrapperTemplate
+                : '';
+        }
+        function updateGlobalWrapperTemplate(value) {
+            if (!visualizer.tempData)
+                return;
+            assertVisualizerDataOpsEditable_ACU(visualizer);
+            const cfg = getGlobalInjectionConfigFromData_ACU(visualizer.tempData, { ensureWriteBack: true });
+            cfg.wrapperTemplate = stringValue(value);
+            if (!visualizer.tempData.mate || typeof visualizer.tempData.mate !== 'object') {
+                visualizer.tempData.mate = { type: 'chatSheets', version: 1 };
+            }
+            visualizer.tempData.mate.globalInjectionConfig = cfg;
+            markDirty();
+        }
         return {
             isSQLite,
             currentSheet,
@@ -157152,6 +157614,7 @@ Expected function or array of functions, received type ${typeof value}.`
             apiPresetOptions,
             currentTableApiPreset,
             globalConfig,
+            defaultGlobalWrapperTemplate: DEFAULT_GLOBAL_WRAPPER_TEMPLATE_ACU,
             placementOptions,
             placementRoleOptions,
             entryTypeOptions,
@@ -157173,6 +157636,8 @@ Expected function or array of functions, received type ${typeof value}.`
             setExtraIndexColumnMode,
             getGlobalPlacement,
             updateGlobalPlacement,
+            getGlobalWrapperTemplate,
+            updateGlobalWrapperTemplate,
         };
     }
 
@@ -161701,7 +162166,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var AssistantPromptDrawer_vue_vue_type_style_index_0_scoped_68dd12dd_lang = null;
 
     const _hoisted_1$8 = { class: "acu-assistant-prompt-drawer__placeholders" };
-    const _hoisted_2$7 = { class: "acu-assistant-prompt-drawer__placeholder-group" };
+    const _hoisted_2$8 = { class: "acu-assistant-prompt-drawer__placeholder-group" };
     const _hoisted_3$7 = { class: "acu-assistant-prompt-drawer__placeholder-note" };
     const _hoisted_4$7 = { class: "acu-assistant-prompt-drawer__placeholder-list" };
     const _hoisted_5$6 = {
@@ -161739,7 +162204,7 @@ Expected function or array of functions, received type ${typeof value}.`
 					1
 					/* TEXT */
 				),
-				createBaseVNode("div", _hoisted_2$7, [createBaseVNode("p", _hoisted_3$7, [
+				createBaseVNode("div", _hoisted_2$8, [createBaseVNode("p", _hoisted_3$7, [
 					_cache[8] || (_cache[8] = createTextVNode(
 						" 提示词中出现任一数据占位符即视为你接管数据注入，系统不再自动追加数据消息；真实历史上下文会插入在最后一个 ",
 						-1
@@ -162702,7 +163167,7 @@ Expected function or array of functions, received type ${typeof value}.`
 	class: "acu-viz-assistant",
 	"data-acu-visualizer-assistant": ""
     };
-    const _hoisted_2$6 = { class: "acu-viz-assistant__head" };
+    const _hoisted_2$7 = { class: "acu-viz-assistant__head" };
     const _hoisted_3$6 = { class: "acu-viz-assistant__controls" };
     const _hoisted_4$6 = {
 	ref: "streamRef",
@@ -162745,7 +163210,7 @@ Expected function or array of functions, received type ${typeof value}.`
     const _hoisted_21$2 = { class: "acu-viz-assistant__composer-actions" };
     function _sfc_render$7(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createElementBlock("div", _hoisted_1$7, [
-		createBaseVNode("div", _hoisted_2$6, [createVNode($setup["AcuPanel"], {
+		createBaseVNode("div", _hoisted_2$7, [createVNode($setup["AcuPanel"], {
 			title: "AI 改表助手",
 			description: "用自然语言让助手生成改表草稿。它可能改多张表或全局配置；应用前先检查变更，不满意就改写需求重来。"
 		}, {
@@ -163217,7 +163682,7 @@ Expected function or array of functions, received type ${typeof value}.`
     var VisualizerPlacementEditor_vue_vue_type_style_index_0_scoped_143757f6_lang = null;
 
     const _hoisted_1$6 = { class: "acu-viz-placement" };
-    const _hoisted_2$5 = { class: "acu-viz-placement__title" };
+    const _hoisted_2$6 = { class: "acu-viz-placement__title" };
     const _hoisted_3$5 = {
 	key: 0,
 	class: "acu-viz-placement__hint"
@@ -163227,7 +163692,7 @@ Expected function or array of functions, received type ${typeof value}.`
 	return openBlock(), createElementBlock("div", _hoisted_1$6, [
 		createBaseVNode(
 			"h3",
-			_hoisted_2$5,
+			_hoisted_2$6,
 			toDisplayString($props.title),
 			1
 			/* TEXT */
@@ -163377,14 +163842,14 @@ Expected function or array of functions, received type ${typeof value}.`
         }
     });
 
-    injectSfcStyle("\n.acu-viz-config[data-v-6a3ddd6c] {\n  min-width: 0;\n  display: grid;\n  gap: 12px;\n}\n.acu-viz-config__grid[data-v-6a3ddd6c] {\n  min-width: 0;\n  display: grid;\n  grid-template-columns: repeat(2, minmax(0, 1fr));\n  gap: 10px;\n}\n.acu-viz-config__grid--three[data-v-6a3ddd6c] {\n  grid-template-columns: repeat(3, minmax(0, 1fr));\n}\n.acu-viz-config__columns[data-v-6a3ddd6c],\n.acu-viz-config__prompts[data-v-6a3ddd6c],\n.acu-viz-config__toggles[data-v-6a3ddd6c],\n.acu-viz-config__subsection[data-v-6a3ddd6c],\n.acu-viz-config__column-modes[data-v-6a3ddd6c] {\n  min-width: 0;\n  display: grid;\n  gap: 10px;\n}\n.acu-viz-config__columns[data-v-6a3ddd6c] {\n  margin-top: 12px;\n}\n.acu-viz-config__column-operation[data-v-6a3ddd6c] {\n  display: flex;\n  justify-content: flex-end;\n  padding-top: 2px;\n}\n.acu-viz-config__column-row[data-v-6a3ddd6c] {\n  min-width: 0;\n  display: grid;\n  grid-template-columns: 42px minmax(0, 1fr) auto;\n  align-items: center;\n  gap: 8px;\n  padding: 8px;\n  border: 1px solid var(--acu-border);\n  border-radius: var(--acu-radius-sm);\n  background: var(--acu-bg-0);\n}\n.acu-viz-config__column-index[data-v-6a3ddd6c] {\n  color: var(--acu-text-3);\n  font-family: var(--acu-font-mono);\n  font-size: var(--acu-font-size-body, 12px);\n  text-align: right;\n}\n.acu-viz-config__empty[data-v-6a3ddd6c],\n.acu-viz-config__hint[data-v-6a3ddd6c] {\n  margin: 0;\n  color: var(--acu-text-2);\n  font-size: var(--acu-font-size-body-lg, 13px);\n  line-height: 1.55;\n}\n.acu-viz-config__inline-actions[data-v-6a3ddd6c],\n.acu-viz-config__column-mode[data-v-6a3ddd6c] {\n  min-width: 0;\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 8px;\n}\n.acu-viz-config__inline-actions[data-v-6a3ddd6c] {\n  margin-top: 10px;\n}\n.acu-viz-config__ddl[data-v-6a3ddd6c] {\n  font-family: var(--acu-font-mono);\n}\n.acu-viz-config__column-mode[data-v-6a3ddd6c] {\n  padding: 8px;\n  border: 1px solid var(--acu-border);\n  border-radius: var(--acu-radius-sm);\n  background: var(--acu-bg-0);\n}\n.acu-viz-config__column-mode[data-v-6a3ddd6c] .acu-checkbox {\n  flex: 1 1 220px;\n}\n.acu-viz-config__column-mode[data-v-6a3ddd6c] .acu-select {\n  flex: 1 1 260px;\n}\n@media (max-width: 860px) {\n.acu-viz-config__grid[data-v-6a3ddd6c],\n  .acu-viz-config__grid--three[data-v-6a3ddd6c] {\n    grid-template-columns: 1fr;\n}\n}\n@media (max-width: 767px) {\n.acu-viz-config__column-operation[data-v-6a3ddd6c] {\n    justify-content: stretch;\n}\n.acu-viz-config__column-operation[data-v-6a3ddd6c] .acu-btn {\n    width: 100%;\n}\n}\n@media (max-width: 520px) {\n.acu-viz-config__column-row[data-v-6a3ddd6c] {\n    grid-template-columns: 34px minmax(0, 1fr) auto;\n    padding: 7px;\n}\n}\n", "src/presentation-v2/surfaces/visualizer/VisualizerConfigPanels.vue#style-0-6a3ddd6c");
-    var VisualizerConfigPanels_vue_vue_type_style_index_0_scoped_6a3ddd6c_lang = null;
+    injectSfcStyle("\n.acu-viz-config[data-v-9ab85bb9] {\n  min-width: 0;\n  display: grid;\n  gap: 12px;\n}\n.acu-viz-config__grid[data-v-9ab85bb9] {\n  min-width: 0;\n  display: grid;\n  grid-template-columns: repeat(2, minmax(0, 1fr));\n  gap: 10px;\n}\n.acu-viz-config__grid--three[data-v-9ab85bb9] {\n  grid-template-columns: repeat(3, minmax(0, 1fr));\n}\n.acu-viz-config__columns[data-v-9ab85bb9],\n.acu-viz-config__prompts[data-v-9ab85bb9],\n.acu-viz-config__toggles[data-v-9ab85bb9],\n.acu-viz-config__subsection[data-v-9ab85bb9],\n.acu-viz-config__column-modes[data-v-9ab85bb9] {\n  min-width: 0;\n  display: grid;\n  gap: 10px;\n}\n.acu-viz-config__columns[data-v-9ab85bb9] {\n  margin-top: 12px;\n}\n.acu-viz-config__column-operation[data-v-9ab85bb9] {\n  display: flex;\n  justify-content: flex-end;\n  padding-top: 2px;\n}\n.acu-viz-config__column-row[data-v-9ab85bb9] {\n  min-width: 0;\n  display: grid;\n  grid-template-columns: 42px minmax(0, 1fr) auto;\n  align-items: center;\n  gap: 8px;\n  padding: 8px;\n  border: 1px solid var(--acu-border);\n  border-radius: var(--acu-radius-sm);\n  background: var(--acu-bg-0);\n}\n.acu-viz-config__column-index[data-v-9ab85bb9] {\n  color: var(--acu-text-3);\n  font-family: var(--acu-font-mono);\n  font-size: var(--acu-font-size-body, 12px);\n  text-align: right;\n}\n.acu-viz-config__empty[data-v-9ab85bb9],\n.acu-viz-config__hint[data-v-9ab85bb9] {\n  margin: 0;\n  color: var(--acu-text-2);\n  font-size: var(--acu-font-size-body-lg, 13px);\n  line-height: 1.55;\n}\n.acu-viz-config__inline-actions[data-v-9ab85bb9],\n.acu-viz-config__column-mode[data-v-9ab85bb9] {\n  min-width: 0;\n  display: flex;\n  align-items: center;\n  flex-wrap: wrap;\n  gap: 8px;\n}\n.acu-viz-config__inline-actions[data-v-9ab85bb9] {\n  margin-top: 10px;\n}\n.acu-viz-config__ddl[data-v-9ab85bb9] {\n  font-family: var(--acu-font-mono);\n}\n.acu-viz-config__column-mode[data-v-9ab85bb9] {\n  padding: 8px;\n  border: 1px solid var(--acu-border);\n  border-radius: var(--acu-radius-sm);\n  background: var(--acu-bg-0);\n}\n.acu-viz-config__column-mode[data-v-9ab85bb9] .acu-checkbox {\n  flex: 1 1 220px;\n}\n.acu-viz-config__column-mode[data-v-9ab85bb9] .acu-select {\n  flex: 1 1 260px;\n}\n@media (max-width: 860px) {\n.acu-viz-config__grid[data-v-9ab85bb9],\n  .acu-viz-config__grid--three[data-v-9ab85bb9] {\n    grid-template-columns: 1fr;\n}\n}\n@media (max-width: 767px) {\n.acu-viz-config__column-operation[data-v-9ab85bb9] {\n    justify-content: stretch;\n}\n.acu-viz-config__column-operation[data-v-9ab85bb9] .acu-btn {\n    width: 100%;\n}\n}\n@media (max-width: 520px) {\n.acu-viz-config__column-row[data-v-9ab85bb9] {\n    grid-template-columns: 34px minmax(0, 1fr) auto;\n    padding: 7px;\n}\n}\n", "src/presentation-v2/surfaces/visualizer/VisualizerConfigPanels.vue#style-0-9ab85bb9");
+    var VisualizerConfigPanels_vue_vue_type_style_index_0_scoped_9ab85bb9_lang = null;
 
     const _hoisted_1$5 = {
 	class: "acu-viz-config",
 	"data-acu-visualizer-config": ""
     };
-    const _hoisted_2$4 = { class: "acu-viz-config__grid" };
+    const _hoisted_2$5 = { class: "acu-viz-config__grid" };
     const _hoisted_3$4 = { class: "acu-viz-config__columns" };
     const _hoisted_4$4 = { class: "acu-viz-config__column-index" };
     const _hoisted_5$4 = {
@@ -163419,7 +163884,7 @@ Expected function or array of functions, received type ${typeof value}.`
 			title: "基本信息与列定义",
 			description: "这里改表名和列名。AI 会按这些名称理解字段；如果填表结果找错字段，先检查这里。"
 		}, {
-			default: withCtx(() => [createBaseVNode("div", _hoisted_2$4, [createVNode($setup["AcuFormRow"], { label: "表格名称" }, {
+			default: withCtx(() => [createBaseVNode("div", _hoisted_2$5, [createVNode($setup["AcuFormRow"], { label: "表格名称" }, {
 				default: withCtx(() => [createVNode($setup["AcuInput"], {
 					"model-value": $setup.config.currentSheet.value?.name || "",
 					"onUpdate:modelValue": $setup.config.renameSheet
@@ -163474,7 +163939,7 @@ Expected function or array of functions, received type ${typeof value}.`
 					variant: "primary",
 					onClick: _cache[0] || (_cache[0] = ($event) => _ctx.$emit("request-add-column"))
 				}, {
-					default: withCtx(() => [..._cache[35] || (_cache[35] = [createBaseVNode(
+					default: withCtx(() => [..._cache[36] || (_cache[36] = [createBaseVNode(
 						"i",
 						{ class: "fa-solid fa-plus" },
 						null,
@@ -163642,7 +164107,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				size: "sm",
 				onClick: $setup.validateDDL
 			}, {
-				default: withCtx(() => [..._cache[36] || (_cache[36] = [createBaseVNode(
+				default: withCtx(() => [..._cache[37] || (_cache[37] = [createBaseVNode(
 					"i",
 					{ class: "fa-solid fa-check-circle" },
 					null,
@@ -163771,7 +164236,7 @@ Expected function or array of functions, received type ${typeof value}.`
 							Fragment,
 							{ key: 0 },
 							[
-								_cache[37] || (_cache[37] = createBaseVNode(
+								_cache[38] || (_cache[38] = createBaseVNode(
 									"p",
 									{ class: "acu-viz-config__hint" },
 									" 当全表总行数超过激活门槛时，填表阶段不再全量发送数据，而是根据“状态列常驻”、“最新行保底”和“上下文关键词召回”取并集发送。 ",
@@ -163926,31 +164391,48 @@ Expected function or array of functions, received type ${typeof value}.`
 				)) : $setup.showGlobalMergedPlacement ? (openBlock(), createElementBlock(
 					Fragment,
 					{ key: 2 },
-					[createVNode($setup["PlacementEditor"], {
-						title: "合并条目位置（全局共享）",
-						hint: "当前表未启用独立导出，会与其他未独立导出的表合并写入全局可读世界书条目；修改此处会与「数据库管理 → 全局注入配置」保持同步。",
-						placement: $setup.config.getGlobalPlacement("readableEntryPlacement"),
-						options: $setup.config.placementOptions,
-						"role-options": $setup.config.placementRoleOptions,
-						"update-field": (field, value) => $setup.config.updateGlobalPlacement("readableEntryPlacement", field, value)
-					}, null, 8, [
-						"placement",
-						"options",
-						"role-options",
-						"update-field"
-					]), createVNode($setup["PlacementEditor"], {
-						title: "包裹条目位置（全局共享）",
-						hint: "控制全局合并条目前后包裹标签（WrapperStart / WrapperEnd）的插入位置与身份；修改此处会与「数据库管理 → 全局注入配置」保持同步。",
-						placement: $setup.config.getGlobalPlacement("wrapperPlacement"),
-						options: $setup.config.placementOptions,
-						"role-options": $setup.config.placementRoleOptions,
-						"update-field": (field, value) => $setup.config.updateGlobalPlacement("wrapperPlacement", field, value)
-					}, null, 8, [
-						"placement",
-						"options",
-						"role-options",
-						"update-field"
-					])],
+					[
+						createVNode($setup["PlacementEditor"], {
+							title: "合并条目位置（全局共享）",
+							hint: "当前表未启用独立导出，会与其他未独立导出的表合并写入全局可读世界书条目；修改此处会与「数据库管理 → 全局注入配置」保持同步。",
+							placement: $setup.config.getGlobalPlacement("readableEntryPlacement"),
+							options: $setup.config.placementOptions,
+							"role-options": $setup.config.placementRoleOptions,
+							"update-field": (field, value) => $setup.config.updateGlobalPlacement("readableEntryPlacement", field, value)
+						}, null, 8, [
+							"placement",
+							"options",
+							"role-options",
+							"update-field"
+						]),
+						createVNode($setup["PlacementEditor"], {
+							title: "包裹条目位置（全局共享）",
+							hint: "控制全局合并条目前后包裹标签（WrapperStart / WrapperEnd）的插入位置与身份；修改此处会与「数据库管理 → 全局注入配置」保持同步。",
+							placement: $setup.config.getGlobalPlacement("wrapperPlacement"),
+							options: $setup.config.placementOptions,
+							"role-options": $setup.config.placementRoleOptions,
+							"update-field": (field, value) => $setup.config.updateGlobalPlacement("wrapperPlacement", field, value)
+						}, null, 8, [
+							"placement",
+							"options",
+							"role-options",
+							"update-field"
+						]),
+						createVNode($setup["AcuFormRow"], {
+							label: "全局包裹模板（全局共享）",
+							hint: "用 $1 代表合并后的表格内容。留空沿用默认 <最新数据与记录> 文案；填成 $1 则去掉外层包裹。修改此处会与「数据库管理 → 全局注入配置」保持同步。"
+						}, {
+							default: withCtx(() => [createVNode($setup["AcuTextarea"], {
+								"model-value": $setup.config.getGlobalWrapperTemplate(),
+								rows: 4,
+								"auto-resize": "",
+								placeholder: $setup.config.defaultGlobalWrapperTemplate,
+								"data-acu-sheet-global-wrapper-template": "",
+								"onUpdate:modelValue": _cache[34] || (_cache[34] = (value) => $setup.config.updateGlobalWrapperTemplate(value))
+							}, null, 8, ["model-value", "placeholder"])]),
+							_: 1
+						})
+					],
 					64
 					/* STABLE_FRAGMENT */
 				)) : createCommentVNode("v-if", true),
@@ -163962,7 +164444,7 @@ Expected function or array of functions, received type ${typeof value}.`
 					default: withCtx(() => [createVNode($setup["AcuSelect"], {
 						"model-value": $setup.exportConfig.keywordScanScope,
 						options: $setup.config.keywordScanScopeOptions,
-						"onUpdate:modelValue": _cache[34] || (_cache[34] = (value) => $setup.config.updateExportConfig("keywordScanScope", value))
+						"onUpdate:modelValue": _cache[35] || (_cache[35] = (value) => $setup.config.updateExportConfig("keywordScanScope", value))
 					}, null, 8, ["model-value", "options"])]),
 					_: 1
 				})) : createCommentVNode("v-if", true)
@@ -164021,58 +164503,111 @@ Expected function or array of functions, received type ${typeof value}.`
 		})) : createCommentVNode("v-if", true)
 	]);
     }
-    var VisualizerConfigPanels = /*#__PURE__*/ _export_sfc(_sfc_main$5, [["render", _sfc_render$5], ["__scopeId", "data-v-6a3ddd6c"]]);
+    var VisualizerConfigPanels = /*#__PURE__*/ _export_sfc(_sfc_main$5, [["render", _sfc_render$5], ["__scopeId", "data-v-9ab85bb9"]]);
 
     var _sfc_main$4 = /*@__PURE__*/ defineComponent({
         __name: 'VisualizerGlobalInjectionPanels',
         setup(__props, { expose: __expose }) {
             __expose();
             const config = useVisualizerConfigEditing();
-            const __returned__ = { config, AcuPanel, PlacementEditor };
+            const __returned__ = { config, AcuButton, AcuFormRow, AcuPanel, AcuTextarea, PlacementEditor };
             Object.defineProperty(__returned__, '__isScriptSetup', { enumerable: false, value: true });
             return __returned__;
         }
     });
 
-    injectSfcStyle("\n.acu-viz-global[data-v-41ce1e39] {\r\n  min-width: 0;\r\n  display: grid;\r\n  gap: 12px;\n}\r\n\r\n", "src/presentation-v2/surfaces/visualizer/VisualizerGlobalInjectionPanels.vue#style-0-41ce1e39");
-    var VisualizerGlobalInjectionPanels_vue_vue_type_style_index_0_scoped_41ce1e39_lang = null;
+    injectSfcStyle("\n.acu-viz-global[data-v-25c44b59] {\r\n  min-width: 0;\r\n  display: grid;\r\n  gap: 12px;\n}\n.acu-viz-global__template-actions[data-v-25c44b59] {\r\n  display: flex;\r\n  flex-wrap: wrap;\r\n  gap: 8px;\n}\r\n\r\n", "src/presentation-v2/surfaces/visualizer/VisualizerGlobalInjectionPanels.vue#style-0-25c44b59");
+    var VisualizerGlobalInjectionPanels_vue_vue_type_style_index_0_scoped_25c44b59_lang = null;
 
     const _hoisted_1$4 = {
 	class: "acu-viz-global",
 	"data-acu-visualizer-global": ""
     };
+    const _hoisted_2$4 = { class: "acu-viz-global__template-actions" };
     function _sfc_render$4(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createElementBlock("div", _hoisted_1$4, [createVNode($setup["AcuPanel"], {
 		title: "全局注入配置",
-		description: "全局配置属于整套模板，不依附单张表。它会控制可读数据条目和外层包裹条目的注入位置；如果所有表的世界书内容整体位置不对，先检查本面板。"
+		description: "全局配置属于整套模板，不依附单张表。它会控制可读数据条目、外层包裹条目的注入位置与包裹文案模板；如果所有表的世界书内容整体位置或外层提示词不对，先检查本面板。"
 	}, {
-		default: withCtx(() => [createVNode($setup["PlacementEditor"], {
-			title: "可读数据条目位置",
-			placement: $setup.config.getGlobalPlacement("readableEntryPlacement"),
-			options: $setup.config.placementOptions,
-			"role-options": $setup.config.placementRoleOptions,
-			"update-field": (field, value) => $setup.config.updateGlobalPlacement("readableEntryPlacement", field, value)
-		}, null, 8, [
-			"placement",
-			"options",
-			"role-options",
-			"update-field"
-		]), createVNode($setup["PlacementEditor"], {
-			title: "包裹条目位置",
-			placement: $setup.config.getGlobalPlacement("wrapperPlacement"),
-			options: $setup.config.placementOptions,
-			"role-options": $setup.config.placementRoleOptions,
-			"update-field": (field, value) => $setup.config.updateGlobalPlacement("wrapperPlacement", field, value)
-		}, null, 8, [
-			"placement",
-			"options",
-			"role-options",
-			"update-field"
-		])]),
+		default: withCtx(() => [
+			createVNode($setup["PlacementEditor"], {
+				title: "可读数据条目位置",
+				placement: $setup.config.getGlobalPlacement("readableEntryPlacement"),
+				options: $setup.config.placementOptions,
+				"role-options": $setup.config.placementRoleOptions,
+				"update-field": (field, value) => $setup.config.updateGlobalPlacement("readableEntryPlacement", field, value)
+			}, null, 8, [
+				"placement",
+				"options",
+				"role-options",
+				"update-field"
+			]),
+			createVNode($setup["PlacementEditor"], {
+				title: "包裹条目位置",
+				placement: $setup.config.getGlobalPlacement("wrapperPlacement"),
+				options: $setup.config.placementOptions,
+				"role-options": $setup.config.placementRoleOptions,
+				"update-field": (field, value) => $setup.config.updateGlobalPlacement("wrapperPlacement", field, value)
+			}, null, 8, [
+				"placement",
+				"options",
+				"role-options",
+				"update-field"
+			]),
+			createVNode($setup["AcuFormRow"], {
+				label: "全局包裹模板",
+				hint: "用 $1 代表合并后的表格内容。留空沿用默认的 <最新数据与记录> 文案；填成 $1 则去掉外层包裹。同时作用于世界书包裹条目（WrapperStart / WrapperEnd）与表格锁存快照。"
+			}, {
+				default: withCtx(() => [createVNode($setup["AcuTextarea"], {
+					"model-value": $setup.config.getGlobalWrapperTemplate(),
+					rows: 5,
+					"auto-resize": "",
+					placeholder: $setup.config.defaultGlobalWrapperTemplate,
+					"data-acu-global-wrapper-template": "",
+					"onUpdate:modelValue": _cache[0] || (_cache[0] = (value) => $setup.config.updateGlobalWrapperTemplate(value))
+				}, null, 8, ["model-value", "placeholder"])]),
+				_: 1
+			}),
+			createBaseVNode("div", _hoisted_2$4, [
+				createVNode($setup["AcuButton"], {
+					size: "sm",
+					onClick: _cache[1] || (_cache[1] = ($event) => $setup.config.updateGlobalWrapperTemplate($setup.config.defaultGlobalWrapperTemplate))
+				}, {
+					default: withCtx(() => [..._cache[4] || (_cache[4] = [createTextVNode(
+						" 载入默认模板 ",
+						-1
+						/* CACHED */
+					)])]),
+					_: 1
+				}),
+				createVNode($setup["AcuButton"], {
+					size: "sm",
+					onClick: _cache[2] || (_cache[2] = ($event) => $setup.config.updateGlobalWrapperTemplate("$1"))
+				}, {
+					default: withCtx(() => [..._cache[5] || (_cache[5] = [createTextVNode(
+						" 去掉外层包裹 ($1) ",
+						-1
+						/* CACHED */
+					)])]),
+					_: 1
+				}),
+				createVNode($setup["AcuButton"], {
+					size: "sm",
+					onClick: _cache[3] || (_cache[3] = ($event) => $setup.config.updateGlobalWrapperTemplate(""))
+				}, {
+					default: withCtx(() => [..._cache[6] || (_cache[6] = [createTextVNode(
+						" 清空恢复默认 ",
+						-1
+						/* CACHED */
+					)])]),
+					_: 1
+				})
+			])
+		]),
 		_: 1
 	})]);
     }
-    var VisualizerGlobalInjectionPanels = /*#__PURE__*/ _export_sfc(_sfc_main$4, [["render", _sfc_render$4], ["__scopeId", "data-v-41ce1e39"]]);
+    var VisualizerGlobalInjectionPanels = /*#__PURE__*/ _export_sfc(_sfc_main$4, [["render", _sfc_render$4], ["__scopeId", "data-v-25c44b59"]]);
 
     var _sfc_main$3 = /*@__PURE__*/ defineComponent({
         __name: 'VisualizerNavigation',

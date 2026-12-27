@@ -1,3 +1,4 @@
+import { readIsolatedTagData_ACU } from '../../data/repositories/chat-message-data-repo';
 import { SillyTavern_API_ACU } from '../../shared/host-api';
 import {
     normalizeRecentExcludeExpression_ACU,
@@ -5,8 +6,15 @@ import {
 } from '../../shared/recent-exclude-expression';
 import { logDebug_ACU, logWarn_ACU } from '../../shared/utils';
 import { getChatArray_ACU, saveChatMetadataToHost_ACU } from '../chat/chat-service';
+import { isV2TagData_ACU } from '../table/storage-strategy-resolver';
+import { isDeltaTagData_ACU } from '../table/table-delta';
 import { getCurrentVectorMemoryConfig_ACU } from '../vector/vector-memory-config';
-import { currentChatFileIdentifier_ACU, isQuietLikeGeneration_ACU } from './state-manager';
+import {
+    currentChatFileIdentifier_ACU,
+    getCurrentIsolationKey_ACU,
+    isQuietLikeGeneration_ACU,
+    settings_ACU,
+} from './state-manager';
 
 const DYNAMIC_WINDOW_CHAT_FIELD_ACU = 'TavernDB_ACU_DynamicWindowChatId';
 const DYNAMIC_WINDOW_START_INDEX_FIELD_ACU = 'TavernDB_ACU_DynamicWindowPromptStartIndex';
@@ -139,6 +147,173 @@ function findKeepStartIndexForAiFloor_ACU(_chat: any[], aiIndex: number, lowerBo
     return Math.max(lowerBound, aiIndex);
 }
 
+function getSafeIsolationKeyForWindow_ACU(isolationKey?: string): string {
+    if (typeof isolationKey === 'string') return isolationKey;
+    try {
+        if (typeof getCurrentIsolationKey_ACU === 'function') {
+            return String(getCurrentIsolationKey_ACU() || '');
+        }
+    } catch (_) {}
+    return '';
+}
+
+function getSafeAutoUpdateFrequencyForWindow_ACU(): number {
+    try {
+        const raw = Number((settings_ACU as any)?.autoUpdateFrequency);
+        return Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : 2;
+    } catch (_) {
+        return 2;
+    }
+}
+
+/**
+ * 判断某条 AI 楼层是否是“已完成一次填表提交”的填表边界楼层。
+ * 用于在多楼层合填（如每 2 层填一次）时，将动态上下文窗口锚点对齐到最近的填表落点，
+ * 避免窗口外遗漏未填表的孤立楼层，同时也避免窗口内刚出现的新楼层提前泄露进锁存快照。
+ */
+export function isTableFillBoundaryMessage_ACU(msg: any, isolationKey?: string): boolean {
+    if (!msg || typeof msg !== 'object' || msg.is_user === true) return false;
+    const resolvedIso = getSafeIsolationKeyForWindow_ACU(isolationKey);
+    const tagData = readIsolatedTagData_ACU(msg, resolvedIso) as any;
+    if (!tagData || typeof tagData !== 'object') return false;
+
+    if (isV2TagData_ACU(tagData)) {
+        const frame = tagData.storageFrame;
+        const logEntries = Array.isArray(frame?.logEntries) ? frame.logEntries : [];
+        for (const entry of logEntries) {
+            if (!entry || typeof entry !== 'object') continue;
+            if (Array.isArray(entry.filledSheetKeys) && entry.filledSheetKeys.length > 0) return true;
+            if (entry.source === 'auto_fill' || entry.source === 'manual_fill' || entry.source === 'group_fill') return true;
+        }
+        const ckpt = frame?.checkpoint;
+        if (ckpt && ckpt.kind === 'full') {
+            if (Array.isArray(ckpt.event?.filledSheetKeys) && ckpt.event.filledSheetKeys.length > 0) return true;
+            if (ckpt.reason && ckpt.reason !== 'init' && ckpt.reason !== 'schema_change') return true;
+        }
+        const perSheet = frame?.perSheetCheckpoints;
+        if (perSheet && typeof perSheet === 'object') {
+            for (const sc of Object.values(perSheet) as any[]) {
+                if (Array.isArray(sc?.event?.filledSheetKeys) && sc.event.filledSheetKeys.length > 0) return true;
+            }
+        }
+        return false;
+    }
+
+    if (isDeltaTagData_ACU(tagData)) return true;
+    if (Array.isArray(tagData.modifiedKeys) && tagData.modifiedKeys.length > 0) return true;
+    if (Array.isArray(tagData.updateGroupKeys) && tagData.updateGroupKeys.length > 0) return true;
+    return false;
+}
+
+/**
+ * 将候选窗口起点（anchorPromptStartIndex）对齐到已完成的填表边界，处理多楼层合填跨界情况：
+ * - 若紧邻窗口前的最后一条被省略 AI 楼层本身已是填表落点，则无需偏移；
+ * - 否则优先向前回退到上一次填表落点之后的下一条 AI 楼层（多保留 1~(F-1) 轮，确保窗口外零遗漏、窗口内零提前剧透）；
+ * - 仅当向前回退会突破 maxAiRounds 空间上限（如 N=6、M=5）时，兜底向前推进到最近一次填表落点之后。
+ */
+export function alignPromptStartIndexToFillBoundary_ACU(
+    chat: any[],
+    rawKeepStartIndex: number,
+    options: {
+        lowerBound: number;
+        completedEndIndex: number;
+        maxAiRounds: number;
+        keepAiRounds: number;
+        allowEqualMax?: boolean;
+        isolationKey?: string;
+    },
+): { promptStartIndex: number; aligned: boolean; direction: 'none' | 'backward' | 'forward' } {
+    const lowerBound = Math.max(0, Math.floor(options.lowerBound));
+    const clampedRaw = Math.max(lowerBound, Math.floor(rawKeepStartIndex));
+    if (clampedRaw <= 0 || !Array.isArray(chat) || chat.length === 0) {
+        return { promptStartIndex: clampedRaw, aligned: false, direction: 'none' };
+    }
+
+    const endIdx = Math.min(chat.length - 1, Math.floor(options.completedEndIndex));
+    const allAiIndices: number[] = [];
+    for (let i = 0; i <= endIdx; i += 1) {
+        const msg = chat[i];
+        if (!msg || isMessageUserManuallyHidden_ACU(chat, i, msg)) continue;
+        if (isCountableAiMessage_ACU(msg)) {
+            allAiIndices.push(i);
+        }
+    }
+
+    const rawPos = allAiIndices.findIndex((idx) => idx >= clampedRaw);
+    if (rawPos <= 0) {
+        return { promptStartIndex: clampedRaw, aligned: false, direction: 'none' };
+    }
+
+    const resolvedIso = getSafeIsolationKeyForWindow_ACU(options.isolationKey);
+    const prevAiIndex = allAiIndices[rawPos - 1];
+    if (isTableFillBoundaryMessage_ACU(chat[prevAiIndex], resolvedIso)) {
+        return { promptStartIndex: clampedRaw, aligned: false, direction: 'none' };
+    }
+
+    let lastFillPos = -1;
+    for (let p = rawPos - 2; p >= 0; p -= 1) {
+        if (isTableFillBoundaryMessage_ACU(chat[allAiIndices[p]], resolvedIso)) {
+            lastFillPos = p;
+            break;
+        }
+    }
+
+    let nextFillPos = -1;
+    for (let p = rawPos; p < allAiIndices.length; p += 1) {
+        if (isTableFillBoundaryMessage_ACU(chat[allAiIndices[p]], resolvedIso)) {
+            nextFillPos = p;
+            break;
+        }
+    }
+
+    if (lastFillPos < 0 && nextFillPos < 0) {
+        return { promptStartIndex: clampedRaw, aligned: false, direction: 'none' };
+    }
+
+    const maxAllowedActive = options.allowEqualMax
+        ? options.maxAiRounds
+        : Math.max(options.keepAiRounds, options.maxAiRounds - 1);
+    const autoFreqGap = Math.max(1, getSafeAutoUpdateFrequencyForWindow_ACU() - 1);
+
+    // 优先向前回退（多保留跨界的 1~(F-1) 轮），保证不低于 keepAiRounds 且窗口外 0 遗漏、窗口内 0 提前泄露
+    if (lastFillPos >= 0) {
+        const alignedBackPos = lastFillPos + 1;
+        const alignedBackIndex = allAiIndices[alignedBackPos];
+        const clampedBackIndex = Math.max(lowerBound, alignedBackIndex);
+        const activeAfterBack = allAiIndices.filter((idx) => idx >= clampedBackIndex).length;
+        const extraRounds = rawPos - alignedBackPos;
+        const hasCrossBoundaryBatch = nextFillPos >= rawPos;
+        const batchSpan = hasCrossBoundaryBatch ? (nextFillPos - lastFillPos) : 0;
+        const withinBatchPolicy = hasCrossBoundaryBatch
+            ? (batchSpan <= options.maxAiRounds)
+            : (extraRounds <= autoFreqGap);
+
+        if (clampedBackIndex < clampedRaw && withinBatchPolicy && activeAfterBack <= maxAllowedActive) {
+            return {
+                promptStartIndex: clampedBackIndex,
+                aligned: true,
+                direction: 'backward',
+            };
+        }
+    }
+
+    // 兜底：若向前回退无空间（如 N=6、M=5 或此前无填表记录），且前方近期有填表落点，向前对齐到该落点之后
+    if (nextFillPos >= rawPos && nextFillPos < allAiIndices.length - 1) {
+        const alignedForwardPos = nextFillPos + 1;
+        const forwardDrop = alignedForwardPos - rawPos;
+        const activeAfterForward = allAiIndices.length - alignedForwardPos;
+        if (forwardDrop <= autoFreqGap && activeAfterForward >= 1) {
+            return {
+                promptStartIndex: Math.max(lowerBound, allAiIndices[alignedForwardPos]),
+                aligned: true,
+                direction: 'forward',
+            };
+        }
+    }
+
+    return { promptStartIndex: clampedRaw, aligned: false, direction: 'none' };
+}
+
 /**
  * 纯函数：按照「满 N 截回 M」的正常运行锯齿周期，从当前总 AI 轮数反推此时理应活跃的轮数与起点锚点。
  * 不读取既有 promptStartIndex，避免在删楼越界自动重算时产生递归。
@@ -196,9 +371,18 @@ export function computeDynamicContextWindowRecalcAnchor_ACU(
     }
 
     const step = maxAiRounds - keepAiRounds + 1;
-    const targetActiveAiRounds = keepAiRounds + ((totalAiRounds - maxAiRounds - 1) % step);
-    const oldestKeptAiIndex = eligibleAiIndices[totalAiRounds - targetActiveAiRounds];
-    const targetPromptStartIndex = findKeepStartIndexForAiFloor_ACU(safeChat, oldestKeptAiIndex, boundaryStartIndex);
+    const rawTargetActiveAiRounds = keepAiRounds + ((totalAiRounds - maxAiRounds - 1) % step);
+    const oldestKeptAiIndex = eligibleAiIndices[totalAiRounds - rawTargetActiveAiRounds];
+    const rawPromptStartIndex = findKeepStartIndexForAiFloor_ACU(safeChat, oldestKeptAiIndex, boundaryStartIndex);
+    const aligned = alignPromptStartIndexToFillBoundary_ACU(safeChat, rawPromptStartIndex, {
+        lowerBound: boundaryStartIndex,
+        completedEndIndex,
+        maxAiRounds,
+        keepAiRounds,
+        allowEqualMax: true,
+    });
+    const targetPromptStartIndex = aligned.promptStartIndex;
+    const targetActiveAiRounds = eligibleAiIndices.filter((idx) => idx >= targetPromptStartIndex).length;
 
     return {
         totalAiRounds,
@@ -448,7 +632,15 @@ export function computeDynamicContextWindowShrinkPlan_ACU(
     }
 
     const oldestKeptAiIndex = stats.activeAiIndices[stats.activeAiIndices.length - keepAiRounds];
-    const keepStartIndex = findKeepStartIndexForAiFloor_ACU(safeChat, oldestKeptAiIndex, stats.promptStartIndex);
+    const rawKeepStartIndex = findKeepStartIndexForAiFloor_ACU(safeChat, oldestKeptAiIndex, stats.promptStartIndex);
+    const aligned = alignPromptStartIndexToFillBoundary_ACU(safeChat, rawKeepStartIndex, {
+        lowerBound: stats.promptStartIndex,
+        completedEndIndex: stats.completedEndIndex,
+        maxAiRounds,
+        keepAiRounds,
+        allowEqualMax: false,
+    });
+    const keepStartIndex = aligned.promptStartIndex;
 
     const newlyExcludedCount = Math.max(0, keepStartIndex - stats.promptStartIndex);
     const reason: DynamicContextWindowShrinkPlan_ACU['reason'] = manualTriggered

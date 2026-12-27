@@ -15,6 +15,7 @@ export const mateConfig = {
       position: "before_char",
       depth: 2,
       order: 99980
-    }
+    },
+    wrapperTemplate: ""
   }
 };

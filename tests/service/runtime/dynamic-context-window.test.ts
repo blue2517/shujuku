@@ -543,4 +543,106 @@ describe('recent-exclude-expression & prompt-only dynamic-context-window', () =>
       activeAiRoundsAfter: 12,
     });
   });
+
+  it('多楼层合填跨边界时自动对齐窗口起点到最近的填表落点（优先向前回退多保留 1 轮，且幂等不循环）', async () => {
+    const attachV2FillFrame = (msg: any, aiFloor: number, isInit = false) => {
+      msg.TavernDB_ACU_IsolatedData = {
+        '': {
+          _acu_storage_version: 2,
+          storageFrame: {
+            version: 2,
+            ...(isInit
+              ? {
+                  checkpoint: {
+                    kind: 'full',
+                    createdAt: 1,
+                    reason: 'init',
+                    data: { mate: { type: 'chatSheets', version: 2 } },
+                  },
+                }
+              : {}),
+            logEntries: isInit
+              ? []
+              : [
+                  {
+                    seq: aiFloor,
+                    createdAt: aiFloor * 1000,
+                    aiFloor,
+                    source: 'auto_fill',
+                    filledSheetKeys: ['sheet_chronicle', 'sheet_chars'],
+                    changedSheetKeys: ['sheet_chronicle'],
+                    operations: [],
+                  },
+                ],
+          },
+        },
+      };
+    };
+
+    // 开场白(AI1=chat[0])为 init，后续每 2 层合填落在奇数 AI 楼层：AI 3, 5, 7, ..., 27
+    mocks.chat = buildRoundsChat(26, { withOpening: true, trailingUser: false });
+    attachV2FillFrame(mocks.chat[0], 1, true);
+    for (let aiFloor = 3; aiFloor <= 27; aiFloor += 2) {
+      attachV2FillFrame(mocks.chat[(aiFloor - 1) * 2], aiFloor, false);
+    }
+
+    // 总计 27 轮 AI（chat[0], chat[2], ..., chat[52]），N=15, M=5：
+    // 理论重算保留 5 轮 -> AI 23..27 (rawStart=chat[44])；
+    // 但紧邻窗口前的 AI 22 (chat[42]) 未填表（与 AI 23 合填并存在 chat[44]），
+    // 因此自动向前回退 1 轮对齐到 AI 22 (chat[42])，保留 6 轮（AI 22..27），窗口外最后一层 AI 21 (chat[40]) 恰好为填表落点！
+    const recalc = computeDynamicContextWindowRecalcAnchor_ACU(mocks.chat, {
+      maxAiRounds: 15,
+      keepAiRounds: 5,
+    });
+    expect(recalc.totalAiRounds).toBe(27);
+    expect(recalc.targetPromptStartIndex).toBe(42); // AI 22
+    expect(recalc.targetActiveAiRounds).toBe(6);
+
+    // 收缩同样对齐到 chat[42]，且当锚点已在 chat[42] 时（活跃 6 轮 > M=5），空闲/手动收缩不会再次劈开合填批次（幂等）
+    await setDynamicContextWindowPromptStartIndex_ACU(22); // AI 12 (上一轮收缩位置，活跃 16 轮 > 15)
+    const shrinkPlan = computeDynamicContextWindowShrinkPlan_ACU(mocks.chat, {
+      maxAiRounds: 15,
+      keepAiRounds: 5,
+      idleShrinkMinutes: 120,
+      lastTouchAt: 0,
+    });
+    expect(shrinkPlan.shouldShrink).toBe(true);
+    expect(shrinkPlan.keepStartIndex).toBe(42); // AI 22
+
+    await setDynamicContextWindowPromptStartIndex_ACU(42);
+    const idempotentIdlePlan = computeDynamicContextWindowShrinkPlan_ACU(mocks.chat, {
+      maxAiRounds: 15,
+      keepAiRounds: 5,
+      idleShrinkMinutes: 120,
+      lastTouchAt: 1_000,
+      now: 1_000 + 200 * 60_000,
+    });
+    expect(idempotentIdlePlan.shouldShrink).toBe(false);
+    expect(idempotentIdlePlan.keepStartIndex).toBe(42);
+
+    // 极端配置 N=6, M=5（向前回退 1 轮会达到 maxAiRounds=6，没有增长余量）：
+    // 兜底向前对齐到 AI 24 (chat[46])，使窗口外最后一层落在 AI 23 (chat[44]，已完成填表)，保留 4 轮
+    await setDynamicContextWindowPromptStartIndex_ACU(38); // AI 20..27 (8 轮 > 6)
+    const tightShrinkPlan = computeDynamicContextWindowShrinkPlan_ACU(mocks.chat, {
+      maxAiRounds: 6,
+      keepAiRounds: 5,
+      idleShrinkMinutes: 0,
+      lastTouchAt: 0,
+    });
+    expect(tightShrinkPlan.shouldShrink).toBe(true);
+    expect(tightShrinkPlan.keepStartIndex).toBe(46); // AI 24
+
+    // 保护机制：若用户很久以前停用自动填表（最后填表在 AI 11，之后 16 轮全无填表），不会把窗口拖回 AI 12
+    const staleChat = buildRoundsChat(26, { withOpening: true, trailingUser: false });
+    attachV2FillFrame(staleChat[0], 1, true);
+    for (let aiFloor = 3; aiFloor <= 11; aiFloor += 2) {
+      attachV2FillFrame(staleChat[(aiFloor - 1) * 2], aiFloor, false);
+    }
+    const staleRecalc = computeDynamicContextWindowRecalcAnchor_ACU(staleChat, {
+      maxAiRounds: 15,
+      keepAiRounds: 5,
+    });
+    expect(staleRecalc.targetPromptStartIndex).toBe(44); // 保持原 M=5，不回拖 11 轮
+    expect(staleRecalc.targetActiveAiRounds).toBe(5);
+  });
 });

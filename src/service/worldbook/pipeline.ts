@@ -17,7 +17,7 @@ import { getWorldbookBodyColumns_ACU } from '../../shared/worldbook-columns';
 import { getSheetColumnProjection_ACU } from '../../shared/ddl-utils';
 import { persistNullRowCleanupShards_ACU, type NullRowCleanupPersistStatus_ACU } from '../table/storage-frame-v2-persist';
 import { isAtDepthLorebookPosition_ACU } from '../../shared/lorebook-position-utils';
-import { allocConsecutiveOrderBlock_ACU, applyPlacementToEntry_ACU, buildDefaultGlobalInjectionConfig_ACU, buildUsedOrderSet_ACU, ensureExportConfigDefaults_ACU, ensureGlobalInjectionConfigDefaults_ACU, getEntryOrderNumber_ACU, getFixedPlacementDefaultsForTable_ACU, getInjectionTargetLorebook_ACU, getIsolationPrefix_ACU, isEntryPlacementMatched_ACU, normalizeLorebookPosition_ACU, normalizePlacementConfig_ACU, updateCustomTableExports_ACU, updateImportantPersonsRelatedEntries_ACU, updateOutlineTableEntry_ACU, updateSummaryTableEntries_ACU } from './injection-engine';
+import { allocConsecutiveOrderBlock_ACU, applyPlacementToEntry_ACU, buildDefaultGlobalInjectionConfig_ACU, buildUsedOrderSet_ACU, ensureExportConfigDefaults_ACU, ensureGlobalInjectionConfigDefaults_ACU, getEntryOrderNumber_ACU, getFixedPlacementDefaultsForTable_ACU, getInjectionTargetLorebook_ACU, getIsolationPrefix_ACU, isEntryPlacementMatched_ACU, normalizeLorebookPosition_ACU, normalizePlacementConfig_ACU, resolveGlobalWrapperParts_ACU, updateCustomTableExports_ACU, updateImportantPersonsRelatedEntries_ACU, updateOutlineTableEntry_ACU, updateSummaryTableEntries_ACU } from './injection-engine';
 import { substituteWorldbookMacros_ACU, substituteWorldbookMacrosAsync_ACU } from './macro-resolver';
 export { substituteWorldbookMacros_ACU, substituteWorldbookMacrosAsync_ACU } from './macro-resolver';
 // pipeline.ts
@@ -176,6 +176,7 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
             const globalDefaults = buildDefaultGlobalInjectionConfig_ACU();
             const globalFixedEntryPlacement = normalizePlacementConfig_ACU(globalCfgFromData?.readableEntryPlacement, globalDefaults.readableEntryPlacement);
             const globalFixedIndexPlacement = normalizePlacementConfig_ACU(globalCfgFromData?.wrapperPlacement, globalDefaults.wrapperPlacement);
+            const { start: wrapperStartContent, end: wrapperEndContent } = resolveGlobalWrapperParts_ACU(globalCfgFromData?.wrapperTemplate);
             const summaryCfg = ensureExportConfigDefaults_ACU(summaryTable?.exportConfig, summaryTable?.name || '总结表');
             const summaryFixedEntryPlacement = normalizePlacementConfig_ACU(
                 summaryCfg.fixedEntryPlacement,
@@ -268,10 +269,14 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
                 logDebug_ACU('Global readable lorebook entry not found. Created a new one.');
             }
 
-            // [新增] 创建 WrapperStart 条目
+            // [新增] 创建/更新/清理 WrapperStart 条目
             const wrapperStartEntry = entries.find(e => e.comment === WRAPPER_START_COMMENT);
-            const wrapperStartContent = '<最新数据与记录>\n以下是在这个时间点，当前场景下剧情相关的最新数据与记录，你在进行剧情分析时必须以此最新的数据为准，以下数据与记录的优先级高于其他任何背景设定：\n\n';
-            if (!wrapperStartEntry) {
+            if (!wrapperStartContent) {
+                if (wrapperStartEntry) {
+                    await gwDeleteLorebookEntries_ACU(primaryLorebookName, [wrapperStartEntry.uid]);
+                    logDebug_ACU('Deleted wrapper start entry because global wrapperTemplate has no prefix.');
+                }
+            } else if (!wrapperStartEntry) {
                 await gwCreateLorebookEntries_ACU(primaryLorebookName, [applyPlacementToEntry_ACU({
                     comment: WRAPPER_START_COMMENT,
                     content: wrapperStartContent,
@@ -427,11 +432,15 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
                 }
             } // end of hasSummaryData
 
-            // [新增] 创建 WrapperEnd 条目
+            // [新增] 创建/更新/清理 WrapperEnd 条目
             // [修复2026-03-29] 使用 globalWrapperBlockBase + 2 作为 wrapperEndOrder（已在上方通过 allocConsecutiveOrderBlock_ACU 分配）
             const wrapperEndEntry = entries.find(e => e.comment === WRAPPER_END_COMMENT);
-            const wrapperEndContent = '</最新数据与记录>';
-            if (!wrapperEndEntry) {
+            if (!wrapperEndContent) {
+                if (wrapperEndEntry) {
+                    await gwDeleteLorebookEntries_ACU(primaryLorebookName, [wrapperEndEntry.uid]);
+                    logDebug_ACU('Deleted wrapper end entry because global wrapperTemplate has no suffix.');
+                }
+            } else if (!wrapperEndEntry) {
                 await gwCreateLorebookEntries_ACU(primaryLorebookName, [applyPlacementToEntry_ACU({
                     comment: WRAPPER_END_COMMENT,
                     content: wrapperEndContent,

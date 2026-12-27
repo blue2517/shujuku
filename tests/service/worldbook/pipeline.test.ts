@@ -5,6 +5,7 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { normalizeLorebookPosition_ACU as realNormalizeLorebookPosition_ACU } from '../../../src/shared/lorebook-position-utils';
+import { resolveGlobalWrapperParts_ACU as realResolveGlobalWrapperParts_ACU } from '../../../src/service/worldbook/injection-engine-config';
 
 // ═══ hoisted mocks ═══
 const {
@@ -110,6 +111,7 @@ const {
     mockBuildDefaultGlobalInjectionConfig: vi.fn(() => ({
       readableEntryPlacement: { position: 'before_character_definition', depth: 2, order: 99981 },
       wrapperPlacement: { position: 'before_character_definition', depth: 2, order: 99980 },
+      wrapperTemplate: '',
     })),
     mockBuildUsedOrderSet: vi.fn(() => new Set<number>()),
     mockEnsureExportConfigDefaults: vi.fn((cfg: any) => ({
@@ -123,6 +125,7 @@ const {
     mockEnsureGlobalInjectionConfigDefaults: vi.fn((cfg: any) => ({
       readableEntryPlacement: { position: 'before_character_definition', depth: 2, order: 99981 },
       wrapperPlacement: { position: 'before_character_definition', depth: 2, order: 99980 },
+      wrapperTemplate: '',
       ...cfg,
     })),
     mockGetEntryOrderNumber: vi.fn((entry: any) => entry?.order ?? null),
@@ -236,6 +239,7 @@ vi.mock('../../../src/service/worldbook/injection-engine', () => ({
   isEntryPlacementMatched_ACU: mockIsEntryPlacementMatched,
   normalizeLorebookPosition_ACU: mockNormalizeLorebookPosition,
   normalizePlacementConfig_ACU: mockNormalizePlacementConfig,
+  resolveGlobalWrapperParts_ACU: realResolveGlobalWrapperParts_ACU,
   updateCustomTableExports_ACU: mockUpdateCustomTableExports,
   updateImportantPersonsRelatedEntries_ACU: mockUpdateImportantPersonsRelatedEntries,
   updateOutlineTableEntry_ACU: mockUpdateOutlineTableEntry,
@@ -1922,6 +1926,59 @@ describe('updateReadableLorebookEntry_ACU', () => {
     expect(wrapperEnd).toEqual(expect.objectContaining({
       position: 'before_character_definition',
     }));
+  });
+
+  it('自定义 globalInjectionConfig.wrapperTemplate 会写入自定义 WrapperStart/WrapperEnd，填 $1 则删除旧包裹条目', async () => {
+    const mergedData = {
+      mate: {
+        type: 'chatSheets',
+        version: 1,
+        globalInjectionConfig: {
+          readableEntryPlacement: { position: 'before_character_definition', depth: 2, order: 99981 },
+          wrapperPlacement: { position: 'before_character_definition', depth: 2, order: 99980 },
+          wrapperTemplate: '<自定义数据>\n请以以下状态为准：\n\n$1\n\n</自定义数据>',
+        },
+      },
+      sheet_0: { name: '公开表', content: [['row_id', '名称'], ['1', '可见数据']] },
+    };
+    mockMergeAllIndependentTables.mockResolvedValue(mergedData);
+    mockFormatJsonToReadable.mockReturnValue({
+      readableText: '公开表数据',
+      importantPersonsTable: null,
+      summaryTable: null,
+      outlineTable: null,
+    });
+
+    await updateReadableLorebookEntry_ACU(true, false);
+
+    const createdPayloads = mockGwCreateLorebookEntries.mock.calls.flatMap(call => call[1]);
+    const wrapperStart = createdPayloads.find((e: any) => e.comment === 'TavernDB-ACU-WrapperStart');
+    const wrapperEnd = createdPayloads.find((e: any) => e.comment === 'TavernDB-ACU-WrapperEnd');
+    expect(wrapperStart?.content).toBe('<自定义数据>\n请以以下状态为准：\n\n');
+    expect(wrapperEnd?.content).toBe('</自定义数据>');
+
+    // 切换为 "$1"（去掉外层包裹）后应清理已存在的 WrapperStart 与 WrapperEnd
+    vi.clearAllMocks();
+    mergedData.mate.globalInjectionConfig.wrapperTemplate = '$1';
+    mockMergeAllIndependentTables.mockResolvedValue(mergedData);
+    mockFormatJsonToReadable.mockReturnValue({
+      readableText: '公开表数据',
+      importantPersonsTable: null,
+      summaryTable: null,
+      outlineTable: null,
+    });
+    mockGwGetLorebookEntries.mockResolvedValue([
+      { uid: 10, comment: 'TavernDB-ACU-ReadableDataTable', content: '公开表数据', enabled: true, type: 'constant', prevent_recursion: true, order: 101 },
+      { uid: 11, comment: 'TavernDB-ACU-WrapperStart', content: '<自定义数据>\n', enabled: true, type: 'constant', prevent_recursion: true, order: 100 },
+      { uid: 12, comment: 'TavernDB-ACU-WrapperEnd', content: '</自定义数据>', enabled: true, type: 'constant', prevent_recursion: true, order: 102 },
+    ]);
+
+    await updateReadableLorebookEntry_ACU(true, false);
+
+    const deletedUids = mockGwDeleteLorebookEntries.mock.calls.flatMap(call => call[1]);
+    expect(deletedUids).toEqual(expect.arrayContaining([11, 12]));
+    const recreated = mockGwCreateLorebookEntries.mock.calls.flatMap(call => call[1]);
+    expect(recreated.some((e: any) => e.comment === 'TavernDB-ACU-WrapperStart' || e.comment === 'TavernDB-ACU-WrapperEnd')).toBe(false);
   });
 });
 

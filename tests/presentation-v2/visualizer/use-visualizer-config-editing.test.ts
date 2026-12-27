@@ -341,4 +341,22 @@ describe('useVisualizerConfigEditing', () => {
     expect(store.tempData?.mate.globalInjectionConfig.readableEntryPlacement.position).toBe('at_depth_as_assistant');
     expect(store.tempData?.mate.globalInjectionConfig.wrapperPlacement.position).toBe('after_example_messages');
   });
+
+  it('支持读写全局包裹模板 wrapperTemplate 并标记 dirty', async () => {
+    const store = await loadSheet();
+    const { useVisualizerConfigEditing } = await import('../../../src/presentation-v2/composables/visualizer/useVisualizerConfigEditing');
+    const config = useVisualizerConfigEditing();
+
+    expect(config.getGlobalWrapperTemplate()).toBe('');
+    expect(config.defaultGlobalWrapperTemplate).toContain('<最新数据与记录>');
+    expect(config.defaultGlobalWrapperTemplate).toContain('$1');
+
+    config.updateGlobalWrapperTemplate('<状态>\n$1\n</状态>');
+    expect(config.getGlobalWrapperTemplate()).toBe('<状态>\n$1\n</状态>');
+    expect(store.tempData?.mate.globalInjectionConfig.wrapperTemplate).toBe('<状态>\n$1\n</状态>');
+    expect(store.dirty).toBe(true);
+
+    config.updateGlobalWrapperTemplate('$1');
+    expect(config.getGlobalWrapperTemplate()).toBe('$1');
+  });
 });

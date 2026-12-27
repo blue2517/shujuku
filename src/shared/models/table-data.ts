@@ -105,6 +105,7 @@ export interface Sheet_ACU {
 export interface GlobalInjectionConfig_ACU {
   readableEntryPlacement: PlacementConfig_ACU;
   wrapperPlacement: PlacementConfig_ACU;
+  wrapperTemplate?: string;
 }
 
 /** mate 元信息块 */

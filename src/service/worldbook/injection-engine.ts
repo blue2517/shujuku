@@ -15,6 +15,9 @@
 export {
     DEFAULT_ENTRY_PLACEMENT_ACU,
     DEFAULT_EXTRA_INDEX_PLACEMENT_ACU,
+    DEFAULT_GLOBAL_WRAPPER_START_ACU,
+    DEFAULT_GLOBAL_WRAPPER_END_ACU,
+    DEFAULT_GLOBAL_WRAPPER_TEMPLATE_ACU,
     KEYWORD_SCAN_SCOPE_OPTIONS_ACU,
     composeLorebookPosition_ACU,
     isAtDepthLorebookPosition_ACU,
@@ -28,6 +31,8 @@ export {
     isOutlineTableName_ACU,
     isImportantPersonsTableName_ACU,
     getFixedPlacementDefaultsForTable_ACU,
+    resolveGlobalWrapperParts_ACU,
+    applyGlobalWrapperTemplate_ACU,
     buildDefaultExportConfig_ACU,
     buildDefaultGlobalInjectionConfig_ACU,
     ensureGlobalInjectionConfigDefaults_ACU,
