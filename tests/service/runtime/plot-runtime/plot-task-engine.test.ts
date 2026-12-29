@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import * as activeWindowChronicleExclude from '../../../../src/service/runtime/active-window-chronicle-exclude';
 
 const {
   mockSettings,
@@ -2566,6 +2567,90 @@ describe('runPlotTasksRuntime_ACU', () => {
     expect(mockLogDebug).toHaveBeenCalledWith(
       expect.stringContaining('zhaohui(20) + 固定排除(4) = 24'),
     );
+  });
+
+  it('跟随活跃窗口自动排除开启时，本地直出精确剔除窗口内编码（如 AM0007、AM0008），且普通 AI 任务返回的 <recall> 也会过滤掉窗口内编码', async () => {
+    const spy = vi.spyOn(activeWindowChronicleExclude, 'resolveActiveWindowExcludedChronicleCodes_ACU').mockResolvedValue({
+      active: true,
+      windowStartIndex: 24,
+      activeAiRounds: 4,
+      totalCodeCount: 8,
+      preWindowCodeCount: 6,
+      excludedCodes: ['AM0007', 'AM0008'],
+      source: 'v2_pre_window',
+    });
+
+    try {
+      mockGetCurrentVectorMemoryConfig.mockReturnValue({
+        summaryIndexPlotInjectColumns: [],
+        recentFixedExcludeCount: 1,
+        recentFixedExcludeExpression: 'X/2-1',
+        recentExcludeFollowActiveWindow: true,
+      });
+      const allCodes = ['AM0001', 'AM0002', 'AM0003', 'AM0004', 'AM0005', 'AM0006', 'AM0007', 'AM0008'];
+      mockExtractAllAmCodesFromSummaryTable.mockReturnValue({
+        totalCount: 8,
+        codes: allCodes,
+        foundTable: true,
+      });
+      mockBuildDirectRecallTaskResponse.mockImplementation((codes: string[]) => `<recall>\n${codes.join(', ')}\n</recall>`);
+      mockExtractPlotTagsFromResponse.mockImplementation((raw: string) => ({
+        tagNames: ['recall'],
+        extractedTags: { recall: raw.replace(/<\/?recall>/g, '').trim() },
+        injectedFragments: [raw],
+        injectOnlyTags: {},
+        injectOnlyFragments: [],
+        injectOnlyTagNames: [],
+      }));
+
+      // 1. 本地直出路径：严格排除 AM0007、AM0008，仅输出 AM0001..AM0006
+      const directResult = await runPlotTasksRuntime_ACU({
+        directRecallWhenBelowThreshold: true,
+        recallCount: 20,
+        tasks: [
+          {
+            id: 'recall-task',
+            name: '记忆召回任务',
+            stage: 1,
+            order: 1,
+            maxRetries: 1,
+            extractTags: 'recall',
+            promptGroup: [{ role: 'user', content: '请召回记忆' }],
+          },
+        ],
+      }, '当前输入');
+
+      expect(mockCallApiWithPlotPreset).not.toHaveBeenCalled();
+      expect(mockBuildDirectRecallTaskResponse).toHaveBeenCalledWith(
+        ['AM0001', 'AM0002', 'AM0003', 'AM0004', 'AM0005', 'AM0006'],
+        expect.objectContaining({ id: 'recall-task' }),
+        { totalCount: 8, excludedCount: 2 },
+      );
+      expect(directResult.successfulResults[0].extractedTags.recall).toBe('AM0001, AM0002, AM0003, AM0004, AM0005, AM0006');
+
+      // 2. 普通 AI 任务路径：即便 AI 回复里带了窗口内编码 AM0007，也会在提取阶段被剥离
+      mockCallApiWithPlotPreset.mockResolvedValueOnce('<recall>\nAM0002, AM0007, AM0008\n</recall>');
+      const aiResult = await runPlotTasksRuntime_ACU({
+        directRecallWhenBelowThreshold: false,
+        recallCount: 20,
+        tasks: [
+          {
+            id: 'recall-task-ai',
+            name: 'AI 召回任务',
+            stage: 1,
+            order: 1,
+            maxRetries: 1,
+            extractTags: 'recall',
+            promptGroup: [{ role: 'user', content: '请召回记忆' }],
+          },
+        ],
+      }, '当前输入');
+
+      expect(aiResult.successfulResults[0].extractedTags.recall).toBe('AM0002');
+      expect(aiResult.successfulResults[0].injectedFragments[0]).toBe('<recall>AM0002</recall>');
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('当 directRecallWhenBelowThreshold 开启且纪要条数超过 recallCount + recentFixedExcludeCount 时停止本地直出并发起 AI 请求', async () => {

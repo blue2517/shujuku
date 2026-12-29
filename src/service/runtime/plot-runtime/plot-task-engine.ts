@@ -24,6 +24,10 @@ import { globalMeta_ACU } from '../../../data/repositories/profile-repo';
 import { getCurrentVectorMemoryConfig_ACU } from '../../vector/vector-memory-config';
 import { getLatestSummaryVectorRecallSnapshot_ACU } from '../../vector/summary-vector-recall-cache';
 import { resolveEffectiveRecentExcludeCount_ACU } from '../dynamic-context-window';
+import {
+  filterExcludedCodesFromRecallTagContent_ACU,
+  resolveActiveWindowExcludedChronicleCodes_ACU,
+} from '../active-window-chronicle-exclude';
 import { getNormalizedPlotMessageRole_ACU, tryRenderPlotTemplateWithEjs_ACU, renderPlotTaskContentWithIsolatedVariables_ACU, extractPlotTagsFromResponse_ACU, getPlotPlaceholderTagNames_ACU, buildPlotTagMapFromText_ACU, replacePlotTagPlaceholders_ACU, buildTaskWorldbookTriggerText_ACU, sortPlotTaskResults_ACU, aggregatePlotTaskTags_ACU, buildPlotSaveContentFromTaskResults_ACU, buildFinalPlotInjectionMessage_ACU } from './plot-tag-utils';
 import { flushPlotPendingSave_ACU, getPlotFromHistory_ACU, savePlotToLatestMessage_ACU } from './plot-history-preset';
 import { abortableDelay } from '../../../shared/abortable-delay';
@@ -209,6 +213,8 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
 
     let outlineTableContent = '';
     let effectiveRecentExcludeCount = 0;
+    let activeWindowExcludedCodes: string[] = [];
+    let recentExcludeFollowActiveWindowActive = false;
     try {
       if (!currentJsonTableData_ACU || typeof currentJsonTableData_ACU !== 'object') {
         try {
@@ -229,33 +235,55 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
         || settings_ACU?.summaryVectorIndexModeDefault === true;
       const rawRecallSnapshot = getLatestSummaryVectorRecallSnapshot_ACU(currentChatFileIdentifier_ACU || undefined, isolationKey);
       const recallSnapshot = isCrossfireModeEnabled ? rawRecallSnapshot : null;
-      const resolvedRecentExclude = resolveEffectiveRecentExcludeCount_ACU(vectorConfig);
-      const rawRecentExcludeCount = resolvedRecentExclude.count;
-      if (resolvedRecentExclude.mode === 'dynamic') {
+
+      const activeWindowExclude = await resolveActiveWindowExcludedChronicleCodes_ACU({
+        configInput: vectorConfig,
+        allTablesJson: currentJsonTableData_ACU,
+        isolationKey,
+      });
+
+      let plotExcludeRecentCount = 0;
+      let plotExcludeRecentCodes: string[] = [];
+
+      if (activeWindowExclude.active) {
+        recentExcludeFollowActiveWindowActive = true;
+        activeWindowExcludedCodes = activeWindowExclude.excludedCodes;
+        effectiveRecentExcludeCount = activeWindowExcludedCodes.length;
+        plotExcludeRecentCount = activeWindowExcludedCodes.length;
+        plotExcludeRecentCodes = activeWindowExcludedCodes;
         logDebug_ACU(
-          `[剧情推进] 动态固定排除表达式 ${resolvedRecentExclude.expression}：活跃 AI 轮次=${resolvedRecentExclude.activeAiRounds}，本轮排除最新 ${rawRecentExcludeCount} 条。`,
+          `[剧情推进] 跟随活跃窗口排除（锚点第 ${activeWindowExclude.windowStartIndex} 层，活跃 ${activeWindowExclude.activeAiRounds} 轮 AI）：排除窗口内 ${activeWindowExcludedCodes.length} 条纪要（${activeWindowExcludedCodes.join(', ') || '无'}）。`,
         );
+      } else {
+        const resolvedRecentExclude = resolveEffectiveRecentExcludeCount_ACU(vectorConfig);
+        const rawRecentExcludeCount = resolvedRecentExclude.count;
+        if (resolvedRecentExclude.mode === 'dynamic') {
+          logDebug_ACU(
+            `[剧情推进] 动态固定排除表达式 ${resolvedRecentExclude.expression}：活跃 AI 轮次=${resolvedRecentExclude.activeAiRounds}，本轮排除最新 ${rawRecentExcludeCount} 条。`,
+          );
+        }
+        // 固定排除永远生效，与交火模式是否开启无关；仅当交火模式开启且已触发向量召回（存在 recallSnapshot）时，
+        // 初筛结果已排除最新 N 条，避免对召回结果二次排除。
+        effectiveRecentExcludeCount = rawRecentExcludeCount;
+        plotExcludeRecentCount = (!recallSnapshot && effectiveRecentExcludeCount > 0)
+          ? effectiveRecentExcludeCount
+          : 0;
+        plotExcludeRecentCodes = (plotExcludeRecentCount > 0 && currentJsonTableData_ACU && typeof currentJsonTableData_ACU === 'object')
+          ? (() => {
+              const summaryInfo = extractAllAmCodesFromSummaryTable_ACU(currentJsonTableData_ACU);
+              return summaryInfo.codes.length > 0
+                ? summaryInfo.codes.slice(-plotExcludeRecentCount)
+                : [];
+            })()
+          : [];
       }
-      // 固定排除永远生效，与交火模式是否开启无关；仅当交火模式开启且已触发向量召回（存在 recallSnapshot）时，
-      // 初筛结果已排除最新 N 条，避免对召回结果二次排除。
-      effectiveRecentExcludeCount = rawRecentExcludeCount;
-      const plotExcludeRecentCount = (!recallSnapshot && effectiveRecentExcludeCount > 0)
-        ? effectiveRecentExcludeCount
-        : 0;
-      const plotExcludeRecentCodes = (plotExcludeRecentCount > 0 && currentJsonTableData_ACU && typeof currentJsonTableData_ACU === 'object')
-        ? (() => {
-            const summaryInfo = extractAllAmCodesFromSummaryTable_ACU(currentJsonTableData_ACU);
-            return summaryInfo.codes.length > 0
-              ? summaryInfo.codes.slice(-plotExcludeRecentCount)
-              : [];
-          })()
-        : [];
 
       if (customPlotColumns.length > 0 && currentJsonTableData_ACU && typeof currentJsonTableData_ACU === 'object') {
         const projected = formatSummaryRowsForPlotByColumns_ACU(currentJsonTableData_ACU, {
           columns: customPlotColumns,
           filterIndexCodes: recallSnapshot ? recallSnapshot.indexCodes : null,
-          excludeRecentCount: plotExcludeRecentCount,
+          excludeRecentCount: recentExcludeFollowActiveWindowActive ? 0 : plotExcludeRecentCount,
+          excludeIndexCodes: recentExcludeFollowActiveWindowActive ? activeWindowExcludedCodes : undefined,
         });
         if (projected.success) {
           outlineTableContent = projected.content;
@@ -263,7 +291,11 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
             `[剧情推进] $5 使用自定义投影列(${customPlotColumns.join('、')})，行数=${projected.rowCount}`
             + (recallSnapshot
               ? `（经交火初筛 ${recallSnapshot.indexCodes.length} 个编码）`
-              : (plotExcludeRecentCount > 0 ? `（未触发向量召回，已固定排除最新 ${plotExcludeRecentCount} 条）` : '')),
+              : (plotExcludeRecentCount > 0
+                ? (recentExcludeFollowActiveWindowActive
+                  ? `（已跟随活跃窗口排除 ${plotExcludeRecentCount} 条）`
+                  : `（未触发向量召回，已固定排除最新 ${plotExcludeRecentCount} 条）`)
+                : '')),
           );
         }
       }
@@ -271,32 +303,44 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
       if (!outlineTableContent) {
         const summaryIndexWorldbookContent = await getSummaryIndexContentForPlot_ACU(plotSettings);
         if (typeof summaryIndexWorldbookContent === 'string' && summaryIndexWorldbookContent.trim()) {
-          outlineTableContent = plotExcludeRecentCount > 0
+          outlineTableContent = (plotExcludeRecentCount > 0 || plotExcludeRecentCodes.length > 0)
             ? excludeRecentRowsFromSummaryIndexContent_ACU(summaryIndexWorldbookContent, {
-                excludeRecentCount: plotExcludeRecentCount,
+                excludeRecentCount: recentExcludeFollowActiveWindowActive ? 0 : plotExcludeRecentCount,
                 excludeIndexCodes: plotExcludeRecentCodes,
               })
             : summaryIndexWorldbookContent;
           logDebug_ACU(
             '[剧情推进] $5 使用世界书纪要索引条目内容'
-            + (plotExcludeRecentCount > 0 ? `（未触发向量召回，已固定排除最新 ${plotExcludeRecentCount} 条）` : ''),
+            + (plotExcludeRecentCount > 0
+              ? (recentExcludeFollowActiveWindowActive
+                ? `（已跟随活跃窗口排除 ${plotExcludeRecentCount} 条）`
+                : `（未触发向量召回，已固定排除最新 ${plotExcludeRecentCount} 条）`)
+              : ''),
           );
         } else if (currentJsonTableData_ACU && typeof currentJsonTableData_ACU === 'object') {
           const rawTableExcludeCount = effectiveRecentExcludeCount;
-          const summaryIndexResult = rawTableExcludeCount > 0
-            ? formatSummaryIndexForPlot_ACU(currentJsonTableData_ACU, { excludeRecentCount: rawTableExcludeCount })
-            : formatSummaryIndexForPlot_ACU(currentJsonTableData_ACU);
+          const summaryIndexResult = recentExcludeFollowActiveWindowActive
+            ? formatSummaryIndexForPlot_ACU(currentJsonTableData_ACU, { excludeIndexCodes: activeWindowExcludedCodes })
+            : (rawTableExcludeCount > 0
+              ? formatSummaryIndexForPlot_ACU(currentJsonTableData_ACU, { excludeRecentCount: rawTableExcludeCount })
+              : formatSummaryIndexForPlot_ACU(currentJsonTableData_ACU));
           if (summaryIndexResult.success) {
             outlineTableContent = summaryIndexResult.content;
             logDebug_ACU(
               '[剧情推进] $5 未找到世界书纪要索引条目，使用纪要表的概要和编码索引列'
-              + (rawTableExcludeCount > 0 ? `（已固定排除最新 ${rawTableExcludeCount} 条）` : ''),
+              + (rawTableExcludeCount > 0
+                ? (recentExcludeFollowActiveWindowActive
+                  ? `（已跟随活跃窗口排除 ${rawTableExcludeCount} 条）`
+                  : `（已固定排除最新 ${rawTableExcludeCount} 条）`)
+                : ''),
             );
           } else {
             logDebug_ACU('[剧情推进] $5 纪要表读取失败，回退使用总体大纲表。原因:', summaryIndexResult.content);
-            outlineTableContent = rawTableExcludeCount > 0
-              ? formatOutlineTableForPlot_ACU(currentJsonTableData_ACU, { excludeRecentCount: rawTableExcludeCount })
-              : formatOutlineTableForPlot_ACU(currentJsonTableData_ACU);
+            outlineTableContent = recentExcludeFollowActiveWindowActive
+              ? formatOutlineTableForPlot_ACU(currentJsonTableData_ACU, { excludeIndexCodes: activeWindowExcludedCodes })
+              : (rawTableExcludeCount > 0
+                ? formatOutlineTableForPlot_ACU(currentJsonTableData_ACU, { excludeRecentCount: rawTableExcludeCount })
+                : formatOutlineTableForPlot_ACU(currentJsonTableData_ACU));
             logDebug_ACU('[剧情推进] $5 回退使用总体大纲表内容');
           }
         } else {
@@ -519,6 +563,8 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
       recentContextMessages: Array.isArray(agentContextMessages) ? agentContextMessages : [],
       allTablesJson: currentJsonTableData_ACU,
       recentFixedExcludeCount: effectiveRecentExcludeCount,
+      recentExcludeFollowActiveWindowActive,
+      activeWindowExcludedCodes,
     };
   }
 
@@ -598,19 +644,35 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
     if (shouldDirectRecall) {
       const summaryInfo = extractAllAmCodesFromSummaryTable_ACU(sharedContext.allTablesJson);
       const recallCount = normalizePositiveInteger_ACU(sharedContext?.plotSettings?.recallCount, 20);
-      const recentExcludeCount = Math.max(0, Math.floor(Number(sharedContext.recentFixedExcludeCount) || 0));
-      const directRecallThreshold = recallCount + recentExcludeCount;
+      const followActiveWindow = sharedContext?.recentExcludeFollowActiveWindowActive === true;
+      const activeExcludedList: string[] = Array.isArray(sharedContext?.activeWindowExcludedCodes)
+        ? sharedContext.activeWindowExcludedCodes
+        : [];
+      const activeExcludedSet = new Set(activeExcludedList.map((c: string) => String(c ?? '').trim().toUpperCase()).filter(Boolean));
+      const recentExcludeCount = followActiveWindow
+        ? activeExcludedSet.size
+        : Math.max(0, Math.floor(Number(sharedContext.recentFixedExcludeCount) || 0));
+      const eligibleCodes = followActiveWindow
+        ? summaryInfo.codes.filter((code) => !activeExcludedSet.has(String(code ?? '').trim().toUpperCase()))
+        : (recentExcludeCount > 0
+          ? summaryInfo.codes.slice(0, Math.max(0, summaryInfo.codes.length - Math.min(recentExcludeCount, summaryInfo.codes.length)))
+          : summaryInfo.codes);
+      const excludedCount = Math.max(0, summaryInfo.codes.length - eligibleCodes.length);
+      const directRecallThreshold = recallCount + (followActiveWindow ? excludedCount : recentExcludeCount);
       if (summaryInfo.totalCount <= directRecallThreshold) {
-        const excludedCount = Math.min(recentExcludeCount, summaryInfo.codes.length);
-        const directCodes = excludedCount > 0
-          ? summaryInfo.codes.slice(0, Math.max(0, summaryInfo.codes.length - excludedCount))
-          : summaryInfo.codes;
-        const thresholdLabel = recentExcludeCount > 0
-          ? `zhaohui(${recallCount}) + 固定排除(${recentExcludeCount}) = ${directRecallThreshold}`
+        const directCodes = eligibleCodes;
+        const thresholdLabel = excludedCount > 0
+          ? (followActiveWindow
+            ? `zhaohui(${recallCount}) + 活跃窗口排除(${excludedCount}) = ${directRecallThreshold}`
+            : `zhaohui(${recallCount}) + 固定排除(${recentExcludeCount}) = ${directRecallThreshold}`)
           : `zhaohui(${recallCount})`;
         logDebug_ACU(
           `[剧情推进] [阶段:${taskStage}] [任务:${taskLabel}] 当前纪要条数(${summaryInfo.totalCount}) <= ${thresholdLabel}，命中本地直出规则，跳过 AI 请求`
-          + (excludedCount > 0 ? `（已固定排除最新 ${excludedCount} 条，输出剩余 ${directCodes.length} 条编码）。` : '。'),
+          + (excludedCount > 0
+            ? (followActiveWindow
+              ? `（已跟随活跃窗口排除窗口内 ${excludedCount} 条，输出剩余 ${directCodes.length} 条编码）。`
+              : `（已固定排除最新 ${excludedCount} 条，输出剩余 ${directCodes.length} 条编码）。`)
+            : '。'),
         );
         const rawResponse = excludedCount > 0
           ? buildDirectRecallTaskResponse_ACU(directCodes, normalizedTask, {
@@ -810,6 +872,35 @@ import { hasUsableWorldbookSkillMeta_ACU, resolveAgentWorldbookFilterAvailabilit
       }
 
       const { tagNames, extractedTags, injectedFragments, injectOnlyTags, injectOnlyFragments, injectOnlyTagNames } = extractPlotTagsFromResponse_ACU(rawResponse, normalizedTask.extractTags, normalizedTask.extractInjectTags);
+      if (
+        sharedContext?.recentExcludeFollowActiveWindowActive === true
+        && Array.isArray(sharedContext?.activeWindowExcludedCodes)
+        && sharedContext.activeWindowExcludedCodes.length > 0
+      ) {
+        const sanitizeTagRecord = (record: Record<string, string>, fragments: string[]) => {
+          let changed = false;
+          Object.keys(record).forEach((key) => {
+            if (String(key).trim().toLowerCase() !== 'recall') return;
+            const before = record[key];
+            const after = filterExcludedCodesFromRecallTagContent_ACU(before, sharedContext.activeWindowExcludedCodes);
+            if (after !== before) {
+              changed = true;
+              record[key] = after;
+            }
+          });
+          if (changed) {
+            for (let i = 0; i < fragments.length; i += 1) {
+              const m = fragments[i].match(/^<(recall)>([\s\S]*)<\/(recall)>$/i);
+              if (m) {
+                const cleaned = filterExcludedCodesFromRecallTagContent_ACU(m[2], sharedContext.activeWindowExcludedCodes);
+                fragments[i] = `<${m[1]}>${cleaned}</${m[3]}>`;
+              }
+            }
+          }
+        };
+        sanitizeTagRecord(extractedTags, injectedFragments);
+        sanitizeTagRecord(injectOnlyTags, injectOnlyFragments);
+      }
       if (tagNames.length > 0 && Object.keys(extractedTags).length > 0) {
         logDebug_ACU(`[剧情推进] [阶段:${taskStage}] [任务:${taskLabel}] 成功摘取标签: ${Object.keys(extractedTags).join(', ')}`);
       }

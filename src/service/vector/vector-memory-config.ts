@@ -67,6 +67,7 @@ export interface VectorMemoryConfig_ACU {
     recallCandidateLimit: number;
     recentFixedExcludeCount: number;
     recentFixedExcludeExpression: string;
+    recentExcludeFollowActiveWindow: boolean;
     dynamicContextWindowEnabled: boolean;
     dynamicContextWindowMaxAiRounds: number;
     dynamicContextWindowKeepAiRounds: number;
@@ -261,6 +262,7 @@ export function normalizeVectorMemoryConfig_ACU(rawConfig: any): VectorMemoryCon
             Number((defaults as any).recentFixedExcludeCount ?? 5),
         ),
         recentFixedExcludeExpression: normalizeRecentExcludeExpression_ACU((source as any).recentFixedExcludeExpression),
+        recentExcludeFollowActiveWindow: (source as any).recentExcludeFollowActiveWindow === true,
         dynamicContextWindowEnabled: (source as any).dynamicContextWindowEnabled === true,
         dynamicContextWindowMaxAiRounds,
         dynamicContextWindowKeepAiRounds,
@@ -498,6 +500,7 @@ export interface SummaryVectorIndexEffectiveConfig_ACU extends VectorMemoryConfi
     summaryIndexKeywordMinRows: number;
     summaryIndexRecentFixedExcludeCount: number;
     recentFixedExcludeExpression: string;
+    recentExcludeFollowActiveWindow: boolean;
     dynamicContextWindowEnabled: boolean;
     dynamicContextWindowMaxAiRounds: number;
     dynamicContextWindowKeepAiRounds: number;
@@ -580,6 +583,7 @@ export function getEffectiveSummaryVectorIndexConfig_ACU(configInput?: any): Sum
         summaryIndexKeywordMinRows,
         summaryIndexRecentFixedExcludeCount: recentFixedExcludeCount,
         recentFixedExcludeExpression: config.recentFixedExcludeExpression,
+        recentExcludeFollowActiveWindow: config.recentExcludeFollowActiveWindow === true,
         dynamicContextWindowEnabled: config.dynamicContextWindowEnabled,
         dynamicContextWindowMaxAiRounds: config.dynamicContextWindowMaxAiRounds,
         dynamicContextWindowKeepAiRounds: config.dynamicContextWindowKeepAiRounds,

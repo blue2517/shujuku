@@ -105,18 +105,32 @@
       <AcuFormRow
         class="acu-plot-preset-panel__context-full"
         label="固定排除（排除最新 N 条）"
-        hint="支持非负整数（如 5，填 0 表示不排除）或含 X 的四则运算表达式（X = 当前活跃 AI 轮数，支持 + - * / 与括号，结果向下取整且不小于 0；如 X-2、X/2-1、(X-2)/2）。无论是否开启交火模式或触发向量召回，发给推进 AI 的纪要与本地直出均生效。"
+        hint="支持非负整数（如 5，填 0 表示不排除）或含 X 的四则运算表达式（X = 当前活跃 AI 轮数，如 X-2、X/2-1）。开启「跟随活跃窗口自动排除」后，将严格按当前活跃窗口边界精确排除窗口内新增纪要（不受每 N 层填表节奏影响），既不参与检索也不注入 <recall> 编码。"
       >
+        <AcuToggle
+          :model-value="recentExclude.followActiveWindow.value"
+          label="跟随活跃窗口自动排除（窗口内新增纪要不检索也不注入编码）"
+          data-acu-plot-field="recentExcludeFollowActiveWindow"
+          @update:model-value="recentExclude.setFollowActiveWindow($event)"
+        />
+        <p
+          v-if="recentExclude.followActiveWindow.value"
+          class="acu-plot-preset-panel__dynamic-preview"
+          data-acu-plot-preview="recentExcludeFollowActiveWindow"
+        >
+          {{ recentExclude.activeWindowPreviewText.value }}
+        </p>
         <AcuInput
           :model-value="recentExclude.recentFixedExcludeInput.value"
           type="text"
+          :disabled="recentExclude.followActiveWindow.value"
           placeholder="如 5、X-2、X/2-1"
           data-acu-plot-field="recentFixedExcludeCount"
           @update:model-value="recentExclude.preview($event)"
           @change="recentExclude.commit($event)"
         />
         <p
-          v-if="recentExclude.resolvedExclude.value.mode === 'dynamic'"
+          v-if="!recentExclude.followActiveWindow.value && recentExclude.resolvedExclude.value.mode === 'dynamic'"
           class="acu-plot-preset-panel__dynamic-preview"
           data-acu-plot-preview="recentFixedExclude"
         >

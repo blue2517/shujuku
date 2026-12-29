@@ -80,6 +80,7 @@ vi.mock('../../../src/service/worldbook/worldbook-service', () => ({
 }));
 vi.mock('../../../src/service/vector/vector-memory-config', () => ({
   getEffectiveSummaryVectorIndexConfig_ACU: () => h.config,
+  isTableSnapshotCacheModeActive_ACU: () => false,
   validateSummaryVectorIndexConfig_ACU: () => ({ valid: true, errors: [] }),
 }));
 vi.mock('../../../src/service/vector/summary-vector-index-state-service', () => ({

@@ -2431,7 +2431,7 @@ $CONTENT
     /**
      * 转义正则表达式特殊字符
      */
-    function escapeRegExp_ACU(string) {
+    function escapeRegExp_ACU$1(string) {
         return string.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     }
     /**
@@ -4077,6 +4077,7 @@ $CONTENT
         archiveWithoutSummary: false,
         recentFixedExcludeCount: 5,
         recentFixedExcludeExpression: '',
+        recentExcludeFollowActiveWindow: false,
         dynamicContextWindowEnabled: false,
         dynamicContextWindowMaxAiRounds: 15,
         dynamicContextWindowKeepAiRounds: 5,
@@ -59812,10 +59813,17 @@ $CONTENT
             let out = `## 表格: 总体大纲\n`;
             out += headers.length ? `Columns: ${headers.join(', ')}\n` : 'Columns: (无表头)\n';
             const allRows = outline.content.slice(1).filter((r) => Array.isArray(r));
+            const excludeCodeSet = new Set((Array.isArray(options?.excludeIndexCodes) ? options.excludeIndexCodes : [])
+                .map(code => String(code ?? '').trim().toUpperCase())
+                .filter(Boolean));
             const excludeRecentCount = Math.max(0, Math.floor(Number(options?.excludeRecentCount) || 0));
-            const rows = excludeRecentCount > 0
-                ? allRows.slice(0, Math.max(0, allRows.length - excludeRecentCount))
-                : allRows;
+            let rows = allRows;
+            if (excludeCodeSet.size > 0) {
+                rows = allRows.filter((row) => !row.slice(1).some((cell) => excludeCodeSet.has(String(cell ?? '').trim().toUpperCase())));
+            }
+            else if (excludeRecentCount > 0) {
+                rows = allRows.slice(0, Math.max(0, allRows.length - excludeRecentCount));
+            }
             if (rows.length === 0) {
                 out += '(无数据行)\n';
                 return out;
@@ -59871,10 +59879,17 @@ $CONTENT
             let out = `## 表格: 纪要索引\n`;
             out += `Columns: 概要, 编码索引\n`;
             const allRows = summaryTable.content.slice(1).filter((r) => Array.isArray(r));
+            const excludeCodeSet = new Set((Array.isArray(options?.excludeIndexCodes) ? options.excludeIndexCodes : [])
+                .map(code => String(code ?? '').trim().toUpperCase())
+                .filter(Boolean));
             const excludeRecentCount = Math.max(0, Math.floor(Number(options?.excludeRecentCount) || 0));
-            const rows = excludeRecentCount > 0
-                ? allRows.slice(0, Math.max(0, allRows.length - excludeRecentCount))
-                : allRows;
+            let rows = allRows;
+            if (excludeCodeSet.size > 0) {
+                rows = allRows.filter((row) => !excludeCodeSet.has(String(row[indexColIdx] ?? '').trim().toUpperCase()));
+            }
+            else if (excludeRecentCount > 0) {
+                rows = allRows.slice(0, Math.max(0, allRows.length - excludeRecentCount));
+            }
             if (rows.length === 0) {
                 out += '(无数据行)\n';
                 return { success: true, content: out };
@@ -59942,14 +59957,19 @@ $CONTENT
                 ? new Set(options.filterIndexCodes.map(code => String(code ?? '').trim()).filter(Boolean))
                 : null;
             const allDataRows = summaryTable.content.slice(1).filter((r) => Array.isArray(r));
+            const excludeCodeSet = new Set((Array.isArray(options.excludeIndexCodes) ? options.excludeIndexCodes : [])
+                .map(code => String(code ?? '').trim().toUpperCase())
+                .filter(Boolean));
             const excludeRecentCount = Math.max(0, Math.floor(Number(options.excludeRecentCount) || 0));
-            const dataRows = (!filterSet && excludeRecentCount > 0)
+            const dataRows = (!filterSet && excludeCodeSet.size === 0 && excludeRecentCount > 0)
                 ? allDataRows.slice(0, Math.max(0, allDataRows.length - excludeRecentCount))
                 : allDataRows;
             const blocks = [];
             for (const row of dataRows) {
                 const indexCode = String(row[indexColIdx] ?? '').trim();
                 if (!indexCode)
+                    continue;
+                if (excludeCodeSet.size > 0 && excludeCodeSet.has(indexCode.toUpperCase()))
                     continue;
                 if (filterSet && !filterSet.has(indexCode))
                     continue;
@@ -60039,7 +60059,7 @@ $CONTENT
             return content;
         const excludeRecentCount = Math.max(0, Math.floor(Number(options.excludeRecentCount) || 0));
         const excludeCodeSet = new Set((Array.isArray(options.excludeIndexCodes) ? options.excludeIndexCodes : [])
-            .map(code => String(code ?? '').trim())
+            .map(code => String(code ?? '').trim().toUpperCase())
             .filter(Boolean));
         if (excludeRecentCount <= 0 && excludeCodeSet.size === 0)
             return content;
@@ -60061,7 +60081,7 @@ $CONTENT
         const dropIndices = new Set();
         if (excludeCodeSet.size > 0) {
             for (const rowLineIdx of dataRowIndices) {
-                const cells = lines[rowLineIdx].split('|').slice(1, -1).map(cell => cell.trim());
+                const cells = lines[rowLineIdx].split('|').slice(1, -1).map(cell => cell.trim().toUpperCase());
                 if (cells.some(cell => excludeCodeSet.has(cell))) {
                     dropIndices.add(rowLineIdx);
                 }
@@ -78433,6 +78453,253 @@ $CONTENT
     }
     const restoreAllHiddenFloors_ACU = resetDynamicContextWindowAnchor_ACU;
 
+    function getRawIsolationKeyForChronicleExclude_ACU(overrideKey) {
+        if (typeof overrideKey === 'string')
+            return overrideKey;
+        try {
+            if (typeof getCurrentIsolationKey_ACU === 'function') {
+                return String(getCurrentIsolationKey_ACU() || '');
+            }
+        }
+        catch {
+            // ignore
+        }
+        try {
+            return settings_ACU?.dataIsolationEnabled ? String(settings_ACU?.dataIsolationCode || '') : '';
+        }
+        catch {
+            return '';
+        }
+    }
+    function chatHasAnyV2FramesForChronicle_ACU(chat, rawIsolationKey) {
+        if (!Array.isArray(chat) || chat.length === 0)
+            return false;
+        for (let i = chat.length - 1; i >= 0; i -= 1) {
+            const msg = chat[i];
+            if (!msg || msg.is_user)
+                continue;
+            const tag = readIsolatedTagData_ACU(msg, rawIsolationKey);
+            if (tag && isV2TagData_ACU(tag))
+                return true;
+        }
+        return false;
+    }
+    function hasLaterNonInitFullCheckpointForChronicle_ACU(chat, rawIsolationKey, fromMessageIndex) {
+        if (!Array.isArray(chat) || fromMessageIndex >= chat.length)
+            return false;
+        for (let i = Math.max(0, fromMessageIndex); i < chat.length; i += 1) {
+            const msg = chat[i];
+            if (!msg || msg.is_user)
+                continue;
+            const tag = readIsolatedTagData_ACU(msg, rawIsolationKey);
+            if (!tag || !isV2TagData_ACU(tag))
+                continue;
+            const cp = tag.storageFrame?.checkpoint;
+            if (cp && cp.kind === 'full' && cp.reason !== 'init' && cp.data && typeof cp.data === 'object') {
+                return true;
+            }
+        }
+        return false;
+    }
+    function extractInitCheckpointDataForChronicle_ACU(chat, rawIsolationKey) {
+        if (!Array.isArray(chat) || chat.length === 0)
+            return null;
+        for (let i = 0; i < chat.length; i += 1) {
+            const msg = chat[i];
+            if (!msg || msg.is_user)
+                continue;
+            const tag = readIsolatedTagData_ACU(msg, rawIsolationKey);
+            if (tag && isV2TagData_ACU(tag)) {
+                const cp = tag.storageFrame?.checkpoint;
+                if (cp && cp.kind === 'full' && cp.reason === 'init' && cp.data && typeof cp.data === 'object') {
+                    return cp.data;
+                }
+            }
+            break;
+        }
+        return null;
+    }
+    function normalizeCodeKey_ACU(code) {
+        return String(code ?? '').trim().toUpperCase();
+    }
+    /**
+     * 解析「跟随活跃窗口排除」模式下，应当排除的活跃窗口内新增纪要编码列表。
+     *
+     * 规则：
+     * - 以当前有效活跃窗口起始楼层 `windowStartIndex` 为界（兼容动态上下文窗口与手动隐藏楼层）：
+     *   - `windowStartIndex <= 0`：整个聊天都在活跃窗口内，仅保留 `init` 模板基线中原有编码，其余纪要编码全部排除；
+     *   - `windowStartIndex > 0`：通过 V2 帧只读回放 `0 .. windowStartIndex - 1` 取得窗口外已有编码，
+     *     当前纪要表中不在窗口外集合里的编码即为「活跃窗口内新增纪要」，全部排除。
+     * - 若当前聊天无 V2 帧历史（旧版 V1 或未初始化测试环境）或检测到窗口内存在非 init 的压缩迁移全量 checkpoint，
+     *   返回 `active: false, source: 'fallback_non_v2'`，调用方回退至手动数值/表达式规则。
+     */
+    async function resolveActiveWindowExcludedChronicleCodes_ACU(options) {
+        const enabled = options?.configInput?.recentExcludeFollowActiveWindow === true;
+        const chat = Array.isArray(options?.chatInput) ? options.chatInput : getChatArray_ACU();
+        const stats = getActiveContextWindowStats_ACU(chat, {
+            excludeTrailingUserMessage: options?.excludeTrailingUserMessage,
+        });
+        const windowStartIndex = stats.activeFloorIndices.length > 0
+            ? stats.activeFloorIndices[0]
+            : stats.promptStartIndex;
+        const allTablesJson = options?.allTablesJson !== undefined
+            ? options.allTablesJson
+            : currentJsonTableData_ACU;
+        const latestSummary = extractAllAmCodesFromSummaryTable_ACU(allTablesJson);
+        const latestCodes = latestSummary.codes;
+        if (!enabled) {
+            return {
+                active: false,
+                windowStartIndex,
+                activeAiRounds: stats.activeAiRounds,
+                totalCodeCount: latestCodes.length,
+                preWindowCodeCount: latestCodes.length,
+                excludedCodes: [],
+                source: 'disabled',
+            };
+        }
+        const rawIsolationKey = getRawIsolationKeyForChronicleExclude_ACU(options?.isolationKey);
+        if (!chatHasAnyV2FramesForChronicle_ACU(chat, rawIsolationKey)) {
+            return {
+                active: false,
+                windowStartIndex,
+                activeAiRounds: stats.activeAiRounds,
+                totalCodeCount: latestCodes.length,
+                preWindowCodeCount: latestCodes.length,
+                excludedCodes: [],
+                source: 'fallback_non_v2',
+            };
+        }
+        if (latestCodes.length === 0) {
+            return {
+                active: true,
+                windowStartIndex,
+                activeAiRounds: stats.activeAiRounds,
+                totalCodeCount: 0,
+                preWindowCodeCount: 0,
+                excludedCodes: [],
+                source: windowStartIndex <= 0 ? 'anchor_zero' : 'v2_pre_window',
+            };
+        }
+        if (windowStartIndex <= 0) {
+            const initData = extractInitCheckpointDataForChronicle_ACU(chat, rawIsolationKey);
+            const initCodeSet = new Set(initData
+                ? extractAllAmCodesFromSummaryTable_ACU(initData).codes.map(normalizeCodeKey_ACU)
+                : []);
+            const excludedCodes = latestCodes.filter((code) => !initCodeSet.has(normalizeCodeKey_ACU(code)));
+            return {
+                active: true,
+                windowStartIndex: 0,
+                activeAiRounds: stats.activeAiRounds,
+                totalCodeCount: latestCodes.length,
+                preWindowCodeCount: latestCodes.length - excludedCodes.length,
+                excludedCodes,
+                source: 'anchor_zero',
+            };
+        }
+        try {
+            const preWindowData = await loadTableStateFromFramesV2_ACU(chat, rawIsolationKey, {
+                maxMessageIndex: windowStartIndex - 1,
+                updateRuntimeState: false,
+                allowTemporaryTemplateBaseline: false,
+            });
+            if (!preWindowData) {
+                if (hasLaterNonInitFullCheckpointForChronicle_ACU(chat, rawIsolationKey, windowStartIndex)) {
+                    return {
+                        active: false,
+                        windowStartIndex,
+                        activeAiRounds: stats.activeAiRounds,
+                        totalCodeCount: latestCodes.length,
+                        preWindowCodeCount: latestCodes.length,
+                        excludedCodes: [],
+                        source: 'fallback_non_v2',
+                    };
+                }
+                return {
+                    active: true,
+                    windowStartIndex,
+                    activeAiRounds: stats.activeAiRounds,
+                    totalCodeCount: latestCodes.length,
+                    preWindowCodeCount: 0,
+                    excludedCodes: [...latestCodes],
+                    source: 'v2_pre_window',
+                };
+            }
+            const preWindowCodes = extractAllAmCodesFromSummaryTable_ACU(preWindowData).codes;
+            const preWindowCodeSet = new Set(preWindowCodes.map(normalizeCodeKey_ACU));
+            const excludedCodes = latestCodes.filter((code) => !preWindowCodeSet.has(normalizeCodeKey_ACU(code)));
+            logDebug_ACU(`[跟随活跃窗口排除] windowStart=${windowStartIndex}, total=${latestCodes.length}, preWindow=${latestCodes.length - excludedCodes.length}, excluded=${excludedCodes.length} (${excludedCodes.join(', ')})`);
+            return {
+                active: true,
+                windowStartIndex,
+                activeAiRounds: stats.activeAiRounds,
+                totalCodeCount: latestCodes.length,
+                preWindowCodeCount: latestCodes.length - excludedCodes.length,
+                excludedCodes,
+                source: 'v2_pre_window',
+            };
+        }
+        catch (error) {
+            logWarn_ACU('[跟随活跃窗口排除] 回放窗口外纪要基线失败，已回退手动规则:', error);
+            return {
+                active: false,
+                windowStartIndex,
+                activeAiRounds: stats.activeAiRounds,
+                totalCodeCount: latestCodes.length,
+                preWindowCodeCount: latestCodes.length,
+                excludedCodes: [],
+                source: 'fallback_non_v2',
+            };
+        }
+    }
+    function escapeRegExp_ACU(text) {
+        return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    }
+    /**
+     * 从 `<recall>` 标签内容中剔除指定编码（支持逗号/顿号/分号/换行/分组前缀 `now: ...` / 列表项 `- ...` 等常见格式）。
+     * 剔除后若某分组行或整个内容不再包含有效编码，则自动清理空行/空分组，返回空字符串以便上层省略编码注入指令。
+     */
+    function filterExcludedCodesFromRecallTagContent_ACU(content, excludedCodes) {
+        const raw = String(content ?? '');
+        if (!raw.trim())
+            return '';
+        const normalizedList = Array.from(new Set(Array.from(excludedCodes || [])
+            .map((c) => String(c ?? '').trim())
+            .filter(Boolean))).sort((a, b) => b.length - a.length);
+        if (normalizedList.length === 0)
+            return raw;
+        const pattern = new RegExp(`(?<![A-Za-z0-9_])(?:${normalizedList.map(escapeRegExp_ACU).join('|')})(?![A-Za-z0-9_])`, 'gi');
+        const lines = raw.split(/\r?\n/);
+        const keptLines = [];
+        for (const line of lines) {
+            if (!line.trim())
+                continue;
+            pattern.lastIndex = 0;
+            if (!pattern.test(line)) {
+                keptLines.push(line);
+                continue;
+            }
+            pattern.lastIndex = 0;
+            // 拆分可能存在的分组前缀（如 "now: ..." / "days=..." / "- ..."）
+            const prefixMatch = line.match(/^(\s*(?:[-*•]\s+|[A-Za-z0-9_\u4e00-\u9fff\[\]()（）]+\s*[:：=]\s*))/);
+            const prefix = prefixMatch ? prefixMatch[1] : '';
+            const body = prefix ? line.slice(prefix.length) : line;
+            let cleanedBody = body.replace(pattern, '');
+            // 清理相邻重复分隔符与首尾残留分隔符
+            cleanedBody = cleanedBody
+                .replace(/[,，、;；|]\s*(?:[,，、;；|]\s*)+/g, ', ')
+                .replace(/^[\s,，、;；|]+/, '')
+                .replace(/[\s,，、;；|]+$/, '')
+                .replace(/\s{2,}/g, ' ')
+                .trim();
+            if (!cleanedBody) {
+                continue;
+            }
+            keptLines.push(`${prefix}${cleanedBody}`);
+        }
+        return keptLines.join('\n').trim();
+    }
+
     /**
      * service/runtime/plot-runtime/plot-tag-utils.ts
      * 剧情推进 — 模板变量隔离/渲染 + XML 标签提取/占位符 + task 结果排序/聚合/构建
@@ -79703,6 +79970,8 @@ $CONTENT
         logDebug_ACU('[剧情推进] $1 世界书内容: 延迟到任务级计算');
         let outlineTableContent = '';
         let effectiveRecentExcludeCount = 0;
+        let activeWindowExcludedCodes = [];
+        let recentExcludeFollowActiveWindowActive = false;
         try {
             if (!currentJsonTableData_ACU || typeof currentJsonTableData_ACU !== 'object') {
                 try {
@@ -79724,66 +79993,100 @@ $CONTENT
                 || settings_ACU?.summaryVectorIndexModeDefault === true;
             const rawRecallSnapshot = getLatestSummaryVectorRecallSnapshot_ACU(currentChatFileIdentifier_ACU || undefined, isolationKey);
             const recallSnapshot = isCrossfireModeEnabled ? rawRecallSnapshot : null;
-            const resolvedRecentExclude = resolveEffectiveRecentExcludeCount_ACU(vectorConfig);
-            const rawRecentExcludeCount = resolvedRecentExclude.count;
-            if (resolvedRecentExclude.mode === 'dynamic') {
-                logDebug_ACU(`[剧情推进] 动态固定排除表达式 ${resolvedRecentExclude.expression}：活跃 AI 轮次=${resolvedRecentExclude.activeAiRounds}，本轮排除最新 ${rawRecentExcludeCount} 条。`);
+            const activeWindowExclude = await resolveActiveWindowExcludedChronicleCodes_ACU({
+                configInput: vectorConfig,
+                allTablesJson: currentJsonTableData_ACU,
+                isolationKey,
+            });
+            let plotExcludeRecentCount = 0;
+            let plotExcludeRecentCodes = [];
+            if (activeWindowExclude.active) {
+                recentExcludeFollowActiveWindowActive = true;
+                activeWindowExcludedCodes = activeWindowExclude.excludedCodes;
+                effectiveRecentExcludeCount = activeWindowExcludedCodes.length;
+                plotExcludeRecentCount = activeWindowExcludedCodes.length;
+                plotExcludeRecentCodes = activeWindowExcludedCodes;
+                logDebug_ACU(`[剧情推进] 跟随活跃窗口排除（锚点第 ${activeWindowExclude.windowStartIndex} 层，活跃 ${activeWindowExclude.activeAiRounds} 轮 AI）：排除窗口内 ${activeWindowExcludedCodes.length} 条纪要（${activeWindowExcludedCodes.join(', ') || '无'}）。`);
             }
-            // 固定排除永远生效，与交火模式是否开启无关；仅当交火模式开启且已触发向量召回（存在 recallSnapshot）时，
-            // 初筛结果已排除最新 N 条，避免对召回结果二次排除。
-            effectiveRecentExcludeCount = rawRecentExcludeCount;
-            const plotExcludeRecentCount = (!recallSnapshot && effectiveRecentExcludeCount > 0)
-                ? effectiveRecentExcludeCount
-                : 0;
-            const plotExcludeRecentCodes = (plotExcludeRecentCount > 0 && currentJsonTableData_ACU && typeof currentJsonTableData_ACU === 'object')
-                ? (() => {
-                    const summaryInfo = extractAllAmCodesFromSummaryTable_ACU(currentJsonTableData_ACU);
-                    return summaryInfo.codes.length > 0
-                        ? summaryInfo.codes.slice(-plotExcludeRecentCount)
-                        : [];
-                })()
-                : [];
+            else {
+                const resolvedRecentExclude = resolveEffectiveRecentExcludeCount_ACU(vectorConfig);
+                const rawRecentExcludeCount = resolvedRecentExclude.count;
+                if (resolvedRecentExclude.mode === 'dynamic') {
+                    logDebug_ACU(`[剧情推进] 动态固定排除表达式 ${resolvedRecentExclude.expression}：活跃 AI 轮次=${resolvedRecentExclude.activeAiRounds}，本轮排除最新 ${rawRecentExcludeCount} 条。`);
+                }
+                // 固定排除永远生效，与交火模式是否开启无关；仅当交火模式开启且已触发向量召回（存在 recallSnapshot）时，
+                // 初筛结果已排除最新 N 条，避免对召回结果二次排除。
+                effectiveRecentExcludeCount = rawRecentExcludeCount;
+                plotExcludeRecentCount = (!recallSnapshot && effectiveRecentExcludeCount > 0)
+                    ? effectiveRecentExcludeCount
+                    : 0;
+                plotExcludeRecentCodes = (plotExcludeRecentCount > 0 && currentJsonTableData_ACU && typeof currentJsonTableData_ACU === 'object')
+                    ? (() => {
+                        const summaryInfo = extractAllAmCodesFromSummaryTable_ACU(currentJsonTableData_ACU);
+                        return summaryInfo.codes.length > 0
+                            ? summaryInfo.codes.slice(-plotExcludeRecentCount)
+                            : [];
+                    })()
+                    : [];
+            }
             if (customPlotColumns.length > 0 && currentJsonTableData_ACU && typeof currentJsonTableData_ACU === 'object') {
                 const projected = formatSummaryRowsForPlotByColumns_ACU(currentJsonTableData_ACU, {
                     columns: customPlotColumns,
                     filterIndexCodes: recallSnapshot ? recallSnapshot.indexCodes : null,
-                    excludeRecentCount: plotExcludeRecentCount,
+                    excludeRecentCount: recentExcludeFollowActiveWindowActive ? 0 : plotExcludeRecentCount,
+                    excludeIndexCodes: recentExcludeFollowActiveWindowActive ? activeWindowExcludedCodes : undefined,
                 });
                 if (projected.success) {
                     outlineTableContent = projected.content;
                     logDebug_ACU(`[剧情推进] $5 使用自定义投影列(${customPlotColumns.join('、')})，行数=${projected.rowCount}`
                         + (recallSnapshot
                             ? `（经交火初筛 ${recallSnapshot.indexCodes.length} 个编码）`
-                            : (plotExcludeRecentCount > 0 ? `（未触发向量召回，已固定排除最新 ${plotExcludeRecentCount} 条）` : '')));
+                            : (plotExcludeRecentCount > 0
+                                ? (recentExcludeFollowActiveWindowActive
+                                    ? `（已跟随活跃窗口排除 ${plotExcludeRecentCount} 条）`
+                                    : `（未触发向量召回，已固定排除最新 ${plotExcludeRecentCount} 条）`)
+                                : '')));
                 }
             }
             if (!outlineTableContent) {
                 const summaryIndexWorldbookContent = await getSummaryIndexContentForPlot_ACU(plotSettings);
                 if (typeof summaryIndexWorldbookContent === 'string' && summaryIndexWorldbookContent.trim()) {
-                    outlineTableContent = plotExcludeRecentCount > 0
+                    outlineTableContent = (plotExcludeRecentCount > 0 || plotExcludeRecentCodes.length > 0)
                         ? excludeRecentRowsFromSummaryIndexContent_ACU(summaryIndexWorldbookContent, {
-                            excludeRecentCount: plotExcludeRecentCount,
+                            excludeRecentCount: recentExcludeFollowActiveWindowActive ? 0 : plotExcludeRecentCount,
                             excludeIndexCodes: plotExcludeRecentCodes,
                         })
                         : summaryIndexWorldbookContent;
                     logDebug_ACU('[剧情推进] $5 使用世界书纪要索引条目内容'
-                        + (plotExcludeRecentCount > 0 ? `（未触发向量召回，已固定排除最新 ${plotExcludeRecentCount} 条）` : ''));
+                        + (plotExcludeRecentCount > 0
+                            ? (recentExcludeFollowActiveWindowActive
+                                ? `（已跟随活跃窗口排除 ${plotExcludeRecentCount} 条）`
+                                : `（未触发向量召回，已固定排除最新 ${plotExcludeRecentCount} 条）`)
+                            : ''));
                 }
                 else if (currentJsonTableData_ACU && typeof currentJsonTableData_ACU === 'object') {
                     const rawTableExcludeCount = effectiveRecentExcludeCount;
-                    const summaryIndexResult = rawTableExcludeCount > 0
-                        ? formatSummaryIndexForPlot_ACU(currentJsonTableData_ACU, { excludeRecentCount: rawTableExcludeCount })
-                        : formatSummaryIndexForPlot_ACU(currentJsonTableData_ACU);
+                    const summaryIndexResult = recentExcludeFollowActiveWindowActive
+                        ? formatSummaryIndexForPlot_ACU(currentJsonTableData_ACU, { excludeIndexCodes: activeWindowExcludedCodes })
+                        : (rawTableExcludeCount > 0
+                            ? formatSummaryIndexForPlot_ACU(currentJsonTableData_ACU, { excludeRecentCount: rawTableExcludeCount })
+                            : formatSummaryIndexForPlot_ACU(currentJsonTableData_ACU));
                     if (summaryIndexResult.success) {
                         outlineTableContent = summaryIndexResult.content;
                         logDebug_ACU('[剧情推进] $5 未找到世界书纪要索引条目，使用纪要表的概要和编码索引列'
-                            + (rawTableExcludeCount > 0 ? `（已固定排除最新 ${rawTableExcludeCount} 条）` : ''));
+                            + (rawTableExcludeCount > 0
+                                ? (recentExcludeFollowActiveWindowActive
+                                    ? `（已跟随活跃窗口排除 ${rawTableExcludeCount} 条）`
+                                    : `（已固定排除最新 ${rawTableExcludeCount} 条）`)
+                                : ''));
                     }
                     else {
                         logDebug_ACU('[剧情推进] $5 纪要表读取失败，回退使用总体大纲表。原因:', summaryIndexResult.content);
-                        outlineTableContent = rawTableExcludeCount > 0
-                            ? formatOutlineTableForPlot_ACU(currentJsonTableData_ACU, { excludeRecentCount: rawTableExcludeCount })
-                            : formatOutlineTableForPlot_ACU(currentJsonTableData_ACU);
+                        outlineTableContent = recentExcludeFollowActiveWindowActive
+                            ? formatOutlineTableForPlot_ACU(currentJsonTableData_ACU, { excludeIndexCodes: activeWindowExcludedCodes })
+                            : (rawTableExcludeCount > 0
+                                ? formatOutlineTableForPlot_ACU(currentJsonTableData_ACU, { excludeRecentCount: rawTableExcludeCount })
+                                : formatOutlineTableForPlot_ACU(currentJsonTableData_ACU));
                         logDebug_ACU('[剧情推进] $5 回退使用总体大纲表内容');
                     }
                 }
@@ -79942,7 +80245,7 @@ $CONTENT
                 if (key === '$9')
                     continue;
                 const value = taskOverrides[key] !== undefined ? taskOverrides[key] : replacements[key];
-                const regex = new RegExp(escapeRegExp_ACU(key), 'g');
+                const regex = new RegExp(escapeRegExp_ACU$1(key), 'g');
                 const filteredValue = filterPlotInjectedContent(value, key);
                 processed = processed.replace(regex, () => filteredValue);
             }
@@ -79992,6 +80295,8 @@ $CONTENT
             recentContextMessages: Array.isArray(agentContextMessages) ? agentContextMessages : [],
             allTablesJson: currentJsonTableData_ACU,
             recentFixedExcludeCount: effectiveRecentExcludeCount,
+            recentExcludeFollowActiveWindowActive,
+            activeWindowExcludedCodes,
         };
     }
     async function renderPlotTaskMessages_ACU(task, sharedContext, runtimeOptions = {}) {
@@ -80059,18 +80364,34 @@ $CONTENT
         if (shouldDirectRecall) {
             const summaryInfo = extractAllAmCodesFromSummaryTable_ACU(sharedContext.allTablesJson);
             const recallCount = normalizePositiveInteger_ACU$1(sharedContext?.plotSettings?.recallCount, 20);
-            const recentExcludeCount = Math.max(0, Math.floor(Number(sharedContext.recentFixedExcludeCount) || 0));
-            const directRecallThreshold = recallCount + recentExcludeCount;
+            const followActiveWindow = sharedContext?.recentExcludeFollowActiveWindowActive === true;
+            const activeExcludedList = Array.isArray(sharedContext?.activeWindowExcludedCodes)
+                ? sharedContext.activeWindowExcludedCodes
+                : [];
+            const activeExcludedSet = new Set(activeExcludedList.map((c) => String(c ?? '').trim().toUpperCase()).filter(Boolean));
+            const recentExcludeCount = followActiveWindow
+                ? activeExcludedSet.size
+                : Math.max(0, Math.floor(Number(sharedContext.recentFixedExcludeCount) || 0));
+            const eligibleCodes = followActiveWindow
+                ? summaryInfo.codes.filter((code) => !activeExcludedSet.has(String(code ?? '').trim().toUpperCase()))
+                : (recentExcludeCount > 0
+                    ? summaryInfo.codes.slice(0, Math.max(0, summaryInfo.codes.length - Math.min(recentExcludeCount, summaryInfo.codes.length)))
+                    : summaryInfo.codes);
+            const excludedCount = Math.max(0, summaryInfo.codes.length - eligibleCodes.length);
+            const directRecallThreshold = recallCount + (followActiveWindow ? excludedCount : recentExcludeCount);
             if (summaryInfo.totalCount <= directRecallThreshold) {
-                const excludedCount = Math.min(recentExcludeCount, summaryInfo.codes.length);
-                const directCodes = excludedCount > 0
-                    ? summaryInfo.codes.slice(0, Math.max(0, summaryInfo.codes.length - excludedCount))
-                    : summaryInfo.codes;
-                const thresholdLabel = recentExcludeCount > 0
-                    ? `zhaohui(${recallCount}) + 固定排除(${recentExcludeCount}) = ${directRecallThreshold}`
+                const directCodes = eligibleCodes;
+                const thresholdLabel = excludedCount > 0
+                    ? (followActiveWindow
+                        ? `zhaohui(${recallCount}) + 活跃窗口排除(${excludedCount}) = ${directRecallThreshold}`
+                        : `zhaohui(${recallCount}) + 固定排除(${recentExcludeCount}) = ${directRecallThreshold}`)
                     : `zhaohui(${recallCount})`;
                 logDebug_ACU(`[剧情推进] [阶段:${taskStage}] [任务:${taskLabel}] 当前纪要条数(${summaryInfo.totalCount}) <= ${thresholdLabel}，命中本地直出规则，跳过 AI 请求`
-                    + (excludedCount > 0 ? `（已固定排除最新 ${excludedCount} 条，输出剩余 ${directCodes.length} 条编码）。` : '。'));
+                    + (excludedCount > 0
+                        ? (followActiveWindow
+                            ? `（已跟随活跃窗口排除窗口内 ${excludedCount} 条，输出剩余 ${directCodes.length} 条编码）。`
+                            : `（已固定排除最新 ${excludedCount} 条，输出剩余 ${directCodes.length} 条编码）。`)
+                        : '。'));
                 const rawResponse = excludedCount > 0
                     ? buildDirectRecallTaskResponse_ACU(directCodes, normalizedTask, {
                         totalCount: summaryInfo.totalCount,
@@ -80250,6 +80571,34 @@ $CONTENT
                 };
             }
             const { tagNames, extractedTags, injectedFragments, injectOnlyTags, injectOnlyFragments, injectOnlyTagNames } = extractPlotTagsFromResponse_ACU(rawResponse, normalizedTask.extractTags, normalizedTask.extractInjectTags);
+            if (sharedContext?.recentExcludeFollowActiveWindowActive === true
+                && Array.isArray(sharedContext?.activeWindowExcludedCodes)
+                && sharedContext.activeWindowExcludedCodes.length > 0) {
+                const sanitizeTagRecord = (record, fragments) => {
+                    let changed = false;
+                    Object.keys(record).forEach((key) => {
+                        if (String(key).trim().toLowerCase() !== 'recall')
+                            return;
+                        const before = record[key];
+                        const after = filterExcludedCodesFromRecallTagContent_ACU(before, sharedContext.activeWindowExcludedCodes);
+                        if (after !== before) {
+                            changed = true;
+                            record[key] = after;
+                        }
+                    });
+                    if (changed) {
+                        for (let i = 0; i < fragments.length; i += 1) {
+                            const m = fragments[i].match(/^<(recall)>([\s\S]*)<\/(recall)>$/i);
+                            if (m) {
+                                const cleaned = filterExcludedCodesFromRecallTagContent_ACU(m[2], sharedContext.activeWindowExcludedCodes);
+                                fragments[i] = `<${m[1]}>${cleaned}</${m[3]}>`;
+                            }
+                        }
+                    }
+                };
+                sanitizeTagRecord(extractedTags, injectedFragments);
+                sanitizeTagRecord(injectOnlyTags, injectOnlyFragments);
+            }
             if (tagNames.length > 0 && Object.keys(extractedTags).length > 0) {
                 logDebug_ACU(`[剧情推进] [阶段:${taskStage}] [任务:${taskLabel}] 成功摘取标签: ${Object.keys(extractedTags).join(', ')}`);
             }
@@ -87236,6 +87585,7 @@ $CONTENT
             recallCandidateLimit: normalizePositiveInteger_ACU$1(source.recallCandidateLimit, defaults.recallCandidateLimit),
             recentFixedExcludeCount: normalizeNonNegativeIntegerLocal_ACU(source.recentFixedExcludeCount, Number(defaults.recentFixedExcludeCount ?? 5)),
             recentFixedExcludeExpression: normalizeRecentExcludeExpression_ACU(source.recentFixedExcludeExpression),
+            recentExcludeFollowActiveWindow: source.recentExcludeFollowActiveWindow === true,
             dynamicContextWindowEnabled: source.dynamicContextWindowEnabled === true,
             dynamicContextWindowMaxAiRounds,
             dynamicContextWindowKeepAiRounds,
@@ -87460,6 +87810,7 @@ $CONTENT
             summaryIndexKeywordMinRows,
             summaryIndexRecentFixedExcludeCount: recentFixedExcludeCount,
             recentFixedExcludeExpression: config.recentFixedExcludeExpression,
+            recentExcludeFollowActiveWindow: config.recentExcludeFollowActiveWindow === true,
             dynamicContextWindowEnabled: config.dynamicContextWindowEnabled,
             dynamicContextWindowMaxAiRounds: config.dynamicContextWindowMaxAiRounds,
             dynamicContextWindowKeepAiRounds: config.dynamicContextWindowKeepAiRounds,
@@ -88077,6 +88428,10 @@ $CONTENT
                 fillMissing_ACU('recentFixedExcludeCount', defaultVectorMemoryConfig_ACU.recentFixedExcludeCount ?? 5);
                 if (typeof vectorConfig.recentFixedExcludeExpression !== 'string') {
                     vectorConfig.recentFixedExcludeExpression = String(defaultVectorMemoryConfig_ACU.recentFixedExcludeExpression ?? '');
+                    shouldPersistSettingsAfterLoad_ACU = true;
+                }
+                if (typeof vectorConfig.recentExcludeFollowActiveWindow !== 'boolean') {
+                    vectorConfig.recentExcludeFollowActiveWindow = defaultVectorMemoryConfig_ACU.recentExcludeFollowActiveWindow === true;
                     shouldPersistSettingsAfterLoad_ACU = true;
                 }
                 if (typeof vectorConfig.dynamicContextWindowEnabled !== 'boolean') {
@@ -105591,15 +105946,25 @@ $CONTENT
             chatKey: String(state.manifest?.chatKey || ''),
             isolationKey: normalizeSummaryVectorIsolationKey_ACU(latestLayer?.isolationKey ?? state.manifest?.isolationKey),
         };
-        // ── 固定排除最近 X 条（近期正文已在上下文中，不参与检索也不注入；支持 X / X-N 动态表达式） + TopK 召回上限 ──
-        const resolvedRecentExclude = resolveEffectiveRecentExcludeCount_ACU({
-            recentFixedExcludeCount: config.summaryIndexRecentFixedExcludeCount,
-            recentFixedExcludeExpression: config.recentFixedExcludeExpression,
+        // ── 固定排除最近 X 条（或跟随活跃窗口排除窗口内新增纪要，近期正文已在上下文中，不参与检索也不注入） + TopK 召回上限 ──
+        const activeWindowExclude = await resolveActiveWindowExcludedChronicleCodes_ACU({
+            configInput: config,
         });
-        const rawRecentExcludeCount = resolvedRecentExclude.count;
-        const recentExcludedCount = Math.min(rawRecentExcludeCount, rows.length);
-        const rowsSortedByOrderDesc = [...rows].sort((left, right) => (Number(right.rowOrder) || 0) - (Number(left.rowOrder) || 0));
-        const recentExcludedRows = rowsSortedByOrderDesc.slice(0, recentExcludedCount);
+        let recentExcludedRows = [];
+        if (activeWindowExclude.active) {
+            const excludedCodeSet = new Set(activeWindowExclude.excludedCodes.map((c) => String(c ?? '').trim().toUpperCase()).filter(Boolean));
+            recentExcludedRows = rows.filter((row) => excludedCodeSet.has(String(row.indexCode || '').trim().toUpperCase()));
+        }
+        else {
+            const resolvedRecentExclude = resolveEffectiveRecentExcludeCount_ACU({
+                recentFixedExcludeCount: config.summaryIndexRecentFixedExcludeCount,
+                recentFixedExcludeExpression: config.recentFixedExcludeExpression,
+            });
+            const rawRecentExcludeCount = resolvedRecentExclude.count;
+            const recentExcludedCount = Math.min(rawRecentExcludeCount, rows.length);
+            const rowsSortedByOrderDesc = [...rows].sort((left, right) => (Number(right.rowOrder) || 0) - (Number(left.rowOrder) || 0));
+            recentExcludedRows = rowsSortedByOrderDesc.slice(0, recentExcludedCount);
+        }
         const recentExcludedRowKeys = new Set(recentExcludedRows.map((row) => row.rowKey));
         const effectiveVectorTopK = config.topK;
         // 较早的历史行（排除最近 N 条后的候选池）
@@ -133600,7 +133965,7 @@ Expected function or array of functions, received type ${typeof value}.`
 	key: 1,
 	class: "acu-api-config-panel__editor-section"
     };
-    const _hoisted_12$c = { class: "acu-api-config-panel__actions" };
+    const _hoisted_12$d = { class: "acu-api-config-panel__actions" };
     function _sfc_render$T(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createBlock($setup["AcuPanel"], {
 		title: $setup.apiCopy.panels.preset.title,
@@ -133902,7 +134267,7 @@ Expected function or array of functions, received type ${typeof value}.`
 						)]),
 						_: 1
 					})) : createCommentVNode("v-if", true),
-					createBaseVNode("div", _hoisted_12$c, [createVNode($setup["AcuButton"], {
+					createBaseVNode("div", _hoisted_12$d, [createVNode($setup["AcuButton"], {
 						disabled: !$setup.activeDraftDirty,
 						onClick: $setup.syncActiveDraft
 					}, {
@@ -136691,28 +137056,72 @@ Expected function or array of functions, received type ${typeof value}.`
     }
 
     /**
-     * useRecentFixedExcludeConfig — 剧情推进/向量召回共用的「固定排除最新 N 条」配置读写。
+     * useRecentFixedExcludeConfig — 剧情推进/向量召回共用的「固定排除最新 N 条 / 跟随活跃窗口排除」配置读写。
      *
-     * 权威字段保存在 globalMeta_ACU.vectorMemoryConfigGlobal.recentFixedExcludeCount 与
-     * recentFixedExcludeExpression，无论交火模式是否开启都对剧情推进（$5 与本地直出）生效，
+     * 权威字段保存在 globalMeta_ACU.vectorMemoryConfigGlobal.recentFixedExcludeCount、
+     * recentFixedExcludeExpression 与 recentExcludeFollowActiveWindow，
+     * 无论交火模式是否开启都对剧情推进（$5、本地直出与 <recall> 编码过滤）生效，
      * 交火启用时也同步用于召回前排除。
      */
     function getDefaultRecentFixedExcludeCount() {
         const value = Number(defaultVectorMemoryConfig_ACU.recentFixedExcludeCount);
         return Number.isFinite(value) && value >= 0 ? Math.floor(value) : 5;
     }
+    function formatCodePreviewList(codes) {
+        if (codes.length <= 6)
+            return codes.join('、');
+        return `${codes[0]} ~ ${codes[codes.length - 1]}`;
+    }
     function useRecentFixedExcludeConfig() {
         const toast = useToastStore();
         const recentFixedExcludeCount = ref(getDefaultRecentFixedExcludeCount());
         const recentFixedExcludeInput = ref(String(getDefaultRecentFixedExcludeCount()));
+        const followActiveWindow = ref(false);
+        const activeWindowExcludePreview = ref(null);
         const resolvedExclude = ref({
             count: getDefaultRecentFixedExcludeCount(),
             mode: 'static',
             expression: '',
             activeAiRounds: 0,
         });
+        let previewSeq = 0;
+        const activeWindowPreviewText = computed(() => {
+            if (!followActiveWindow.value)
+                return '';
+            const info = activeWindowExcludePreview.value;
+            if (!info)
+                return '正在计算当前活跃窗口内的纪要范围…';
+            if (!info.active) {
+                return '当前聊天无 V2 帧历史，将回退使用下方手动排除规则';
+            }
+            const anchorPart = `锚点第 ${info.windowStartIndex} 层，活跃 ${info.activeAiRounds} 轮 AI`;
+            if (info.excludedCodes.length > 0) {
+                return `已跟随活跃窗口（${anchorPart}）：自动排除窗口内 ${info.excludedCodes.length} 条纪要（${formatCodePreviewList(info.excludedCodes)}），剩余 ${info.preWindowCodeCount} 条可召回`;
+            }
+            return `已跟随活跃窗口（${anchorPart}）：窗口内暂无新增纪要，当前 ${info.preWindowCodeCount} 条均可召回`;
+        });
         function updateResolvedPreview(config) {
             resolvedExclude.value = resolveEffectiveRecentExcludeCount_ACU(config);
+        }
+        function refreshActiveWindowPreview(enabled) {
+            const seq = ++previewSeq;
+            if (!enabled) {
+                activeWindowExcludePreview.value = null;
+                return;
+            }
+            void resolveActiveWindowExcludedChronicleCodes_ACU({
+                configInput: { recentExcludeFollowActiveWindow: true },
+            })
+                .then((result) => {
+                if (seq !== previewSeq)
+                    return;
+                activeWindowExcludePreview.value = result;
+            })
+                .catch(() => {
+                if (seq !== previewSeq)
+                    return;
+                activeWindowExcludePreview.value = null;
+            });
         }
         function refresh() {
             const config = getCurrentVectorMemoryConfig_ACU();
@@ -136723,12 +137132,26 @@ Expected function or array of functions, received type ${typeof value}.`
             const expr = typeof config?.recentFixedExcludeExpression === 'string'
                 ? config.recentFixedExcludeExpression.trim()
                 : '';
+            const follow = config?.recentExcludeFollowActiveWindow === true;
             recentFixedExcludeCount.value = fallbackCount;
             recentFixedExcludeInput.value = expr || String(fallbackCount);
+            followActiveWindow.value = follow;
             updateResolvedPreview({
                 recentFixedExcludeCount: fallbackCount,
                 recentFixedExcludeExpression: expr,
             });
+            refreshActiveWindowPreview(follow);
+        }
+        function setFollowActiveWindow(enabled) {
+            const next = enabled === true;
+            followActiveWindow.value = next;
+            const result = updateGlobalVectorMemoryConfigFields_ACU({
+                recentExcludeFollowActiveWindow: next,
+            });
+            if (!result.ok) {
+                toast.error(result.message || '保存失败。');
+            }
+            refreshActiveWindowPreview(next);
         }
         function preview(raw) {
             recentFixedExcludeInput.value = raw == null ? '' : String(raw);
@@ -136788,8 +137211,12 @@ Expected function or array of functions, received type ${typeof value}.`
         return {
             recentFixedExcludeCount,
             recentFixedExcludeInput,
+            followActiveWindow,
+            activeWindowExcludePreview,
+            activeWindowPreviewText,
             resolvedExclude,
             refresh,
+            setFollowActiveWindow,
             preview,
             commit,
         };
@@ -137782,7 +138209,7 @@ Expected function or array of functions, received type ${typeof value}.`
     const _hoisted_9$g = { class: "acu-v2-plot-task-editor__grid acu-v2-plot-task-editor__grid--wide" };
     const _hoisted_10$f = { class: "acu-v2-plot-task-editor__section" };
     const _hoisted_11$e = { class: "acu-v2-plot-task-editor__section" };
-    const _hoisted_12$b = {
+    const _hoisted_12$c = {
 	key: 1,
 	class: "acu-v2-plot-task-editor__empty"
     };
@@ -138025,7 +138452,7 @@ Expected function or array of functions, received type ${typeof value}.`
 			onMove: _cache[21] || (_cache[21] = (index, delta) => _ctx.$emit("segment-move", index, delta)),
 			onUpdate: _cache[22] || (_cache[22] = (index, patch) => _ctx.$emit("segment-update", index, patch))
 		}, null, 8, ["segments"])])
-	])) : (openBlock(), createElementBlock("div", _hoisted_12$b, " 请在上方选择一个任务进行编辑。 "));
+	])) : (openBlock(), createElementBlock("div", _hoisted_12$c, " 请在上方选择一个任务进行编辑。 "));
     }
     var PlotTaskEditor = /*#__PURE__*/ _export_sfc(_sfc_main$J, [["render", _sfc_render$J], ["__scopeId", "data-v-7b343fef"]]);
 
@@ -138635,8 +139062,8 @@ Expected function or array of functions, received type ${typeof value}.`
         }
     });
 
-    injectSfcStyle("\n.acu-plot-preset-panel__status-line[data-v-b4847347] {\r\n  margin: 0 0 10px;\r\n  font-size: var(--acu-font-size-body, 12px);\r\n  line-height: var(--acu-line-height-body, 1.45);\n}\n.acu-plot-preset-panel__select-row[data-v-b4847347] {\r\n  display: grid;\r\n  grid-template-columns: minmax(0, 1fr) repeat(3, max-content);\r\n  gap: 6px;\r\n  align-items: stretch;\r\n  margin-bottom: 12px;\r\n  min-width: 0;\n}\n.acu-plot-preset-panel__context-grid[data-v-b4847347] {\r\n  display: grid;\r\n  grid-template-columns: repeat(2, minmax(0, 1fr));\r\n  gap: 12px;\r\n  margin-top: 12px;\n}\n.acu-plot-preset-panel__context-full[data-v-b4847347] {\r\n  grid-column: 1 / -1;\n}\n.acu-plot-preset-panel__dynamic-preview[data-v-b4847347] {\r\n  margin: 6px 0 0;\r\n  font-size: var(--acu-font-size-caption, 11px);\r\n  color: var(--acu-accent, var(--acu-text-2));\r\n  line-height: 1.4;\n}\n.acu-plot-preset-panel__dynamic-window-card[data-v-b4847347] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 10px;\r\n  padding: 12px;\r\n  border-radius: var(--acu-radius-md, 8px);\r\n  background: var(--acu-bg-1, rgba(255, 255, 255, 0.03));\r\n  border: 1px solid var(--acu-border-1, rgba(255, 255, 255, 0.08));\n}\n.acu-plot-preset-panel__dynamic-window-params[data-v-b4847347] {\r\n  display: grid;\r\n  grid-template-columns: repeat(3, minmax(0, 1fr));\r\n  gap: 10px;\n}\n.acu-plot-preset-panel__dynamic-window-footer[data-v-b4847347] {\r\n  display: flex;\r\n  flex-wrap: wrap;\r\n  align-items: center;\r\n  justify-content: space-between;\r\n  gap: 8px;\n}\n.acu-plot-preset-panel__dynamic-window-status[data-v-b4847347] {\r\n  font-size: var(--acu-font-size-caption, 11px);\r\n  color: var(--acu-text-2);\n}\n.acu-plot-preset-panel__dynamic-window-actions[data-v-b4847347] {\r\n  display: inline-flex;\r\n  flex-wrap: wrap;\r\n  gap: 6px;\n}\n@media (max-width: 640px) {\n.acu-plot-preset-panel__context-grid[data-v-b4847347] {\r\n    grid-template-columns: 1fr;\n}\n.acu-plot-preset-panel__dynamic-window-params[data-v-b4847347] {\r\n    grid-template-columns: 1fr;\n}\n}\r\n", "src/presentation-v2/components/PlotPresetPanel.vue#style-0-b4847347");
-    var PlotPresetPanel_vue_vue_type_style_index_0_scoped_b4847347_lang = null;
+    injectSfcStyle("\n.acu-plot-preset-panel__status-line[data-v-57892bc1] {\r\n  margin: 0 0 10px;\r\n  font-size: var(--acu-font-size-body, 12px);\r\n  line-height: var(--acu-line-height-body, 1.45);\n}\n.acu-plot-preset-panel__select-row[data-v-57892bc1] {\r\n  display: grid;\r\n  grid-template-columns: minmax(0, 1fr) repeat(3, max-content);\r\n  gap: 6px;\r\n  align-items: stretch;\r\n  margin-bottom: 12px;\r\n  min-width: 0;\n}\n.acu-plot-preset-panel__context-grid[data-v-57892bc1] {\r\n  display: grid;\r\n  grid-template-columns: repeat(2, minmax(0, 1fr));\r\n  gap: 12px;\r\n  margin-top: 12px;\n}\n.acu-plot-preset-panel__context-full[data-v-57892bc1] {\r\n  grid-column: 1 / -1;\n}\n.acu-plot-preset-panel__dynamic-preview[data-v-57892bc1] {\r\n  margin: 6px 0 0;\r\n  font-size: var(--acu-font-size-caption, 11px);\r\n  color: var(--acu-accent, var(--acu-text-2));\r\n  line-height: 1.4;\n}\n.acu-plot-preset-panel__dynamic-window-card[data-v-57892bc1] {\r\n  display: flex;\r\n  flex-direction: column;\r\n  gap: 10px;\r\n  padding: 12px;\r\n  border-radius: var(--acu-radius-md, 8px);\r\n  background: var(--acu-bg-1, rgba(255, 255, 255, 0.03));\r\n  border: 1px solid var(--acu-border-1, rgba(255, 255, 255, 0.08));\n}\n.acu-plot-preset-panel__dynamic-window-params[data-v-57892bc1] {\r\n  display: grid;\r\n  grid-template-columns: repeat(3, minmax(0, 1fr));\r\n  gap: 10px;\n}\n.acu-plot-preset-panel__dynamic-window-footer[data-v-57892bc1] {\r\n  display: flex;\r\n  flex-wrap: wrap;\r\n  align-items: center;\r\n  justify-content: space-between;\r\n  gap: 8px;\n}\n.acu-plot-preset-panel__dynamic-window-status[data-v-57892bc1] {\r\n  font-size: var(--acu-font-size-caption, 11px);\r\n  color: var(--acu-text-2);\n}\n.acu-plot-preset-panel__dynamic-window-actions[data-v-57892bc1] {\r\n  display: inline-flex;\r\n  flex-wrap: wrap;\r\n  gap: 6px;\n}\n@media (max-width: 640px) {\n.acu-plot-preset-panel__context-grid[data-v-57892bc1] {\r\n    grid-template-columns: 1fr;\n}\n.acu-plot-preset-panel__dynamic-window-params[data-v-57892bc1] {\r\n    grid-template-columns: 1fr;\n}\n}\r\n", "src/presentation-v2/components/PlotPresetPanel.vue#style-0-57892bc1");
+    var PlotPresetPanel_vue_vue_type_style_index_0_scoped_57892bc1_lang = null;
 
     const _hoisted_1$G = { class: "acu-text__value" };
     const _hoisted_2$A = { class: "acu-text__value" };
@@ -138648,21 +139075,26 @@ Expected function or array of functions, received type ${typeof value}.`
     const _hoisted_5$l = {
 	key: 0,
 	class: "acu-plot-preset-panel__dynamic-preview",
+	"data-acu-plot-preview": "recentExcludeFollowActiveWindow"
+    };
+    const _hoisted_6$k = {
+	key: 1,
+	class: "acu-plot-preset-panel__dynamic-preview",
 	"data-acu-plot-preview": "recentFixedExclude"
     };
-    const _hoisted_6$k = { class: "acu-plot-preset-panel__context-full acu-plot-preset-panel__dynamic-window-card" };
-    const _hoisted_7$h = {
+    const _hoisted_7$h = { class: "acu-plot-preset-panel__context-full acu-plot-preset-panel__dynamic-window-card" };
+    const _hoisted_8$g = {
 	key: 0,
 	class: "acu-plot-preset-panel__dynamic-preview",
 	"data-acu-plot-status": "tableSnapshotCache"
     };
-    const _hoisted_8$g = { class: "acu-plot-preset-panel__dynamic-window-params" };
-    const _hoisted_9$e = { class: "acu-plot-preset-panel__dynamic-window-footer" };
-    const _hoisted_10$e = {
+    const _hoisted_9$e = { class: "acu-plot-preset-panel__dynamic-window-params" };
+    const _hoisted_10$e = { class: "acu-plot-preset-panel__dynamic-window-footer" };
+    const _hoisted_11$d = {
 	class: "acu-plot-preset-panel__dynamic-window-status",
 	"data-acu-plot-status": "dynamicContextWindow"
     };
-    const _hoisted_11$d = { class: "acu-plot-preset-panel__dynamic-window-actions" };
+    const _hoisted_12$b = { class: "acu-plot-preset-panel__dynamic-window-actions" };
     function _sfc_render$G(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createBlock($setup["AcuPanel"], {
 		title: $setup.plotCopy.panels.preset.title,
@@ -138672,7 +139104,7 @@ Expected function or array of functions, received type ${typeof value}.`
 			key: 0,
 			variant: "neutral"
 		}, {
-			default: withCtx(() => [..._cache[15] || (_cache[15] = [createTextVNode(
+			default: withCtx(() => [..._cache[16] || (_cache[16] = [createTextVNode(
 				"使用默认预设",
 				-1
 				/* CACHED */
@@ -138685,7 +139117,7 @@ Expected function or array of functions, received type ${typeof value}.`
 				class: "acu-plot-preset-panel__status-line acu-v2-plot-page__status-line"
 			}, {
 				default: withCtx(() => [
-					_cache[19] || (_cache[19] = createTextVNode(
+					_cache[20] || (_cache[20] = createTextVNode(
 						" 当前聊天: ",
 						-1
 						/* CACHED */
@@ -138700,7 +139132,7 @@ Expected function or array of functions, received type ${typeof value}.`
 					$setup.store.defaultPresetName ? (openBlock(), createElementBlock(
 						Fragment,
 						{ key: 0 },
-						[_cache[16] || (_cache[16] = createTextVNode(
+						[_cache[17] || (_cache[17] = createTextVNode(
 							" · 全局默认: ",
 							-1
 							/* CACHED */
@@ -138716,11 +139148,11 @@ Expected function or array of functions, received type ${typeof value}.`
 					)) : (openBlock(), createElementBlock(
 						Fragment,
 						{ key: 1 },
-						[_cache[17] || (_cache[17] = createTextVNode(
+						[_cache[18] || (_cache[18] = createTextVNode(
 							" · 全局默认: ",
 							-1
 							/* CACHED */
-						)), _cache[18] || (_cache[18] = createBaseVNode(
+						)), _cache[19] || (_cache[19] = createBaseVNode(
 							"strong",
 							{ class: "acu-text__value" },
 							"默认预设",
@@ -138765,7 +139197,7 @@ Expected function or array of functions, received type ${typeof value}.`
 					accept: "application/json,.json",
 					onFile: $setup.onImportFile
 				}, {
-					default: withCtx(() => [..._cache[20] || (_cache[20] = [createBaseVNode(
+					default: withCtx(() => [..._cache[21] || (_cache[21] = [createBaseVNode(
 						"i",
 						{ class: "fa-solid fa-download" },
 						null,
@@ -138831,25 +139263,42 @@ Expected function or array of functions, received type ${typeof value}.`
 				createVNode($setup["AcuFormRow"], {
 					class: "acu-plot-preset-panel__context-full",
 					label: "固定排除（排除最新 N 条）",
-					hint: "支持非负整数（如 5，填 0 表示不排除）或含 X 的四则运算表达式（X = 当前活跃 AI 轮数，支持 + - * / 与括号，结果向下取整且不小于 0；如 X-2、X/2-1、(X-2)/2）。无论是否开启交火模式或触发向量召回，发给推进 AI 的纪要与本地直出均生效。"
+					hint: "支持非负整数（如 5，填 0 表示不排除）或含 X 的四则运算表达式（X = 当前活跃 AI 轮数，如 X-2、X/2-1）。开启「跟随活跃窗口自动排除」后，将严格按当前活跃窗口边界精确排除窗口内新增纪要（不受每 N 层填表节奏影响），既不参与检索也不注入 <recall> 编码。"
 				}, {
-					default: withCtx(() => [createVNode($setup["AcuInput"], {
-						"model-value": $setup.recentExclude.recentFixedExcludeInput.value,
-						type: "text",
-						placeholder: "如 5、X-2、X/2-1",
-						"data-acu-plot-field": "recentFixedExcludeCount",
-						"onUpdate:modelValue": _cache[5] || (_cache[5] = ($event) => $setup.recentExclude.preview($event)),
-						onChange: _cache[6] || (_cache[6] = ($event) => $setup.recentExclude.commit($event))
-					}, null, 8, ["model-value"]), $setup.recentExclude.resolvedExclude.value.mode === "dynamic" ? (openBlock(), createElementBlock(
-						"p",
-						_hoisted_5$l,
-						" 当前活跃 " + toDisplayString($setup.recentExclude.resolvedExclude.value.activeAiRounds) + " 轮 AI → 表达式 " + toDisplayString($setup.recentExclude.resolvedExclude.value.expression) + " 实际排除最新 " + toDisplayString($setup.recentExclude.resolvedExclude.value.count) + " 条纪要 ",
-						1
-						/* TEXT */
-					)) : createCommentVNode("v-if", true)]),
+					default: withCtx(() => [
+						createVNode($setup["AcuToggle"], {
+							"model-value": $setup.recentExclude.followActiveWindow.value,
+							label: "跟随活跃窗口自动排除（窗口内新增纪要不检索也不注入编码）",
+							"data-acu-plot-field": "recentExcludeFollowActiveWindow",
+							"onUpdate:modelValue": _cache[5] || (_cache[5] = ($event) => $setup.recentExclude.setFollowActiveWindow($event))
+						}, null, 8, ["model-value"]),
+						$setup.recentExclude.followActiveWindow.value ? (openBlock(), createElementBlock(
+							"p",
+							_hoisted_5$l,
+							toDisplayString($setup.recentExclude.activeWindowPreviewText.value),
+							1
+							/* TEXT */
+						)) : createCommentVNode("v-if", true),
+						createVNode($setup["AcuInput"], {
+							"model-value": $setup.recentExclude.recentFixedExcludeInput.value,
+							type: "text",
+							disabled: $setup.recentExclude.followActiveWindow.value,
+							placeholder: "如 5、X-2、X/2-1",
+							"data-acu-plot-field": "recentFixedExcludeCount",
+							"onUpdate:modelValue": _cache[6] || (_cache[6] = ($event) => $setup.recentExclude.preview($event)),
+							onChange: _cache[7] || (_cache[7] = ($event) => $setup.recentExclude.commit($event))
+						}, null, 8, ["model-value", "disabled"]),
+						!$setup.recentExclude.followActiveWindow.value && $setup.recentExclude.resolvedExclude.value.mode === "dynamic" ? (openBlock(), createElementBlock(
+							"p",
+							_hoisted_6$k,
+							" 当前活跃 " + toDisplayString($setup.recentExclude.resolvedExclude.value.activeAiRounds) + " 轮 AI → 表达式 " + toDisplayString($setup.recentExclude.resolvedExclude.value.expression) + " 实际排除最新 " + toDisplayString($setup.recentExclude.resolvedExclude.value.count) + " 条纪要 ",
+							1
+							/* TEXT */
+						)) : createCommentVNode("v-if", true)
+					]),
 					_: 1
 				}),
-				createBaseVNode("div", _hoisted_6$k, [
+				createBaseVNode("div", _hoisted_7$h, [
 					createVNode($setup["AcuFormRow"], {
 						label: "动态上下文窗口（缓存优化）",
 						hint: "活跃 AI 轮数未满 N 时只尾部追加以锁定前缀缓存；超过 N 或空闲超时后仅在提示词组装时批量省略旧楼层（含开场白）保留最新 M 轮，聊天界面 UI 保持全部正常显示。开启后请关闭酒馆原有的「去除远楼层」正则。"
@@ -138858,7 +139307,7 @@ Expected function or array of functions, received type ${typeof value}.`
 							"model-value": $setup.dynamicWindow.enabled.value,
 							label: "启用动态上下文窗口（满 N 轮截回 M 轮，仅隐藏提示词）",
 							"data-acu-plot-field": "dynamicContextWindowEnabled",
-							"onUpdate:modelValue": _cache[7] || (_cache[7] = ($event) => $setup.onToggleDynamicWindow($event))
+							"onUpdate:modelValue": _cache[8] || (_cache[8] = ($event) => $setup.onToggleDynamicWindow($event))
 						}, null, 8, ["model-value"])]),
 						_: 1
 					}),
@@ -138871,17 +139320,17 @@ Expected function or array of functions, received type ${typeof value}.`
 							disabled: !$setup.dynamicWindow.enabled.value,
 							label: "启用表格锁存快照与增量召回（旁路世界书）",
 							"data-acu-plot-field": "dynamicContextWindowTableSnapshotEnabled",
-							"onUpdate:modelValue": _cache[8] || (_cache[8] = ($event) => $setup.onToggleTableSnapshot($event))
+							"onUpdate:modelValue": _cache[9] || (_cache[9] = ($event) => $setup.onToggleTableSnapshot($event))
 						}, null, 8, ["model-value", "disabled"]), $setup.dynamicWindow.snapshotStats.value.active ? (openBlock(), createElementBlock(
 							"p",
-							_hoisted_7$h,
+							_hoisted_8$g,
 							toDisplayString($setup.dynamicWindow.snapshotStats.value.initialized ? `快照已锁存（锚点第 ${$setup.dynamicWindow.snapshotStats.value.anchorPromptStartIndex} 层，含 ${$setup.dynamicWindow.snapshotStats.value.snapshotIncludedRowCount} 条拆分/常驻行，当前区间增量召回 ${$setup.dynamicWindow.snapshotStats.value.floorRecallCount} 层）` : `快照待构建（锚点第 ${$setup.dynamicWindow.snapshotStats.value.anchorPromptStartIndex} 层，将在下次生成组装上下文时结合首轮召回构建并锁存，ACU 世界书已旁路）`),
 							1
 							/* TEXT */
 						)) : createCommentVNode("v-if", true)]),
 						_: 1
 					}),
-					createBaseVNode("div", _hoisted_8$g, [
+					createBaseVNode("div", _hoisted_9$e, [
 						createVNode($setup["AcuFormRow"], { label: "触发上限 N（AI 轮数）" }, {
 							default: withCtx(() => [createVNode($setup["AcuInput"], {
 								"model-value": $setup.dynamicWindow.maxAiRounds.value,
@@ -138889,7 +139338,7 @@ Expected function or array of functions, received type ${typeof value}.`
 								min: 2,
 								step: 1,
 								"data-acu-plot-field": "dynamicContextWindowMaxAiRounds",
-								onChange: _cache[9] || (_cache[9] = ($event) => $setup.dynamicWindow.commitMaxAiRounds($event))
+								onChange: _cache[10] || (_cache[10] = ($event) => $setup.dynamicWindow.commitMaxAiRounds($event))
 							}, null, 8, ["model-value"])]),
 							_: 1
 						}),
@@ -138900,7 +139349,7 @@ Expected function or array of functions, received type ${typeof value}.`
 								min: 1,
 								step: 1,
 								"data-acu-plot-field": "dynamicContextWindowKeepAiRounds",
-								onChange: _cache[10] || (_cache[10] = ($event) => $setup.dynamicWindow.commitKeepAiRounds($event))
+								onChange: _cache[11] || (_cache[11] = ($event) => $setup.dynamicWindow.commitKeepAiRounds($event))
 							}, null, 8, ["model-value"])]),
 							_: 1
 						}),
@@ -138911,25 +139360,25 @@ Expected function or array of functions, received type ${typeof value}.`
 								min: 0,
 								step: 1,
 								"data-acu-plot-field": "dynamicContextWindowIdleShrinkMinutes",
-								onChange: _cache[11] || (_cache[11] = ($event) => $setup.dynamicWindow.commitIdleShrinkMinutes($event))
+								onChange: _cache[12] || (_cache[12] = ($event) => $setup.dynamicWindow.commitIdleShrinkMinutes($event))
 							}, null, 8, ["model-value"])]),
 							_: 1
 						})
 					]),
-					createBaseVNode("div", _hoisted_9$e, [createBaseVNode(
+					createBaseVNode("div", _hoisted_10$e, [createBaseVNode(
 						"span",
-						_hoisted_10$e,
+						_hoisted_11$d,
 						" 当前活跃 " + toDisplayString($setup.dynamicWindow.stats.value.activeAiRounds) + " / " + toDisplayString($setup.dynamicWindow.maxAiRounds.value) + " 轮 AI（共 " + toDisplayString($setup.dynamicWindow.stats.value.activeFloorCount) + " 层，提示词已省略前 " + toDisplayString($setup.dynamicWindow.stats.value.promptExcludedFloorCount) + " 层） ",
 						1
 						/* TEXT */
-					), createBaseVNode("div", _hoisted_11$d, [
+					), createBaseVNode("div", _hoisted_12$b, [
 						createVNode($setup["AcuButton"], {
 							size: "sm",
 							variant: "default",
 							"data-acu-plot-action": "shrinkNow",
 							onClick: $setup.onShrinkNow
 						}, {
-							default: withCtx(() => [..._cache[21] || (_cache[21] = [createTextVNode(
+							default: withCtx(() => [..._cache[22] || (_cache[22] = [createTextVNode(
 								" 立即收缩 ",
 								-1
 								/* CACHED */
@@ -138942,7 +139391,7 @@ Expected function or array of functions, received type ${typeof value}.`
 							"data-acu-plot-action": "recalculateWindow",
 							onClick: $setup.onRecalculateWindow
 						}, {
-							default: withCtx(() => [..._cache[22] || (_cache[22] = [createTextVNode(
+							default: withCtx(() => [..._cache[23] || (_cache[23] = [createTextVNode(
 								" 重算窗口 ",
 								-1
 								/* CACHED */
@@ -138955,7 +139404,7 @@ Expected function or array of functions, received type ${typeof value}.`
 							"data-acu-plot-action": "restoreAll",
 							onClick: $setup.onRestoreAll
 						}, {
-							default: withCtx(() => [..._cache[23] || (_cache[23] = [createTextVNode(
+							default: withCtx(() => [..._cache[24] || (_cache[24] = [createTextVNode(
 								" 重置窗口 ",
 								-1
 								/* CACHED */
@@ -138984,12 +139433,12 @@ Expected function or array of functions, received type ${typeof value}.`
 				onClose: $setup.management.closeDrawer,
 				onBack: $setup.management.backToManage,
 				onOpenCreate: $setup.management.openCreate,
-				onOpenEdit: _cache[12] || (_cache[12] = ($event) => $setup.management.openEdit($event)),
-				onSetDefault: _cache[13] || (_cache[13] = ($event) => $setup.store.setDefaultPreset($event)),
+				onOpenEdit: _cache[13] || (_cache[13] = ($event) => $setup.management.openEdit($event)),
+				onSetDefault: _cache[14] || (_cache[14] = ($event) => $setup.store.setDefaultPreset($event)),
 				onDelete: $setup.onDelete,
 				onExport: $setup.onExport,
 				onSave: $setup.management.saveDraft,
-				onUpdateName: _cache[14] || (_cache[14] = ($event) => $setup.management.draftMeta.name = $event),
+				onUpdateName: _cache[15] || (_cache[15] = ($event) => $setup.management.draftMeta.name = $event),
 				onUpdateContextExtractRules: $setup.management.setContextExtractRules,
 				onUpdateContextExcludeRules: $setup.management.setContextExcludeRules,
 				onUpdateTaskApiOverride: $setup.onTaskApiOverride,
@@ -139024,7 +139473,7 @@ Expected function or array of functions, received type ${typeof value}.`
 		_: 1
 	}, 8, ["title", "description"]);
     }
-    var PlotPresetPanel = /*#__PURE__*/ _export_sfc(_sfc_main$G, [["render", _sfc_render$G], ["__scopeId", "data-v-b4847347"]]);
+    var PlotPresetPanel = /*#__PURE__*/ _export_sfc(_sfc_main$G, [["render", _sfc_render$G], ["__scopeId", "data-v-57892bc1"]]);
 
     var _sfc_main$F = /*@__PURE__*/ defineComponent({
         __name: 'TablePresetDrawer',

@@ -579,6 +579,10 @@ export   function loadSettings_ACU() {
                   vectorConfig.recentFixedExcludeExpression = String((defaultVectorMemoryConfig_ACU as any).recentFixedExcludeExpression ?? '');
                   shouldPersistSettingsAfterLoad_ACU = true;
               }
+              if (typeof vectorConfig.recentExcludeFollowActiveWindow !== 'boolean') {
+                  vectorConfig.recentExcludeFollowActiveWindow = (defaultVectorMemoryConfig_ACU as any).recentExcludeFollowActiveWindow === true;
+                  shouldPersistSettingsAfterLoad_ACU = true;
+              }
               if (typeof vectorConfig.dynamicContextWindowEnabled !== 'boolean') {
                   vectorConfig.dynamicContextWindowEnabled = (defaultVectorMemoryConfig_ACU as any).dynamicContextWindowEnabled === true;
                   shouldPersistSettingsAfterLoad_ACU = true;

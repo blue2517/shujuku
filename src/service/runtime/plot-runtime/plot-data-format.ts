@@ -96,7 +96,7 @@ import { getIsolationPrefix_ACU } from '../../worldbook/injection-engine';
   /** [剧情推进专用] $5 只注入"总体大纲"表（含表头） */
   export function formatOutlineTableForPlot_ACU(
     allTablesJson: any,
-    options: { excludeRecentCount?: number } = {},
+    options: { excludeRecentCount?: number; excludeIndexCodes?: string[] } = {},
   ) {
     try {
       if (!allTablesJson || typeof allTablesJson !== 'object') {
@@ -114,10 +114,18 @@ import { getIsolationPrefix_ACU } from '../../worldbook/injection-engine';
       out += headers.length ? `Columns: ${headers.join(', ')}\n` : 'Columns: (无表头)\n';
 
       const allRows = outline.content.slice(1).filter((r: any) => Array.isArray(r));
+      const excludeCodeSet = new Set(
+        (Array.isArray(options?.excludeIndexCodes) ? options.excludeIndexCodes : [])
+          .map(code => String(code ?? '').trim().toUpperCase())
+          .filter(Boolean),
+      );
       const excludeRecentCount = Math.max(0, Math.floor(Number(options?.excludeRecentCount) || 0));
-      const rows = excludeRecentCount > 0
-        ? allRows.slice(0, Math.max(0, allRows.length - excludeRecentCount))
-        : allRows;
+      let rows = allRows;
+      if (excludeCodeSet.size > 0) {
+        rows = allRows.filter((row: any) => !row.slice(1).some((cell: any) => excludeCodeSet.has(String(cell ?? '').trim().toUpperCase())));
+      } else if (excludeRecentCount > 0) {
+        rows = allRows.slice(0, Math.max(0, allRows.length - excludeRecentCount));
+      }
       if (rows.length === 0) {
         out += '(无数据行)\n';
         return out;
@@ -143,7 +151,7 @@ import { getIsolationPrefix_ACU } from '../../worldbook/injection-engine';
   /** [剧情推进专用] $5 从纪要表本地数据读取概要和编码索引两列 */
   export function formatSummaryIndexForPlot_ACU(
     allTablesJson: any,
-    options: { excludeRecentCount?: number } = {},
+    options: { excludeRecentCount?: number; excludeIndexCodes?: string[] } = {},
   ) {
     try {
       if (!allTablesJson || typeof allTablesJson !== 'object') {
@@ -184,10 +192,18 @@ import { getIsolationPrefix_ACU } from '../../worldbook/injection-engine';
       out += `Columns: 概要, 编码索引\n`;
 
       const allRows = summaryTable.content.slice(1).filter((r: any) => Array.isArray(r));
+      const excludeCodeSet = new Set(
+        (Array.isArray(options?.excludeIndexCodes) ? options.excludeIndexCodes : [])
+          .map(code => String(code ?? '').trim().toUpperCase())
+          .filter(Boolean),
+      );
       const excludeRecentCount = Math.max(0, Math.floor(Number(options?.excludeRecentCount) || 0));
-      const rows = excludeRecentCount > 0
-        ? allRows.slice(0, Math.max(0, allRows.length - excludeRecentCount))
-        : allRows;
+      let rows = allRows;
+      if (excludeCodeSet.size > 0) {
+        rows = allRows.filter((row: any) => !excludeCodeSet.has(String(row[indexColIdx] ?? '').trim().toUpperCase()));
+      } else if (excludeRecentCount > 0) {
+        rows = allRows.slice(0, Math.max(0, allRows.length - excludeRecentCount));
+      }
       if (rows.length === 0) {
         out += '(无数据行)\n';
         return { success: true, content: out };
@@ -225,7 +241,7 @@ import { getIsolationPrefix_ACU } from '../../worldbook/injection-engine';
    */
   export function formatSummaryRowsForPlotByColumns_ACU(
     allTablesJson: any,
-    options: { columns?: string[]; filterIndexCodes?: string[] | null; excludeRecentCount?: number } = {},
+    options: { columns?: string[]; filterIndexCodes?: string[] | null; excludeRecentCount?: number; excludeIndexCodes?: string[] } = {},
   ): { success: boolean; content: string; rowCount: number } {
     try {
       if (!allTablesJson || typeof allTablesJson !== 'object') {
@@ -262,14 +278,20 @@ import { getIsolationPrefix_ACU } from '../../worldbook/injection-engine';
         : null;
 
       const allDataRows = summaryTable.content.slice(1).filter((r: any) => Array.isArray(r));
+      const excludeCodeSet = new Set(
+        (Array.isArray(options.excludeIndexCodes) ? options.excludeIndexCodes : [])
+          .map(code => String(code ?? '').trim().toUpperCase())
+          .filter(Boolean),
+      );
       const excludeRecentCount = Math.max(0, Math.floor(Number(options.excludeRecentCount) || 0));
-      const dataRows = (!filterSet && excludeRecentCount > 0)
+      const dataRows = (!filterSet && excludeCodeSet.size === 0 && excludeRecentCount > 0)
         ? allDataRows.slice(0, Math.max(0, allDataRows.length - excludeRecentCount))
         : allDataRows;
       const blocks: string[] = [];
       for (const row of dataRows) {
         const indexCode = String(row[indexColIdx] ?? '').trim();
         if (!indexCode) continue;
+        if (excludeCodeSet.size > 0 && excludeCodeSet.has(indexCode.toUpperCase())) continue;
         if (filterSet && !filterSet.has(indexCode)) continue;
 
         const fieldLines: string[] = [];
@@ -368,7 +390,7 @@ import { getIsolationPrefix_ACU } from '../../worldbook/injection-engine';
     const excludeRecentCount = Math.max(0, Math.floor(Number(options.excludeRecentCount) || 0));
     const excludeCodeSet = new Set(
       (Array.isArray(options.excludeIndexCodes) ? options.excludeIndexCodes : [])
-        .map(code => String(code ?? '').trim())
+        .map(code => String(code ?? '').trim().toUpperCase())
         .filter(Boolean),
     );
     if (excludeRecentCount <= 0 && excludeCodeSet.size === 0) return content;
@@ -390,7 +412,7 @@ import { getIsolationPrefix_ACU } from '../../worldbook/injection-engine';
     const dropIndices = new Set<number>();
     if (excludeCodeSet.size > 0) {
       for (const rowLineIdx of dataRowIndices) {
-        const cells = lines[rowLineIdx].split('|').slice(1, -1).map(cell => cell.trim());
+        const cells = lines[rowLineIdx].split('|').slice(1, -1).map(cell => cell.trim().toUpperCase());
         if (cells.some(cell => excludeCodeSet.has(cell))) {
           dropIndices.add(rowLineIdx);
         }

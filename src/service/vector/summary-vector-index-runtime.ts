@@ -7,6 +7,7 @@ import { stripAngleBracketsInsideThinkingBlocks_ACU } from '../../shared/thinkin
 import { normalizeSummaryVectorIndexScope_ACU, normalizeSummaryVectorIsolationKey_ACU } from '../../shared/summary-vector-index-scope';
 import { getChatArray_ACU } from '../chat/chat-service';
 import { resolveEffectiveRecentExcludeCount_ACU } from '../runtime/dynamic-context-window';
+import { resolveActiveWindowExcludedChronicleCodes_ACU } from '../runtime/active-window-chronicle-exclude';
 import { callAIWithPreset_ACU } from '../ai/api-call';
 import { getCurrentWorldbookConfig_ACU } from '../settings/settings-readers';
 import { globalMeta_ACU } from '../../data/repositories/profile-repo';
@@ -914,17 +915,28 @@ export async function processSummaryVectorIndexBeforeGeneration_ACU(
         isolationKey: normalizeSummaryVectorIsolationKey_ACU(latestLayer?.isolationKey ?? state.manifest?.isolationKey),
     };
 
-    // ── 固定排除最近 X 条（近期正文已在上下文中，不参与检索也不注入；支持 X / X-N 动态表达式） + TopK 召回上限 ──
-    const resolvedRecentExclude = resolveEffectiveRecentExcludeCount_ACU({
-        recentFixedExcludeCount: config.summaryIndexRecentFixedExcludeCount,
-        recentFixedExcludeExpression: (config as any).recentFixedExcludeExpression,
+    // ── 固定排除最近 X 条（或跟随活跃窗口排除窗口内新增纪要，近期正文已在上下文中，不参与检索也不注入） + TopK 召回上限 ──
+    const activeWindowExclude = await resolveActiveWindowExcludedChronicleCodes_ACU({
+        configInput: config,
     });
-    const rawRecentExcludeCount = resolvedRecentExclude.count;
-    const recentExcludedCount = Math.min(rawRecentExcludeCount, rows.length);
-    const rowsSortedByOrderDesc = [...rows].sort(
-        (left, right) => (Number(right.rowOrder) || 0) - (Number(left.rowOrder) || 0),
-    );
-    const recentExcludedRows = rowsSortedByOrderDesc.slice(0, recentExcludedCount);
+    let recentExcludedRows: typeof rows = [];
+    if (activeWindowExclude.active) {
+        const excludedCodeSet = new Set(
+            activeWindowExclude.excludedCodes.map((c) => String(c ?? '').trim().toUpperCase()).filter(Boolean),
+        );
+        recentExcludedRows = rows.filter((row) => excludedCodeSet.has(String(row.indexCode || '').trim().toUpperCase()));
+    } else {
+        const resolvedRecentExclude = resolveEffectiveRecentExcludeCount_ACU({
+            recentFixedExcludeCount: config.summaryIndexRecentFixedExcludeCount,
+            recentFixedExcludeExpression: (config as any).recentFixedExcludeExpression,
+        });
+        const rawRecentExcludeCount = resolvedRecentExclude.count;
+        const recentExcludedCount = Math.min(rawRecentExcludeCount, rows.length);
+        const rowsSortedByOrderDesc = [...rows].sort(
+            (left, right) => (Number(right.rowOrder) || 0) - (Number(left.rowOrder) || 0),
+        );
+        recentExcludedRows = rowsSortedByOrderDesc.slice(0, recentExcludedCount);
+    }
     const recentExcludedRowKeys = new Set(recentExcludedRows.map((row) => row.rowKey));
     const effectiveVectorTopK = config.topK;
     // 较早的历史行（排除最近 N 条后的候选池）

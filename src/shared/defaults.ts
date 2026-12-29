@@ -218,6 +218,7 @@ export const defaultVectorMemoryConfig_ACU = {
   archiveWithoutSummary: false,
   recentFixedExcludeCount: 5,
   recentFixedExcludeExpression: '',
+  recentExcludeFollowActiveWindow: false,
   dynamicContextWindowEnabled: false,
   dynamicContextWindowMaxAiRounds: 15,
   dynamicContextWindowKeepAiRounds: 5,
