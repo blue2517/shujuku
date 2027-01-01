@@ -37,7 +37,7 @@ defineProps<{
 }
 .acu-form-row :deep(textarea) {
   min-height: unset;
-  resize: none;
+  resize: vertical;
 }
 .acu-form-row :deep(select) {
   appearance: none;

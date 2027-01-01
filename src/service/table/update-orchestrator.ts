@@ -69,7 +69,7 @@ import type { TableMutationOperationV2_ACU } from './storage-frame-v2-types';
 import { applySqlEditsToTableDataSnapshot_ACU, assertNoHiddenPhysicalColumnMutations_ACU, buildSqlSheetBatchOperations_ACU, captureSqlTableApplyScope_ACU, extractTableNamesFromStatements, mapSqlTableNamesToSheetKeys_ACU, normalizeSqlStatementsForRuntimeLog_ACU, rebindSqlMutationIdentifiers_ACU, splitSqlStatements, SqlRowIdMaterializationError_ACU, SqlRuntimeSchemaInvalidError_ACU, SqlRuntimeSchemaStaleError_ACU, SqlRuntimeSnapshotError_ACU } from './sql-table-service';
 import { hasStructuralReplayCompatibilityRepairs_ACU, hasUnanchoredReplayArtifactsForChatV2_ACU, loadTableStateFromFramesV2Detailed_ACU } from './storage-frame-v2-replay';
 import { ensureStorageProviderReady_ACU, getStorageProvider, reloadStorageProvider } from './table-storage-strategy';
-import { applySpecialIndexSequenceToSummaryTables_ACU } from '../runtime/helpers-remaining';
+import { applySpecialIndexSequenceToSummaryTables_ACU, isSpecialIndexLockEnabled_ACU } from '../runtime/helpers-remaining';
 import { isSameSheetHeader_ACU } from '../template/guide-metadata-overlay';
 import { captureTableRuntimeRevisionForWriteSet_ACU } from './table-write-transaction';
 import { runTableUpdateCommit_ACU, type TableUpdateCommitErrorCategory_ACU } from './table-update-commit';
@@ -269,6 +269,58 @@ function capturePromptMessageSnapshot_ACU(messages: any[]): any[] {
     });
 }
 
+function resolveSpecialIndexLockedSheetKeys_ACU(
+    ...sources: Array<Record<string, any> | null | undefined>
+): string[] {
+    const lockedKeys = new Set<string>();
+    for (const source of sources) {
+        if (!source || typeof source !== 'object') continue;
+        for (const sheetKey of Object.keys(source)) {
+            if (!sheetKey.startsWith('sheet_')) continue;
+            const table = source[sheetKey];
+            if (!table || typeof table !== 'object') continue;
+            if (!isSummaryOrOutlineTable_ACU(String(table.name || ''))) continue;
+            if (isSpecialIndexLockEnabled_ACU(sheetKey)) {
+                lockedKeys.add(sheetKey);
+            }
+        }
+    }
+    return [...lockedKeys].sort();
+}
+
+async function captureSqlApplyScopeForCurrentRuntime_ACU(
+    liveChat: any[],
+    isolationKey: string,
+): Promise<SqlTableApplyScope_ACU> {
+    let runtimeData: TableDataObject_ACU | null = null;
+    let runtimeSchemaFailure: SqlTableApplyScope_ACU['runtimeSchemaFailure'] | undefined;
+    try {
+        const provider = await ensureStorageProviderReady_ACU();
+        if (provider.mode !== 'sqlite') {
+            runtimeSchemaFailure = { code: 'provider_unavailable', message: 'SQLite 模式需要 SQLite provider，当前未就绪。' };
+        } else {
+            runtimeData = provider.getCurrentData();
+            if (!runtimeData) {
+                runtimeSchemaFailure = { code: 'SQL_RUNTIME_SCHEMA_INVALID_ACU', message: 'SQLite runtime 未导出表格数据，无法冻结 schema。' };
+            }
+        }
+    } catch (e: any) {
+        runtimeSchemaFailure = { code: 'provider_unavailable', message: `SQLite 运行时未就绪，已阻止本轮填表：${String(e?.message || e)}` };
+    }
+    let sqlApplyScope = captureSqlTableApplyScope_ACU({ chat: liveChat, isolationKey, runtimeData });
+    const specialIndexLockedSheetKeys = resolveSpecialIndexLockedSheetKeys_ACU(
+        sqlApplyScope.templateData,
+        runtimeData as Record<string, any> | null,
+    );
+    if (specialIndexLockedSheetKeys.length > 0) {
+        sqlApplyScope = { ...sqlApplyScope, specialIndexLockedSheetKeys };
+    }
+    if (runtimeSchemaFailure) {
+        sqlApplyScope = { ...sqlApplyScope, runtimeSchemaFailure };
+    }
+    return sqlApplyScope;
+}
+
 /**
  * AI 请求前捕获请求级执行作用域：
  * - 模板上下文（stripped / with rows / active sheet keys）
@@ -290,28 +342,9 @@ async function captureFillExecutionScope_ACU(
     const isolationKey = getCurrentIsolationKey_ACU();
     const liveChat = getChatArray_ACU() || [];
     const promptMessages = capturePromptMessageSnapshot_ACU(liveChat);
-    let sqlApplyScope: SqlTableApplyScope_ACU | undefined;
-    if (isSqliteMode()) {
-        let runtimeData: TableDataObject_ACU | null = null;
-        let runtimeSchemaFailure: SqlTableApplyScope_ACU['runtimeSchemaFailure'] | undefined;
-        try {
-            const provider = await ensureStorageProviderReady_ACU();
-            if (provider.mode !== 'sqlite') {
-                runtimeSchemaFailure = { code: 'provider_unavailable', message: 'SQLite 模式需要 SQLite provider，当前未就绪。' };
-            } else {
-                runtimeData = provider.getCurrentData();
-                if (!runtimeData) {
-                    runtimeSchemaFailure = { code: 'SQL_RUNTIME_SCHEMA_INVALID_ACU', message: 'SQLite runtime 未导出表格数据，无法冻结 schema。' };
-                }
-            }
-        } catch (e: any) {
-            runtimeSchemaFailure = { code: 'provider_unavailable', message: `SQLite 运行时未就绪，已阻止本轮填表：${String(e?.message || e)}` };
-        }
-        sqlApplyScope = captureSqlTableApplyScope_ACU({ chat: liveChat, isolationKey, runtimeData });
-        if (runtimeSchemaFailure) {
-            sqlApplyScope = { ...sqlApplyScope, runtimeSchemaFailure };
-        }
-    }
+    const sqlApplyScope = isSqliteMode()
+        ? await captureSqlApplyScopeForCurrentRuntime_ACU(liveChat, isolationKey)
+        : undefined;
     const templateScope = sqlApplyScope
         ? buildTemplateScopeFromData_ACU(sqlApplyScope.templateData)
         : resolveTemplateScope_ACU(isolationKey);
@@ -1631,6 +1664,10 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
                     targetSheetKeys: response.job.targetSheetKeys,
                     requireSheetScopedOperations: true,
                     allowSingleTargetFallback: true,
+                    specialIndexLockedSheetKeys: resolveSpecialIndexLockedSheetKeys_ACU(
+                        capturedSqlApplyScope?.templateData,
+                        workingTableData,
+                    ),
                 },
             );
             if (parseResult?.success && parseResult.workingData) {
@@ -1859,6 +1896,10 @@ async function processGroupedRuntimeChunkCore_ACU(
         skipWriteTargetAdmission?: boolean;
         /** 提交模式：stage_only 只更新 run 级 staging workingData，不写聊天 V2 frame。 */
         commitMode?: 'persist_v2' | 'stage_only';
+        /** stage_only 模式下由上层 run 传入的前序累计 staging 快照，供多段/多批上下文延续。 */
+        stagedBaseData?: Record<string, any> | null;
+        /** stage_only 模式下允许从 staging 快照叠加回基底的目标表集合（避免跨 wave 丢失前表 staging 结果）。 */
+        stagedTargetSheetKeys?: readonly string[];
         performanceRunId?: string;
         performanceParentSpanId?: string;
     } = {}
@@ -1991,6 +2032,9 @@ async function processGroupedRuntimeChunkCore_ACU(
     const isStopped = () => options.abortController?.signal.aborted === true || (options.respectGlobalStop !== false && wasStoppedByUser_ACU);
     let committedBucketCount = 0;
     let aborted = false;
+    let latestStagedData: Record<string, any> | null = options.commitMode === 'stage_only'
+        ? cloneTableDataSnapshot_ACU(options.stagedBaseData || null)
+        : null;
     for (let bucketIndex = 0; bucketIndex < orderedBuckets.length; bucketIndex++) {
         if (isStopped()) {
             aborted = true;
@@ -1998,6 +2042,12 @@ async function processGroupedRuntimeChunkCore_ACU(
         }
         const bucket = orderedBuckets[bucketIndex];
         const maxBucketRetries = Math.max(1, Number(settings_ACU.tableMaxRetries) || 3);
+        // 多批追平/重填时，前一 bucket 已把新行写入 live SQLite；后续 bucket 必须重新冻结
+        // live SQLite 的 runtimeData 与 schema，否则 prepareAIInput_ACU 会持续复用批前陈旧快照，
+        // 导致第一批填表结果不进入第二批上下文。
+        const bucketSqlApplyScope = (isSqliteMode() && committedBucketCount > 0)
+            ? await captureSqlApplyScopeForCurrentRuntime_ACU(getChatArray_ACU() || [], executionScope.isolationKey)
+            : executionScope.sqlApplyScope;
         let retryUnifiedError: string | null = null;
         let bucketSucceeded = false;
         // 阶段 G1：bucket 重试循环外持有 request-scoped replay evidence。
@@ -2060,9 +2110,23 @@ async function processGroupedRuntimeChunkCore_ACU(
                 firstError = firstError || (error instanceof Error ? error.message : String(error));
                 break;
             }
+            const bucketSheetKeys = [...new Set(bucket.plannedJobs.flatMap(job => job.group.sheetKeys || []))].sort();
+            if (options.commitMode === 'stage_only' && latestStagedData) {
+                const stagedOverlayKeys = new Set<string>(bucketSheetKeys);
+                if (Array.isArray(options.stagedTargetSheetKeys)) {
+                    for (const key of options.stagedTargetSheetKeys) {
+                        if (typeof key === 'string' && key.startsWith('sheet_')) stagedOverlayKeys.add(key);
+                    }
+                }
+                for (const sheetKey of stagedOverlayKeys) {
+                    const stagedSheet = latestStagedData[sheetKey];
+                    if (stagedSheet && typeof stagedSheet === 'object') {
+                        mergedBatchData[sheetKey] = JSON.parse(JSON.stringify(stagedSheet));
+                    }
+                }
+            }
             _set_currentJsonTableData_ACU(mergedBatchData);
             const baseSnapshot = JSON.parse(JSON.stringify(mergedBatchData));
-            const bucketSheetKeys = [...new Set(bucket.plannedJobs.flatMap(job => job.group.sheetKeys || []))].sort();
             const baseRevision = captureTableRuntimeRevisionForWriteSet_ACU(
                 buildWriteSetForSheetKeys_ACU(bucketSheetKeys, baseSnapshot),
                 { chatKey: executionScope.chatKey, isolationKey: executionScope.isolationKey },
@@ -2108,7 +2172,7 @@ async function processGroupedRuntimeChunkCore_ACU(
                     chatKey: executionScope.chatKey,
                     isolationKey: executionScope.isolationKey,
                     templateScope: executionScope.templateScope,
-                    sqlApplyScope: executionScope.sqlApplyScope,
+                    sqlApplyScope: bucketSqlApplyScope,
                     performanceRunId: options.performanceRunId,
                     performanceParentSpanId: options.performanceParentSpanId,
                 });
@@ -2270,13 +2334,16 @@ async function processGroupedRuntimeChunkCore_ACU(
                 chatKey: executionScope.chatKey,
                 isolationKey: executionScope.isolationKey,
                 templateScope: executionScope.templateScope,
-                sqlApplyScope: executionScope.sqlApplyScope,
+                sqlApplyScope: bucketSqlApplyScope,
                 manualCatchUpRunId: options.manualCatchUpRunId,
                 commitMode: options.commitMode,
                 performanceRunId: options.performanceRunId,
                 performanceParentSpanId: options.performanceParentSpanId,
             });
             if (applyResult.success) {
+                if (options.commitMode === 'stage_only' && applyResult.tableData) {
+                    latestStagedData = cloneTableDataSnapshot_ACU(applyResult.tableData);
+                }
                 const nextCommittedBucketCount = committedBucketCount + 1;
                 options.onBucketCommitted?.({
                     saveTargetIndex: bucket.saveTargetIndex,
@@ -2498,6 +2565,8 @@ export async function executeAutoFillStagingGroups_ACU(
                 abortController: options.abortController,
                 respectGlobalStop: options.respectGlobalStop,
                 commitMode: 'stage_only',
+                stagedBaseData: stagingRun?.stagedWorkingData ?? null,
+                stagedTargetSheetKeys: stagingRun?.targetSheetKeys,
                 replaceExistingIncremental: true,
                 syncAfterCommit: false,
                 onProgress: options.onProgress,
@@ -3868,7 +3937,11 @@ export async function orchestrateManualCatchUp_ACU(
                     abortController: options.abortController,
                     respectGlobalStop: false,
                     manualCatchUpRun: true,
-                    ...(isPreBoundarySegment ? { commitMode: 'stage_only' as const } : {}),
+                    ...(isPreBoundarySegment ? {
+                        commitMode: 'stage_only' as const,
+                        stagedBaseData: stagingRun?.stagedWorkingData ?? null,
+                        stagedTargetSheetKeys: stagingRun?.targetSheetKeys,
+                    } : {}),
                     replaceExistingIncremental: true,
                     syncAfterCommit: false,
                     onProgress: event => options.onProgress?.({
@@ -4608,6 +4681,8 @@ export async function orchestrateManualUpdate_ACU(
                                 skipWriteTargetAdmission: true,
                                 replaceExistingIncremental: false,
                                 commitMode: 'stage_only',
+                                stagedBaseData: stagingRun?.stagedWorkingData ?? null,
+                                stagedTargetSheetKeys: stagingRun?.targetSheetKeys,
                                 syncAfterCommit: false,
                             });
                             committedBucketCount += preResult.committedBucketCount;

@@ -56114,6 +56114,243 @@ $CONTENT
             return `${statement.slice(0, target.end)} (row_id, ${businessColumns.join(', ')}) VALUES ${materializedTuples.join(', ')}`;
         });
     }
+    function formatSummaryIndexCodeForSql_ACU(num) {
+        const n = Math.max(1, Math.trunc(num) || 1);
+        return `AM${String(n).padStart(4, '0')}`;
+    }
+    function resolveSpecialIndexColumnSourceIndex_ACU(table) {
+        if (!table || !Array.isArray(table.content) || !Array.isArray(table.content[0]))
+            return -1;
+        const headers = table.content[0].slice(1);
+        if (headers.length === 0)
+            return -1;
+        let idx = headers.findIndex((header) => typeof header === 'string' && /编码|索引/.test(header));
+        if (idx === -1)
+            idx = headers.length - 1;
+        return idx + 1;
+    }
+    function resolveSpecialIndexSpecsByPhysicalTable_ACU(tableData, specialIndexLockedSheetKeys) {
+        const result = new Map();
+        if (!tableData || typeof tableData !== 'object')
+            return result;
+        if (!Array.isArray(specialIndexLockedSheetKeys) || specialIndexLockedSheetKeys.length === 0)
+            return result;
+        const lockedSet = new Set(specialIndexLockedSheetKeys.filter((key) => typeof key === 'string' && key.startsWith('sheet_')));
+        if (lockedSet.size === 0)
+            return result;
+        const physicalNameBySheetKey = resolvePhysicalTableNames_ACU(tableData);
+        for (const sheetKey of lockedSet) {
+            const table = tableData[sheetKey];
+            const physicalTableName = physicalNameBySheetKey.get(sheetKey);
+            if (!table || !physicalTableName)
+                continue;
+            const sourceIndex = resolveSpecialIndexColumnSourceIndex_ACU(table);
+            if (sourceIndex <= 0)
+                continue;
+            const projection = getSheetColumnProjection_ACU(table);
+            const visibleSourceIndexes = new Set(projection.visibleColumns.map(column => column.sourceIndex));
+            if (!visibleSourceIndexes.has(sourceIndex))
+                continue;
+            const runtimeSchema = getRuntimeEffectiveSchema_ACU(table);
+            const mappings = Array.isArray(runtimeSchema?.columnMap?.mappings)
+                ? runtimeSchema.columnMap.mappings
+                : resolveEffectiveDDL(table, table.uid || sheetKey, physicalTableName).columnMap.mappings;
+            const mapping = mappings.find(item => item.sourceIndex === sourceIndex);
+            const sqlColName = mapping?.sqlName?.trim() || '';
+            if (!sqlColName || sqlColName.toLowerCase() === 'row_id')
+                continue;
+            const rows = Array.isArray(table.content) ? table.content.slice(1) : [];
+            const usedCodes = new Set();
+            for (const row of rows) {
+                if (!Array.isArray(row))
+                    continue;
+                const code = String(row[sourceIndex] ?? '').trim();
+                if (code)
+                    usedCodes.add(code);
+            }
+            result.set(physicalTableName.toLowerCase(), {
+                sheetKey,
+                physicalTableName,
+                sqlColName,
+                normalizedSqlColName: sqlColName.toLowerCase(),
+                sourceIndex,
+                existingRowCount: rows.length,
+                usedCodes,
+            });
+        }
+        return result;
+    }
+    /**
+     * 在执行前为启用「编码索引自动编号」（specialIndexLock）的纪要/大纲表物化普通 INSERT 的编码列：
+     * - 若 AI 输出了重复或跳号的编码（如多批并发/追平时重复输出 AM0001），自动改写为下一个未占用的顺序编码；
+     * - 若 AI 省略了编码列，自动补齐该列与编码值；
+     * - 改写后的 SQL 同步进入 materializedSqlTexts 与 V2 sql_sheet_batch 回放日志，确保 live SQLite 与回放一致。
+     */
+    function materializeSpecialIndexCodesForSqlInserts_ACU(statements, tableData, specialIndexLockedSheetKeys) {
+        const specsByTable = resolveSpecialIndexSpecsByPhysicalTable_ACU(tableData, specialIndexLockedSheetKeys);
+        if (specsByTable.size === 0)
+            return statements;
+        const nextSeqByTable = new Map();
+        const usedCodesByTable = new Map();
+        for (const [tableKey, spec] of specsByTable.entries()) {
+            nextSeqByTable.set(tableKey, spec.existingRowCount + 1);
+            usedCodesByTable.set(tableKey, new Set(spec.usedCodes));
+        }
+        return statements.map((statement, statementIndex) => {
+            const tokens = tokenizeSqlMutationIdentifiers_ACU(statement);
+            const actionIndex = getSqlMutationActionIndex_ACU(tokens);
+            const action = tokens[actionIndex];
+            if (actionIndex !== 0 || !isSqlMutationKeyword_ACU(action, 'INSERT'))
+                return statement;
+            if (isSqlMutationKeyword_ACU(tokens[actionIndex + 1], 'OR'))
+                return statement;
+            const target = getSqlMutationTargetToken_ACU(statement, tokens);
+            const tableKey = target.value.toLowerCase();
+            const spec = specsByTable.get(tableKey);
+            if (!spec)
+                return statement;
+            const suffix = statement.slice(target.end).trim();
+            if (!suffix.startsWith('('))
+                return statement;
+            const columnList = extractSqlInsertColumns_ACU(statement, tokens, target, `AI INSERT 第 ${statementIndex + 1} 条`);
+            const valuesText = statement.slice(columnList.closingParenEnd).trim();
+            if (!/^VALUES\b/i.test(valuesText))
+                return statement;
+            const tupleText = valuesText.slice('VALUES'.length).trim();
+            const tuples = splitTopLevelSqlList_ACU(tupleText, `AI INSERT 第 ${statementIndex + 1} 条 VALUES`);
+            const codeColPos = columnList.columns.findIndex(column => column.normalized === spec.normalizedSqlColName);
+            const rawColumns = columnList.columns.map(column => column.raw);
+            const nextColumns = codeColPos >= 0 ? rawColumns : [...rawColumns, spec.sqlColName];
+            const usedCodes = usedCodesByTable.get(tableKey);
+            let nextSeq = nextSeqByTable.get(tableKey);
+            const allocateNextCode = () => {
+                while (usedCodes.has(formatSummaryIndexCodeForSql_ACU(nextSeq))) {
+                    nextSeq += 1;
+                }
+                const code = formatSummaryIndexCodeForSql_ACU(nextSeq);
+                usedCodes.add(code);
+                nextSeq += 1;
+                return code;
+            };
+            const rewrittenTuples = tuples.map((tuple, tupleIndex) => {
+                if (!tuple.startsWith('(') || findSqlClosingParen_ACU(tuple, 0, `AI INSERT 第 ${statementIndex + 1} 条第 ${tupleIndex + 1} 个 VALUES`) !== tuple.length - 1) {
+                    return tuple;
+                }
+                const values = splitTopLevelSqlList_ACU(tuple.slice(1, -1), `AI INSERT 第 ${statementIndex + 1} 条第 ${tupleIndex + 1} 个 VALUES`);
+                if (values.length !== columnList.columns.length)
+                    return tuple;
+                const codeLiteral = `'${allocateNextCode()}'`;
+                if (codeColPos >= 0) {
+                    values[codeColPos] = codeLiteral;
+                }
+                else {
+                    values.push(codeLiteral);
+                }
+                return `(${values.join(', ')})`;
+            });
+            nextSeqByTable.set(tableKey, nextSeq);
+            return `${statement.slice(0, target.end)} (${nextColumns.join(', ')}) VALUES ${rewrittenTuples.join(', ')}`;
+        });
+    }
+    function formatSqlRowIdLiteral_ACU(rowId) {
+        return /^\d+$/.test(rowId) ? rowId : `'${rowId.replace(/'/g, "''")}'`;
+    }
+    /**
+     * 为启用「编码索引自动编号」且被本轮 SQL 修改的纪要/大纲表生成顺序修复 UPDATE 语句：
+     * 覆盖 DELETE / UPDATE / REPLACE / 既有重复或断号等场景，确保最终严格为 AM0001..AM{N}，
+     * 并在存在 UNIQUE 约束冲突/互换环时通过未占用 AM9999.. 临时码安全过渡。
+     */
+    function buildSpecialIndexReconcileSqlByTable_ACU(tableData, modifiedSheetKeys, specialIndexLockedSheetKeys) {
+        const reconcileByTable = new Map();
+        if (!Array.isArray(modifiedSheetKeys) || modifiedSheetKeys.length === 0)
+            return reconcileByTable;
+        const modifiedLockedKeys = modifiedSheetKeys.filter(key => Array.isArray(specialIndexLockedSheetKeys) && specialIndexLockedSheetKeys.includes(key));
+        if (modifiedLockedKeys.length === 0)
+            return reconcileByTable;
+        const specsByTable = resolveSpecialIndexSpecsByPhysicalTable_ACU(tableData, modifiedLockedKeys);
+        for (const spec of specsByTable.values()) {
+            const table = tableData[spec.sheetKey];
+            const rows = Array.isArray(table?.content) ? table.content.slice(1) : [];
+            if (rows.length === 0)
+                continue;
+            const codeCounts = new Map();
+            const pending = [];
+            for (let index = 0; index < rows.length; index += 1) {
+                const row = rows[index];
+                if (!Array.isArray(row))
+                    continue;
+                const rowId = String(row[0] ?? '').trim();
+                if (!rowId)
+                    continue;
+                const currentCode = String(row[spec.sourceIndex] ?? '').trim();
+                const expectedCode = formatSummaryIndexCodeForSql_ACU(index + 1);
+                if (currentCode) {
+                    codeCounts.set(currentCode, (codeCounts.get(currentCode) || 0) + 1);
+                }
+                if (currentCode !== expectedCode) {
+                    pending.push({ rowId, currentCode, expectedCode });
+                }
+            }
+            if (pending.length === 0)
+                continue;
+            const statements = [];
+            const decrementCode = (code) => {
+                if (!code)
+                    return;
+                const next = (codeCounts.get(code) || 0) - 1;
+                if (next <= 0)
+                    codeCounts.delete(code);
+                else
+                    codeCounts.set(code, next);
+            };
+            const incrementCode = (code) => {
+                if (!code)
+                    return;
+                codeCounts.set(code, (codeCounts.get(code) || 0) + 1);
+            };
+            let tempSeq = 9999;
+            const allocateTempCode = () => {
+                while (tempSeq >= 1) {
+                    const candidate = formatSummaryIndexCodeForSql_ACU(tempSeq);
+                    tempSeq -= 1;
+                    if (!codeCounts.has(candidate))
+                        return candidate;
+                }
+                return null;
+            };
+            const remaining = [...pending];
+            const maxIterations = remaining.length * 3 + 10;
+            let iterations = 0;
+            while (remaining.length > 0 && iterations < maxIterations) {
+                iterations += 1;
+                const freeIndex = remaining.findIndex(item => !codeCounts.has(item.expectedCode));
+                if (freeIndex >= 0) {
+                    const item = remaining.splice(freeIndex, 1)[0];
+                    statements.push(`UPDATE ${spec.physicalTableName} SET ${spec.sqlColName} = '${item.expectedCode}' WHERE row_id = ${formatSqlRowIdLiteral_ACU(item.rowId)}`);
+                    decrementCode(item.currentCode);
+                    incrementCode(item.expectedCode);
+                    continue;
+                }
+                const head = remaining[0];
+                const tempCode = allocateTempCode();
+                if (!tempCode) {
+                    remaining.shift();
+                    statements.push(`UPDATE ${spec.physicalTableName} SET ${spec.sqlColName} = '${head.expectedCode}' WHERE row_id = ${formatSqlRowIdLiteral_ACU(head.rowId)}`);
+                    decrementCode(head.currentCode);
+                    incrementCode(head.expectedCode);
+                    continue;
+                }
+                statements.push(`UPDATE ${spec.physicalTableName} SET ${spec.sqlColName} = '${tempCode}' WHERE row_id = ${formatSqlRowIdLiteral_ACU(head.rowId)}`);
+                decrementCode(head.currentCode);
+                incrementCode(tempCode);
+                head.currentCode = tempCode;
+            }
+            if (statements.length > 0) {
+                reconcileByTable.set(spec.physicalTableName.toLowerCase(), statements);
+            }
+        }
+        return reconcileByTable;
+    }
     /**
      * Rejects AI-authored INSERT/UPDATE assignments that target hidden physical
      * columns. It deliberately reuses the mutation tokenizer so strings and
@@ -56597,18 +56834,58 @@ $CONTENT
             catch (error) {
                 throw new SqlRowIdMaterializationError_ACU(error?.message || String(error));
             }
-            const materializedSqlTexts = [];
+            const specialIndexLockedSheetKeys = scope?.specialIndexLockedSheetKeys;
+            if (Array.isArray(specialIndexLockedSheetKeys) && specialIndexLockedSheetKeys.length > 0) {
+                materializedStatements = materializeSpecialIndexCodesForSqlInserts_ACU(materializedStatements, runtimeData, specialIndexLockedSheetKeys);
+            }
+            const materializedGroupStatements = [];
             let cursor = 0;
             for (const group of normalizedGroups) {
-                materializedSqlTexts.push(materializedStatements.slice(cursor, cursor + group.length).join(';\n'));
+                materializedGroupStatements.push(materializedStatements.slice(cursor, cursor + group.length));
                 cursor += group.length;
             }
             const statements = [...reseedPlan.inserts, ...materializedStatements];
+            const modifiedTables = extractTableNamesFromStatements(statements);
+            let reconcileByTable = new Map();
             try {
-                const result = this.engine.runBatchWithFinalize(statements, statements.map(() => undefined), () => this._exportCurrentDataStrict());
+                const result = this.engine.runBatchWithFinalize(statements, statements.map(() => undefined), () => {
+                    let exported = this._exportCurrentDataStrict();
+                    if (Array.isArray(specialIndexLockedSheetKeys) && specialIndexLockedSheetKeys.length > 0) {
+                        const exportedModifiedKeys = mapSqlTableNamesToSheetKeys_ACU(exported, modifiedTables);
+                        reconcileByTable = buildSpecialIndexReconcileSqlByTable_ACU(exported, exportedModifiedKeys, specialIndexLockedSheetKeys);
+                        if (reconcileByTable.size > 0) {
+                            for (const reconcileStatements of reconcileByTable.values()) {
+                                for (const reconcileStmt of reconcileStatements) {
+                                    this.engine.run(reconcileStmt);
+                                }
+                            }
+                            exported = this._exportCurrentDataStrict();
+                        }
+                    }
+                    return exported;
+                });
+                if (reconcileByTable.size > 0) {
+                    for (const [tableKey, reconcileStatements] of reconcileByTable.entries()) {
+                        let targetGroupIndex = -1;
+                        for (let groupIndex = materializedGroupStatements.length - 1; groupIndex >= 0; groupIndex -= 1) {
+                            const touched = extractTableNamesFromStatements(materializedGroupStatements[groupIndex])
+                                .map(name => name.toLowerCase());
+                            if (touched.includes(tableKey)) {
+                                targetGroupIndex = groupIndex;
+                                break;
+                            }
+                        }
+                        if (targetGroupIndex < 0) {
+                            targetGroupIndex = materializedGroupStatements.findIndex(group => group.length > 0);
+                        }
+                        if (targetGroupIndex >= 0) {
+                            materializedGroupStatements[targetGroupIndex].push(...reconcileStatements);
+                        }
+                    }
+                }
+                const materializedSqlTexts = materializedGroupStatements.map(group => group.join(';\n'));
                 const tableData = result.finalizeResult;
                 _set_currentJsonTableData_ACU(tableData);
-                const modifiedTables = extractTableNamesFromStatements(statements);
                 const modifiedKeys = this._tableNamesToSheetKeys(modifiedTables);
                 logDebug_ACU(`[SqlTableService] 系统 row_id 批量执行成功: ${statements.length} 条语句, ${result.totalChanges} 行受影响`);
                 return {
@@ -57162,13 +57439,25 @@ $CONTENT
             const snapshotCopy = JSON.parse(JSON.stringify(tableData || {}));
             const requireKnownTables = operationOptions.requireSheetScopedOperations === true;
             const reboundStatements = rebindSqlMutationIdentifiers_ACU(rawStatements.map(stmt => normalizeStatementValues(normalizeSqlStructure(stmt))), snapshotCopy, undefined, { requireKnownTables, requireKnownInsertColumns: true });
-            const statements = materializeSystemRowIdsForSqlInserts_ACU(reboundStatements, snapshotCopy);
+            let statements = materializeSystemRowIdsForSqlInserts_ACU(reboundStatements, snapshotCopy);
+            if (Array.isArray(operationOptions.specialIndexLockedSheetKeys) && operationOptions.specialIndexLockedSheetKeys.length > 0) {
+                statements = materializeSpecialIndexCodesForSqlInserts_ACU(statements, snapshotCopy, operationOptions.specialIndexLockedSheetKeys);
+            }
             await engine.init();
             syncBridge.loadFromTableData(snapshotCopy, { strict: true });
             engine.runBatch(statements);
-            const workingData = syncBridge.exportToTableData(resolveSnapshotMate_ACU(snapshotCopy), { strict: true });
+            let workingData = syncBridge.exportToTableData(resolveSnapshotMate_ACU(snapshotCopy), { strict: true });
             const modifiedTableNames = extractTableNamesFromStatements(statements);
             const modifiedKeys = mapSqlTableNamesToSheetKeys_ACU(workingData, modifiedTableNames);
+            if (Array.isArray(operationOptions.specialIndexLockedSheetKeys) && operationOptions.specialIndexLockedSheetKeys.length > 0) {
+                const reconcileByTable = buildSpecialIndexReconcileSqlByTable_ACU(workingData, modifiedKeys, operationOptions.specialIndexLockedSheetKeys);
+                if (reconcileByTable.size > 0) {
+                    const reconcileStatements = [...reconcileByTable.values()].flat();
+                    engine.runBatch(reconcileStatements);
+                    statements = [...statements, ...reconcileStatements];
+                    workingData = syncBridge.exportToTableData(resolveSnapshotMate_ACU(snapshotCopy), { strict: true });
+                }
+            }
             const operationBuild = buildSqlSheetBatchOperations_ACU(statements, workingData, {
                 fallbackTargetSheetKeys: operationOptions.targetSheetKeys,
                 allowSingleTargetFallback: operationOptions.allowSingleTargetFallback === true,
@@ -96832,6 +97121,54 @@ $CONTENT
             };
         });
     }
+    function resolveSpecialIndexLockedSheetKeys_ACU(...sources) {
+        const lockedKeys = new Set();
+        for (const source of sources) {
+            if (!source || typeof source !== 'object')
+                continue;
+            for (const sheetKey of Object.keys(source)) {
+                if (!sheetKey.startsWith('sheet_'))
+                    continue;
+                const table = source[sheetKey];
+                if (!table || typeof table !== 'object')
+                    continue;
+                if (!isSummaryOrOutlineTable_ACU(String(table.name || '')))
+                    continue;
+                if (isSpecialIndexLockEnabled_ACU(sheetKey)) {
+                    lockedKeys.add(sheetKey);
+                }
+            }
+        }
+        return [...lockedKeys].sort();
+    }
+    async function captureSqlApplyScopeForCurrentRuntime_ACU(liveChat, isolationKey) {
+        let runtimeData = null;
+        let runtimeSchemaFailure;
+        try {
+            const provider = await ensureStorageProviderReady_ACU();
+            if (provider.mode !== 'sqlite') {
+                runtimeSchemaFailure = { code: 'provider_unavailable', message: 'SQLite 模式需要 SQLite provider，当前未就绪。' };
+            }
+            else {
+                runtimeData = provider.getCurrentData();
+                if (!runtimeData) {
+                    runtimeSchemaFailure = { code: 'SQL_RUNTIME_SCHEMA_INVALID_ACU', message: 'SQLite runtime 未导出表格数据，无法冻结 schema。' };
+                }
+            }
+        }
+        catch (e) {
+            runtimeSchemaFailure = { code: 'provider_unavailable', message: `SQLite 运行时未就绪，已阻止本轮填表：${String(e?.message || e)}` };
+        }
+        let sqlApplyScope = captureSqlTableApplyScope_ACU({ chat: liveChat, isolationKey, runtimeData });
+        const specialIndexLockedSheetKeys = resolveSpecialIndexLockedSheetKeys_ACU(sqlApplyScope.templateData, runtimeData);
+        if (specialIndexLockedSheetKeys.length > 0) {
+            sqlApplyScope = { ...sqlApplyScope, specialIndexLockedSheetKeys };
+        }
+        if (runtimeSchemaFailure) {
+            sqlApplyScope = { ...sqlApplyScope, runtimeSchemaFailure };
+        }
+        return sqlApplyScope;
+    }
     /**
      * AI 请求前捕获请求级执行作用域：
      * - 模板上下文（stripped / with rows / active sheet keys）
@@ -96851,30 +97188,9 @@ $CONTENT
         const isolationKey = getCurrentIsolationKey_ACU();
         const liveChat = getChatArray_ACU() || [];
         const promptMessages = capturePromptMessageSnapshot_ACU(liveChat);
-        let sqlApplyScope;
-        if (isSqliteMode()) {
-            let runtimeData = null;
-            let runtimeSchemaFailure;
-            try {
-                const provider = await ensureStorageProviderReady_ACU();
-                if (provider.mode !== 'sqlite') {
-                    runtimeSchemaFailure = { code: 'provider_unavailable', message: 'SQLite 模式需要 SQLite provider，当前未就绪。' };
-                }
-                else {
-                    runtimeData = provider.getCurrentData();
-                    if (!runtimeData) {
-                        runtimeSchemaFailure = { code: 'SQL_RUNTIME_SCHEMA_INVALID_ACU', message: 'SQLite runtime 未导出表格数据，无法冻结 schema。' };
-                    }
-                }
-            }
-            catch (e) {
-                runtimeSchemaFailure = { code: 'provider_unavailable', message: `SQLite 运行时未就绪，已阻止本轮填表：${String(e?.message || e)}` };
-            }
-            sqlApplyScope = captureSqlTableApplyScope_ACU({ chat: liveChat, isolationKey, runtimeData });
-            if (runtimeSchemaFailure) {
-                sqlApplyScope = { ...sqlApplyScope, runtimeSchemaFailure };
-            }
-        }
+        const sqlApplyScope = isSqliteMode()
+            ? await captureSqlApplyScopeForCurrentRuntime_ACU(liveChat, isolationKey)
+            : undefined;
         const templateScope = sqlApplyScope
             ? buildTemplateScopeFromData_ACU(sqlApplyScope.templateData)
             : resolveTemplateScope_ACU(isolationKey);
@@ -98045,6 +98361,7 @@ $CONTENT
                     targetSheetKeys: response.job.targetSheetKeys,
                     requireSheetScopedOperations: true,
                     allowSingleTargetFallback: true,
+                    specialIndexLockedSheetKeys: resolveSpecialIndexLockedSheetKeys_ACU(capturedSqlApplyScope?.templateData, workingTableData),
                 });
                 if (parseResult?.success && parseResult.workingData) {
                     workingTableData = parseResult.workingData;
@@ -98349,6 +98666,9 @@ $CONTENT
         const isStopped = () => options.abortController?.signal.aborted === true || (options.respectGlobalStop !== false && wasStoppedByUser_ACU);
         let committedBucketCount = 0;
         let aborted = false;
+        let latestStagedData = options.commitMode === 'stage_only'
+            ? cloneTableDataSnapshot_ACU(options.stagedBaseData || null)
+            : null;
         for (let bucketIndex = 0; bucketIndex < orderedBuckets.length; bucketIndex++) {
             if (isStopped()) {
                 aborted = true;
@@ -98356,6 +98676,12 @@ $CONTENT
             }
             const bucket = orderedBuckets[bucketIndex];
             const maxBucketRetries = Math.max(1, Number(settings_ACU.tableMaxRetries) || 3);
+            // 多批追平/重填时，前一 bucket 已把新行写入 live SQLite；后续 bucket 必须重新冻结
+            // live SQLite 的 runtimeData 与 schema，否则 prepareAIInput_ACU 会持续复用批前陈旧快照，
+            // 导致第一批填表结果不进入第二批上下文。
+            const bucketSqlApplyScope = (isSqliteMode() && committedBucketCount > 0)
+                ? await captureSqlApplyScopeForCurrentRuntime_ACU(getChatArray_ACU() || [], executionScope.isolationKey)
+                : executionScope.sqlApplyScope;
             let retryUnifiedError = null;
             let bucketSucceeded = false;
             // 阶段 G1：bucket 重试循环外持有 request-scoped replay evidence。
@@ -98406,9 +98732,24 @@ $CONTENT
                     firstError = firstError || (error instanceof Error ? error.message : String(error));
                     break;
                 }
+                const bucketSheetKeys = [...new Set(bucket.plannedJobs.flatMap(job => job.group.sheetKeys || []))].sort();
+                if (options.commitMode === 'stage_only' && latestStagedData) {
+                    const stagedOverlayKeys = new Set(bucketSheetKeys);
+                    if (Array.isArray(options.stagedTargetSheetKeys)) {
+                        for (const key of options.stagedTargetSheetKeys) {
+                            if (typeof key === 'string' && key.startsWith('sheet_'))
+                                stagedOverlayKeys.add(key);
+                        }
+                    }
+                    for (const sheetKey of stagedOverlayKeys) {
+                        const stagedSheet = latestStagedData[sheetKey];
+                        if (stagedSheet && typeof stagedSheet === 'object') {
+                            mergedBatchData[sheetKey] = JSON.parse(JSON.stringify(stagedSheet));
+                        }
+                    }
+                }
                 _set_currentJsonTableData_ACU(mergedBatchData);
                 const baseSnapshot = JSON.parse(JSON.stringify(mergedBatchData));
-                const bucketSheetKeys = [...new Set(bucket.plannedJobs.flatMap(job => job.group.sheetKeys || []))].sort();
                 const baseRevision = captureTableRuntimeRevisionForWriteSet_ACU(buildWriteSetForSheetKeys_ACU(bucketSheetKeys, baseSnapshot), { chatKey: executionScope.chatKey, isolationKey: executionScope.isolationKey });
                 const jobs = [];
                 for (const plannedJob of bucket.plannedJobs) {
@@ -98448,7 +98789,7 @@ $CONTENT
                         chatKey: executionScope.chatKey,
                         isolationKey: executionScope.isolationKey,
                         templateScope: executionScope.templateScope,
-                        sqlApplyScope: executionScope.sqlApplyScope,
+                        sqlApplyScope: bucketSqlApplyScope,
                         performanceRunId: options.performanceRunId,
                         performanceParentSpanId: options.performanceParentSpanId,
                     });
@@ -98595,13 +98936,16 @@ $CONTENT
                         chatKey: executionScope.chatKey,
                         isolationKey: executionScope.isolationKey,
                         templateScope: executionScope.templateScope,
-                        sqlApplyScope: executionScope.sqlApplyScope,
+                        sqlApplyScope: bucketSqlApplyScope,
                         manualCatchUpRunId: options.manualCatchUpRunId,
                         commitMode: options.commitMode,
                         performanceRunId: options.performanceRunId,
                         performanceParentSpanId: options.performanceParentSpanId,
                     });
                     if (applyResult.success) {
+                        if (options.commitMode === 'stage_only' && applyResult.tableData) {
+                            latestStagedData = cloneTableDataSnapshot_ACU(applyResult.tableData);
+                        }
                         const nextCommittedBucketCount = committedBucketCount + 1;
                         options.onBucketCommitted?.({
                             saveTargetIndex: bucket.saveTargetIndex,
@@ -98800,6 +99144,8 @@ $CONTENT
                     abortController: options.abortController,
                     respectGlobalStop: options.respectGlobalStop,
                     commitMode: 'stage_only',
+                    stagedBaseData: stagingRun?.stagedWorkingData ?? null,
+                    stagedTargetSheetKeys: stagingRun?.targetSheetKeys,
                     replaceExistingIncremental: true,
                     syncAfterCommit: false,
                     onProgress: options.onProgress,
@@ -100003,7 +100349,11 @@ $CONTENT
                         abortController: options.abortController,
                         respectGlobalStop: false,
                         manualCatchUpRun: true,
-                        ...(isPreBoundarySegment ? { commitMode: 'stage_only' } : {}),
+                        ...(isPreBoundarySegment ? {
+                            commitMode: 'stage_only',
+                            stagedBaseData: stagingRun?.stagedWorkingData ?? null,
+                            stagedTargetSheetKeys: stagingRun?.targetSheetKeys,
+                        } : {}),
                         replaceExistingIncremental: true,
                         syncAfterCommit: false,
                         onProgress: event => options.onProgress?.({
@@ -100693,6 +101043,8 @@ $CONTENT
                                     skipWriteTargetAdmission: true,
                                     replaceExistingIncremental: false,
                                     commitMode: 'stage_only',
+                                    stagedBaseData: stagingRun?.stagedWorkingData ?? null,
+                                    stagedTargetSheetKeys: stagingRun?.targetSheetKeys,
                                     syncAfterCommit: false,
                                 });
                                 committedBucketCount += preResult.committedBucketCount;
@@ -132941,8 +133293,8 @@ Expected function or array of functions, received type ${typeof value}.`
         }
     });
 
-    injectSfcStyle("\n.acu-form-row[data-v-16cf0b7e] {\r\n  display: flex; flex-direction: column; gap: var(--acu-space-125, 5px);\r\n  color: var(--acu-text-2); font-size: var(--acu-font-size-body, 12px);\r\n  min-width: 0;\n}\n.acu-form-row__label[data-v-16cf0b7e] { font-weight: 500;\n}\n.acu-form-row__hint[data-v-16cf0b7e] { color: var(--acu-text-3); font-size: var(--acu-font-size-caption, 11px); line-height: var(--acu-line-height-caption, 1.5);\n}\n.acu-form-row[data-v-16cf0b7e] input[type=\"text\"],\r\n.acu-form-row[data-v-16cf0b7e] input[type=\"password\"],\r\n.acu-form-row[data-v-16cf0b7e] input[type=\"number\"],\r\n.acu-form-row[data-v-16cf0b7e] select,\r\n.acu-form-row[data-v-16cf0b7e] textarea {\r\n  min-width: 0; min-height: var(--acu-control-height-md, 32px); padding: var(--acu-control-padding-y-md, 6px) var(--acu-control-padding-x-md, 9px);\r\n  border: 0 !important;\r\n  border-radius: var(--acu-radius-sm);\r\n  background: var(--acu-bg-2) !important;\r\n  color: var(--acu-text-1) !important;\r\n  font: inherit;\r\n  transition: background 0.15s ease, box-shadow 0.15s ease;\n}\n.acu-form-row[data-v-16cf0b7e] textarea {\r\n  min-height: unset;\r\n  resize: none;\n}\n.acu-form-row[data-v-16cf0b7e] select {\r\n  appearance: none;\r\n  -webkit-appearance: none;\r\n  padding-right: var(--acu-space-7, 28px);\r\n  background-image: url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%236b7280' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E\") !important;\r\n  background-repeat: no-repeat !important;\r\n  background-position: right var(--acu-control-padding-x-md, 9px) center !important;\r\n  background-size: var(--acu-space-250, 10px) var(--acu-space-150, 6px) !important;\r\n  cursor: pointer;\n}\n.acu-form-row[data-v-16cf0b7e] input:focus,\r\n.acu-form-row[data-v-16cf0b7e] select:focus,\r\n.acu-form-row[data-v-16cf0b7e] textarea:focus {\r\n  outline: none;\r\n  box-shadow: 0 0 0 2px var(--acu-accent-glow);\n}\r\n", "src/presentation-v2/components/_lib/AcuFormRow.vue#style-0-16cf0b7e");
-    var AcuFormRow_vue_vue_type_style_index_0_scoped_16cf0b7e_lang = null;
+    injectSfcStyle("\n.acu-form-row[data-v-64e733ae] {\r\n  display: flex; flex-direction: column; gap: var(--acu-space-125, 5px);\r\n  color: var(--acu-text-2); font-size: var(--acu-font-size-body, 12px);\r\n  min-width: 0;\n}\n.acu-form-row__label[data-v-64e733ae] { font-weight: 500;\n}\n.acu-form-row__hint[data-v-64e733ae] { color: var(--acu-text-3); font-size: var(--acu-font-size-caption, 11px); line-height: var(--acu-line-height-caption, 1.5);\n}\n.acu-form-row[data-v-64e733ae] input[type=\"text\"],\r\n.acu-form-row[data-v-64e733ae] input[type=\"password\"],\r\n.acu-form-row[data-v-64e733ae] input[type=\"number\"],\r\n.acu-form-row[data-v-64e733ae] select,\r\n.acu-form-row[data-v-64e733ae] textarea {\r\n  min-width: 0; min-height: var(--acu-control-height-md, 32px); padding: var(--acu-control-padding-y-md, 6px) var(--acu-control-padding-x-md, 9px);\r\n  border: 0 !important;\r\n  border-radius: var(--acu-radius-sm);\r\n  background: var(--acu-bg-2) !important;\r\n  color: var(--acu-text-1) !important;\r\n  font: inherit;\r\n  transition: background 0.15s ease, box-shadow 0.15s ease;\n}\n.acu-form-row[data-v-64e733ae] textarea {\r\n  min-height: unset;\r\n  resize: vertical;\n}\n.acu-form-row[data-v-64e733ae] select {\r\n  appearance: none;\r\n  -webkit-appearance: none;\r\n  padding-right: var(--acu-space-7, 28px);\r\n  background-image: url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%236b7280' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E\") !important;\r\n  background-repeat: no-repeat !important;\r\n  background-position: right var(--acu-control-padding-x-md, 9px) center !important;\r\n  background-size: var(--acu-space-250, 10px) var(--acu-space-150, 6px) !important;\r\n  cursor: pointer;\n}\n.acu-form-row[data-v-64e733ae] input:focus,\r\n.acu-form-row[data-v-64e733ae] select:focus,\r\n.acu-form-row[data-v-64e733ae] textarea:focus {\r\n  outline: none;\r\n  box-shadow: 0 0 0 2px var(--acu-accent-glow);\n}\r\n", "src/presentation-v2/components/_lib/AcuFormRow.vue#style-0-64e733ae");
+    var AcuFormRow_vue_vue_type_style_index_0_scoped_64e733ae_lang = null;
 
     const _hoisted_1$X = { class: "acu-form-row" };
     const _hoisted_2$P = {
@@ -132972,7 +133324,7 @@ Expected function or array of functions, received type ${typeof value}.`
 		)) : createCommentVNode("v-if", true)
 	]);
     }
-    var AcuFormRow = /*#__PURE__*/ _export_sfc(_sfc_main$_, [["render", _sfc_render$_], ["__scopeId", "data-v-16cf0b7e"]]);
+    var AcuFormRow = /*#__PURE__*/ _export_sfc(_sfc_main$_, [["render", _sfc_render$_], ["__scopeId", "data-v-64e733ae"]]);
 
     var _sfc_main$Z = /*@__PURE__*/ defineComponent({
         __name: 'AcuMessage',
@@ -133332,12 +133684,14 @@ Expected function or array of functions, received type ${typeof value}.`
             rows: { default: 4 },
             maxRows: { default: undefined },
             autoResize: { type: Boolean, default: false },
+            resizable: { type: Boolean, default: true },
             disabled: { type: Boolean, default: false }
         },
         emits: ["update:modelValue", "focus", "blur"],
         setup(__props, { expose: __expose, emit: __emit }) {
             __expose();
             const props = __props;
+            const isResizable = computed(() => props.resizable && !props.autoResize);
             const emit = __emit;
             const textareaRef = ref(null);
             let resizeObserver = null;
@@ -133367,13 +133721,8 @@ Expected function or array of functions, received type ${typeof value}.`
                 return Math.ceil(getLineHeight(style) * rows + verticalInset);
             }
             function resizeTextarea(el = textareaRef.value) {
-                if (!el)
+                if (!el || !props.autoResize)
                     return;
-                if (!props.autoResize) {
-                    el.style.height = '';
-                    el.style.overflowY = '';
-                    return;
-                }
                 const minRows = normalizeRows(props.rows, 1);
                 const maxRows = props.maxRows === undefined
                     ? null
@@ -133428,14 +133777,18 @@ Expected function or array of functions, received type ${typeof value}.`
                 emit('update:modelValue', el?.value ?? '');
             }
             function onFocus(ev) {
-                resizeTextarea();
-                scheduleTextareaResize();
+                if (props.autoResize) {
+                    resizeTextarea();
+                    scheduleTextareaResize();
+                }
                 emit('focus', ev);
             }
             function onBlur(ev) {
                 emit('blur', ev);
             }
             onMounted(() => {
+                if (!props.autoResize)
+                    return;
                 void nextTick(() => {
                     resizeTextarea();
                     scheduleTextareaResize();
@@ -133447,21 +133800,39 @@ Expected function or array of functions, received type ${typeof value}.`
                 clearScheduledResize();
                 stopWatchingSize();
             });
-            watch(() => [props.modelValue, props.rows, props.maxRows, props.autoResize], () => {
+            watch(() => props.autoResize, (enabled, prevEnabled) => {
+                if (!enabled) {
+                    clearScheduledResize();
+                    stopWatchingSize();
+                    if (prevEnabled && textareaRef.value) {
+                        textareaRef.value.style.height = '';
+                        textareaRef.value.style.overflowY = '';
+                    }
+                    return;
+                }
                 void nextTick(() => {
                     resizeTextarea();
                     scheduleTextareaResize();
                     watchSizeForAutoResize();
                 });
             });
-            const __returned__ = { props, emit, textareaRef, get resizeObserver() { return resizeObserver; }, set resizeObserver(v) { resizeObserver = v; }, get resizeFrame() { return resizeFrame; }, set resizeFrame(v) { resizeFrame = v; }, get resizeTimer() { return resizeTimer; }, set resizeTimer(v) { resizeTimer = v; }, normalizeRows, parsePixel, getLineHeight, getRowsHeight, resizeTextarea, clearScheduledResize, scheduleTextareaResize, stopWatchingSize, watchSizeForAutoResize, onInput, onFocus, onBlur };
+            watch(() => [props.modelValue, props.rows, props.maxRows], () => {
+                if (!props.autoResize)
+                    return;
+                void nextTick(() => {
+                    resizeTextarea();
+                    scheduleTextareaResize();
+                    watchSizeForAutoResize();
+                });
+            });
+            const __returned__ = { props, isResizable, emit, textareaRef, get resizeObserver() { return resizeObserver; }, set resizeObserver(v) { resizeObserver = v; }, get resizeFrame() { return resizeFrame; }, set resizeFrame(v) { resizeFrame = v; }, get resizeTimer() { return resizeTimer; }, set resizeTimer(v) { resizeTimer = v; }, normalizeRows, parsePixel, getLineHeight, getRowsHeight, resizeTextarea, clearScheduledResize, scheduleTextareaResize, stopWatchingSize, watchSizeForAutoResize, onInput, onFocus, onBlur };
             Object.defineProperty(__returned__, '__isScriptSetup', { enumerable: false, value: true });
             return __returned__;
         }
     });
 
-    injectSfcStyle("\n.acu-textarea[data-v-cbb35e09] {\r\n  appearance: none !important;\r\n  -webkit-appearance: none !important;\r\n  display: block !important;\r\n  width: 100% !important;\r\n  min-width: 0 !important;\r\n  box-sizing: border-box !important;\r\n  margin: 0 !important;\r\n  padding: var(--acu-space-2, 8px) var(--acu-space-250, 10px) !important;\r\n  border: 0 !important;\r\n  border-radius: var(--acu-radius-sm) !important;\r\n  background: var(--acu-bg-2) !important;\r\n  color: var(--acu-text-1) !important;\r\n  font: inherit !important;\r\n  font-size: var(--acu-font-size-body, 12px) !important;\r\n  line-height: 1.45 !important;\r\n  letter-spacing: 0 !important;\r\n  text-align: start !important;\r\n  resize: none !important;\r\n  outline: none !important;\r\n  box-shadow: none !important;\r\n  caret-color: var(--acu-text-1);\r\n  -webkit-tap-highlight-color: transparent;\r\n  transition: background 0.15s ease, box-shadow 0.15s ease;\n}\n.acu-textarea--auto-resize[data-v-cbb35e09] {\r\n  overflow-x: hidden !important;\r\n  overflow-y: auto;\n}\n.acu-textarea[data-v-cbb35e09]:hover:not(:disabled) {\r\n  background: linear-gradient(var(--acu-hover-overlay), var(--acu-hover-overlay)), var(--acu-bg-2) !important;\n}\n.acu-textarea[data-v-cbb35e09]:focus {\r\n  outline: none !important;\r\n  box-shadow: 0 0 0 2px var(--acu-accent-glow) !important;\n}\n.acu-textarea[data-v-cbb35e09]:disabled {\r\n  opacity: 0.5; cursor: not-allowed;\n}\r\n", "src/presentation-v2/components/_lib/AcuTextarea.vue#style-0-cbb35e09");
-    var AcuTextarea_vue_vue_type_style_index_0_scoped_cbb35e09_lang = null;
+    injectSfcStyle("\n.acu-textarea[data-v-969034d7] {\r\n  appearance: none !important;\r\n  -webkit-appearance: none !important;\r\n  display: block !important;\r\n  width: 100% !important;\r\n  min-width: 0 !important;\r\n  box-sizing: border-box !important;\r\n  margin: 0 !important;\r\n  padding: var(--acu-space-2, 8px) var(--acu-space-250, 10px) !important;\r\n  border: 0 !important;\r\n  border-radius: var(--acu-radius-sm) !important;\r\n  background: var(--acu-bg-2) !important;\r\n  color: var(--acu-text-1) !important;\r\n  font: inherit !important;\r\n  font-size: var(--acu-font-size-body, 12px) !important;\r\n  line-height: 1.45 !important;\r\n  letter-spacing: 0 !important;\r\n  text-align: start !important;\r\n  resize: none !important;\r\n  outline: none !important;\r\n  box-shadow: none !important;\r\n  caret-color: var(--acu-text-1);\r\n  -webkit-tap-highlight-color: transparent;\r\n  transition: background 0.15s ease, box-shadow 0.15s ease;\n}\n.acu-textarea--auto-resize[data-v-969034d7] {\r\n  overflow-x: hidden !important;\r\n  overflow-y: auto;\n}\n.acu-textarea--resizable[data-v-969034d7] {\r\n  min-height: 48px;\r\n  overflow: auto;\r\n  resize: vertical !important;\n}\n.acu-textarea[data-v-969034d7]:hover:not(:disabled) {\r\n  background: linear-gradient(var(--acu-hover-overlay), var(--acu-hover-overlay)), var(--acu-bg-2) !important;\n}\n.acu-textarea[data-v-969034d7]:focus {\r\n  outline: none !important;\r\n  box-shadow: 0 0 0 2px var(--acu-accent-glow) !important;\n}\n.acu-textarea[data-v-969034d7]:disabled {\r\n  opacity: 0.5; cursor: not-allowed;\n}\r\n", "src/presentation-v2/components/_lib/AcuTextarea.vue#style-0-969034d7");
+    var AcuTextarea_vue_vue_type_style_index_0_scoped_969034d7_lang = null;
 
     const _hoisted_1$U = [
 	"value",
@@ -133472,7 +133843,10 @@ Expected function or array of functions, received type ${typeof value}.`
     function _sfc_render$W(_ctx, _cache, $props, $setup, $data, $options) {
 	return openBlock(), createElementBlock("textarea", {
 		ref: "textareaRef",
-		class: normalizeClass(["acu-textarea", { "acu-textarea--auto-resize": $props.autoResize }]),
+		class: normalizeClass(["acu-textarea", {
+			"acu-textarea--auto-resize": $props.autoResize,
+			"acu-textarea--resizable": $setup.isResizable
+		}]),
 		value: $props.modelValue,
 		placeholder: $props.placeholder,
 		rows: $props.rows,
@@ -133482,7 +133856,7 @@ Expected function or array of functions, received type ${typeof value}.`
 		onBlur: $setup.onBlur
 	}, null, 42, _hoisted_1$U);
     }
-    var AcuTextarea = /*#__PURE__*/ _export_sfc(_sfc_main$W, [["render", _sfc_render$W], ["__scopeId", "data-v-cbb35e09"]]);
+    var AcuTextarea = /*#__PURE__*/ _export_sfc(_sfc_main$W, [["render", _sfc_render$W], ["__scopeId", "data-v-969034d7"]]);
 
     var _sfc_main$V = /*@__PURE__*/ defineComponent({
         __name: 'AcuPresetDropdown',

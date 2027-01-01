@@ -75,6 +75,7 @@ export interface SnapshotSqlOperationOptions_ACU {
   requireSheetScopedOperations?: boolean;
   allowSingleTargetFallback?: boolean;
   keepLegacyForUnclassified?: boolean;
+  specialIndexLockedSheetKeys?: readonly string[];
 }
 
 const DEFAULT_MATE_ACU: Mate_ACU = {
@@ -951,6 +952,272 @@ export function materializeSystemRowIdsForSqlInserts_ACU(
   });
 }
 
+function formatSummaryIndexCodeForSql_ACU(num: number): string {
+  const n = Math.max(1, Math.trunc(num) || 1);
+  return `AM${String(n).padStart(4, '0')}`;
+}
+
+interface SqlSpecialIndexTableSpec_ACU {
+  sheetKey: string;
+  physicalTableName: string;
+  sqlColName: string;
+  normalizedSqlColName: string;
+  sourceIndex: number;
+  existingRowCount: number;
+  usedCodes: Set<string>;
+}
+
+function resolveSpecialIndexColumnSourceIndex_ACU(table: any): number {
+  if (!table || !Array.isArray(table.content) || !Array.isArray(table.content[0])) return -1;
+  const headers = table.content[0].slice(1);
+  if (headers.length === 0) return -1;
+  let idx = headers.findIndex((header: unknown) => typeof header === 'string' && /编码|索引/.test(header));
+  if (idx === -1) idx = headers.length - 1;
+  return idx + 1;
+}
+
+function resolveSpecialIndexSpecsByPhysicalTable_ACU(
+  tableData: TableDataObject_ACU,
+  specialIndexLockedSheetKeys?: readonly string[],
+): Map<string, SqlSpecialIndexTableSpec_ACU> {
+  const result = new Map<string, SqlSpecialIndexTableSpec_ACU>();
+  if (!tableData || typeof tableData !== 'object') return result;
+  if (!Array.isArray(specialIndexLockedSheetKeys) || specialIndexLockedSheetKeys.length === 0) return result;
+  const lockedSet = new Set(specialIndexLockedSheetKeys.filter((key): key is string => typeof key === 'string' && key.startsWith('sheet_')));
+  if (lockedSet.size === 0) return result;
+
+  const physicalNameBySheetKey = resolvePhysicalTableNames_ACU(tableData);
+  for (const sheetKey of lockedSet) {
+    const table = tableData[sheetKey] as any;
+    const physicalTableName = physicalNameBySheetKey.get(sheetKey);
+    if (!table || !physicalTableName) continue;
+    const sourceIndex = resolveSpecialIndexColumnSourceIndex_ACU(table);
+    if (sourceIndex <= 0) continue;
+
+    const projection = getSheetColumnProjection_ACU(table);
+    const visibleSourceIndexes = new Set(projection.visibleColumns.map(column => column.sourceIndex));
+    if (!visibleSourceIndexes.has(sourceIndex)) continue;
+
+    const runtimeSchema = getRuntimeEffectiveSchema_ACU(table) as { columnMap?: { mappings?: ReadonlyArray<{ sourceIndex: number; sqlName?: string }> } } | null;
+    const mappings: ReadonlyArray<{ sourceIndex: number; sqlName?: string }> = Array.isArray(runtimeSchema?.columnMap?.mappings)
+      ? runtimeSchema.columnMap.mappings
+      : resolveEffectiveDDL(table, table.uid || sheetKey, physicalTableName).columnMap.mappings;
+    const mapping = mappings.find(item => item.sourceIndex === sourceIndex);
+    const sqlColName = mapping?.sqlName?.trim() || '';
+    if (!sqlColName || sqlColName.toLowerCase() === 'row_id') continue;
+
+    const rows = Array.isArray(table.content) ? table.content.slice(1) : [];
+    const usedCodes = new Set<string>();
+    for (const row of rows) {
+      if (!Array.isArray(row)) continue;
+      const code = String(row[sourceIndex] ?? '').trim();
+      if (code) usedCodes.add(code);
+    }
+
+    result.set(physicalTableName.toLowerCase(), {
+      sheetKey,
+      physicalTableName,
+      sqlColName,
+      normalizedSqlColName: sqlColName.toLowerCase(),
+      sourceIndex,
+      existingRowCount: rows.length,
+      usedCodes,
+    });
+  }
+  return result;
+}
+
+/**
+ * 在执行前为启用「编码索引自动编号」（specialIndexLock）的纪要/大纲表物化普通 INSERT 的编码列：
+ * - 若 AI 输出了重复或跳号的编码（如多批并发/追平时重复输出 AM0001），自动改写为下一个未占用的顺序编码；
+ * - 若 AI 省略了编码列，自动补齐该列与编码值；
+ * - 改写后的 SQL 同步进入 materializedSqlTexts 与 V2 sql_sheet_batch 回放日志，确保 live SQLite 与回放一致。
+ */
+export function materializeSpecialIndexCodesForSqlInserts_ACU(
+  statements: string[],
+  tableData: TableDataObject_ACU,
+  specialIndexLockedSheetKeys?: readonly string[],
+): string[] {
+  const specsByTable = resolveSpecialIndexSpecsByPhysicalTable_ACU(tableData, specialIndexLockedSheetKeys);
+  if (specsByTable.size === 0) return statements;
+
+  const nextSeqByTable = new Map<string, number>();
+  const usedCodesByTable = new Map<string, Set<string>>();
+  for (const [tableKey, spec] of specsByTable.entries()) {
+    nextSeqByTable.set(tableKey, spec.existingRowCount + 1);
+    usedCodesByTable.set(tableKey, new Set(spec.usedCodes));
+  }
+
+  return statements.map((statement, statementIndex) => {
+    const tokens = tokenizeSqlMutationIdentifiers_ACU(statement);
+    const actionIndex = getSqlMutationActionIndex_ACU(tokens);
+    const action = tokens[actionIndex];
+    if (actionIndex !== 0 || !isSqlMutationKeyword_ACU(action, 'INSERT')) return statement;
+    if (isSqlMutationKeyword_ACU(tokens[actionIndex + 1], 'OR')) return statement;
+
+    const target = getSqlMutationTargetToken_ACU(statement, tokens);
+    const tableKey = target.value.toLowerCase();
+    const spec = specsByTable.get(tableKey);
+    if (!spec) return statement;
+
+    const suffix = statement.slice(target.end).trim();
+    if (!suffix.startsWith('(')) return statement;
+
+    const columnList = extractSqlInsertColumns_ACU(
+      statement,
+      tokens,
+      target,
+      `AI INSERT 第 ${statementIndex + 1} 条`,
+    );
+    const valuesText = statement.slice(columnList.closingParenEnd).trim();
+    if (!/^VALUES\b/i.test(valuesText)) return statement;
+
+    const tupleText = valuesText.slice('VALUES'.length).trim();
+    const tuples = splitTopLevelSqlList_ACU(tupleText, `AI INSERT 第 ${statementIndex + 1} 条 VALUES`);
+    const codeColPos = columnList.columns.findIndex(column => column.normalized === spec.normalizedSqlColName);
+    const rawColumns = columnList.columns.map(column => column.raw);
+    const nextColumns = codeColPos >= 0 ? rawColumns : [...rawColumns, spec.sqlColName];
+    const usedCodes = usedCodesByTable.get(tableKey)!;
+    let nextSeq = nextSeqByTable.get(tableKey)!;
+
+    const allocateNextCode = (): string => {
+      while (usedCodes.has(formatSummaryIndexCodeForSql_ACU(nextSeq))) {
+        nextSeq += 1;
+      }
+      const code = formatSummaryIndexCodeForSql_ACU(nextSeq);
+      usedCodes.add(code);
+      nextSeq += 1;
+      return code;
+    };
+
+    const rewrittenTuples = tuples.map((tuple, tupleIndex) => {
+      if (!tuple.startsWith('(') || findSqlClosingParen_ACU(tuple, 0, `AI INSERT 第 ${statementIndex + 1} 条第 ${tupleIndex + 1} 个 VALUES`) !== tuple.length - 1) {
+        return tuple;
+      }
+      const values = splitTopLevelSqlList_ACU(tuple.slice(1, -1), `AI INSERT 第 ${statementIndex + 1} 条第 ${tupleIndex + 1} 个 VALUES`);
+      if (values.length !== columnList.columns.length) return tuple;
+      const codeLiteral = `'${allocateNextCode()}'`;
+      if (codeColPos >= 0) {
+        values[codeColPos] = codeLiteral;
+      } else {
+        values.push(codeLiteral);
+      }
+      return `(${values.join(', ')})`;
+    });
+
+    nextSeqByTable.set(tableKey, nextSeq);
+    return `${statement.slice(0, target.end)} (${nextColumns.join(', ')}) VALUES ${rewrittenTuples.join(', ')}`;
+  });
+}
+
+function formatSqlRowIdLiteral_ACU(rowId: string): string {
+  return /^\d+$/.test(rowId) ? rowId : `'${rowId.replace(/'/g, "''")}'`;
+}
+
+/**
+ * 为启用「编码索引自动编号」且被本轮 SQL 修改的纪要/大纲表生成顺序修复 UPDATE 语句：
+ * 覆盖 DELETE / UPDATE / REPLACE / 既有重复或断号等场景，确保最终严格为 AM0001..AM{N}，
+ * 并在存在 UNIQUE 约束冲突/互换环时通过未占用 AM9999.. 临时码安全过渡。
+ */
+export function buildSpecialIndexReconcileSqlByTable_ACU(
+  tableData: TableDataObject_ACU,
+  modifiedSheetKeys: readonly string[],
+  specialIndexLockedSheetKeys?: readonly string[],
+): Map<string, string[]> {
+  const reconcileByTable = new Map<string, string[]>();
+  if (!Array.isArray(modifiedSheetKeys) || modifiedSheetKeys.length === 0) return reconcileByTable;
+  const modifiedLockedKeys = modifiedSheetKeys.filter(key =>
+    Array.isArray(specialIndexLockedSheetKeys) && specialIndexLockedSheetKeys.includes(key),
+  );
+  if (modifiedLockedKeys.length === 0) return reconcileByTable;
+
+  const specsByTable = resolveSpecialIndexSpecsByPhysicalTable_ACU(tableData, modifiedLockedKeys);
+  for (const spec of specsByTable.values()) {
+    const table = tableData[spec.sheetKey] as any;
+    const rows = Array.isArray(table?.content) ? table.content.slice(1) : [];
+    if (rows.length === 0) continue;
+
+    const codeCounts = new Map<string, number>();
+    const pending: Array<{ rowId: string; currentCode: string; expectedCode: string }> = [];
+    for (let index = 0; index < rows.length; index += 1) {
+      const row = rows[index];
+      if (!Array.isArray(row)) continue;
+      const rowId = String(row[0] ?? '').trim();
+      if (!rowId) continue;
+      const currentCode = String(row[spec.sourceIndex] ?? '').trim();
+      const expectedCode = formatSummaryIndexCodeForSql_ACU(index + 1);
+      if (currentCode) {
+        codeCounts.set(currentCode, (codeCounts.get(currentCode) || 0) + 1);
+      }
+      if (currentCode !== expectedCode) {
+        pending.push({ rowId, currentCode, expectedCode });
+      }
+    }
+    if (pending.length === 0) continue;
+
+    const statements: string[] = [];
+    const decrementCode = (code: string) => {
+      if (!code) return;
+      const next = (codeCounts.get(code) || 0) - 1;
+      if (next <= 0) codeCounts.delete(code);
+      else codeCounts.set(code, next);
+    };
+    const incrementCode = (code: string) => {
+      if (!code) return;
+      codeCounts.set(code, (codeCounts.get(code) || 0) + 1);
+    };
+
+    let tempSeq = 9999;
+    const allocateTempCode = (): string | null => {
+      while (tempSeq >= 1) {
+        const candidate = formatSummaryIndexCodeForSql_ACU(tempSeq);
+        tempSeq -= 1;
+        if (!codeCounts.has(candidate)) return candidate;
+      }
+      return null;
+    };
+
+    const remaining = [...pending];
+    const maxIterations = remaining.length * 3 + 10;
+    let iterations = 0;
+    while (remaining.length > 0 && iterations < maxIterations) {
+      iterations += 1;
+      const freeIndex = remaining.findIndex(item => !codeCounts.has(item.expectedCode));
+      if (freeIndex >= 0) {
+        const item = remaining.splice(freeIndex, 1)[0];
+        statements.push(
+          `UPDATE ${spec.physicalTableName} SET ${spec.sqlColName} = '${item.expectedCode}' WHERE row_id = ${formatSqlRowIdLiteral_ACU(item.rowId)}`,
+        );
+        decrementCode(item.currentCode);
+        incrementCode(item.expectedCode);
+        continue;
+      }
+      const head = remaining[0];
+      const tempCode = allocateTempCode();
+      if (!tempCode) {
+        remaining.shift();
+        statements.push(
+          `UPDATE ${spec.physicalTableName} SET ${spec.sqlColName} = '${head.expectedCode}' WHERE row_id = ${formatSqlRowIdLiteral_ACU(head.rowId)}`,
+        );
+        decrementCode(head.currentCode);
+        incrementCode(head.expectedCode);
+        continue;
+      }
+      statements.push(
+        `UPDATE ${spec.physicalTableName} SET ${spec.sqlColName} = '${tempCode}' WHERE row_id = ${formatSqlRowIdLiteral_ACU(head.rowId)}`,
+      );
+      decrementCode(head.currentCode);
+      incrementCode(tempCode);
+      head.currentCode = tempCode;
+    }
+
+    if (statements.length > 0) {
+      reconcileByTable.set(spec.physicalTableName.toLowerCase(), statements);
+    }
+  }
+  return reconcileByTable;
+}
+
 /**
  * Rejects AI-authored INSERT/UPDATE assignments that target hidden physical
  * columns. It deliberately reuses the mutation tokenizer so strings and
@@ -1512,23 +1779,72 @@ export class SqlTableService implements ITableStorageProvider {
       throw new SqlRowIdMaterializationError_ACU(error?.message || String(error));
     }
 
-    const materializedSqlTexts: string[] = [];
+    const specialIndexLockedSheetKeys = scope?.specialIndexLockedSheetKeys;
+    if (Array.isArray(specialIndexLockedSheetKeys) && specialIndexLockedSheetKeys.length > 0) {
+      materializedStatements = materializeSpecialIndexCodesForSqlInserts_ACU(
+        materializedStatements,
+        runtimeData,
+        specialIndexLockedSheetKeys,
+      );
+    }
+
+    const materializedGroupStatements: string[][] = [];
     let cursor = 0;
     for (const group of normalizedGroups) {
-      materializedSqlTexts.push(materializedStatements.slice(cursor, cursor + group.length).join(';\n'));
+      materializedGroupStatements.push(materializedStatements.slice(cursor, cursor + group.length));
       cursor += group.length;
     }
 
     const statements = [...reseedPlan.inserts, ...materializedStatements];
+    const modifiedTables = extractTableNamesFromStatements(statements);
+    let reconcileByTable = new Map<string, string[]>();
     try {
       const result = this.engine.runBatchWithFinalize(
         statements,
         statements.map((): undefined => undefined),
-        () => this._exportCurrentDataStrict(),
+        () => {
+          let exported = this._exportCurrentDataStrict();
+          if (Array.isArray(specialIndexLockedSheetKeys) && specialIndexLockedSheetKeys.length > 0) {
+            const exportedModifiedKeys = mapSqlTableNamesToSheetKeys_ACU(exported, modifiedTables);
+            reconcileByTable = buildSpecialIndexReconcileSqlByTable_ACU(
+              exported,
+              exportedModifiedKeys,
+              specialIndexLockedSheetKeys,
+            );
+            if (reconcileByTable.size > 0) {
+              for (const reconcileStatements of reconcileByTable.values()) {
+                for (const reconcileStmt of reconcileStatements) {
+                  this.engine.run(reconcileStmt);
+                }
+              }
+              exported = this._exportCurrentDataStrict();
+            }
+          }
+          return exported;
+        },
       );
+      if (reconcileByTable.size > 0) {
+        for (const [tableKey, reconcileStatements] of reconcileByTable.entries()) {
+          let targetGroupIndex = -1;
+          for (let groupIndex = materializedGroupStatements.length - 1; groupIndex >= 0; groupIndex -= 1) {
+            const touched = extractTableNamesFromStatements(materializedGroupStatements[groupIndex])
+              .map(name => name.toLowerCase());
+            if (touched.includes(tableKey)) {
+              targetGroupIndex = groupIndex;
+              break;
+            }
+          }
+          if (targetGroupIndex < 0) {
+            targetGroupIndex = materializedGroupStatements.findIndex(group => group.length > 0);
+          }
+          if (targetGroupIndex >= 0) {
+            materializedGroupStatements[targetGroupIndex].push(...reconcileStatements);
+          }
+        }
+      }
+      const materializedSqlTexts = materializedGroupStatements.map(group => group.join(';\n'));
       const tableData = result.finalizeResult!;
       _set_currentJsonTableData_ACU(tableData);
-      const modifiedTables = extractTableNamesFromStatements(statements);
       const modifiedKeys = this._tableNamesToSheetKeys(modifiedTables);
       logDebug_ACU(`[SqlTableService] 系统 row_id 批量执行成功: ${statements.length} 条语句, ${result.totalChanges} 行受影响`);
       return {
@@ -2110,14 +2426,34 @@ export async function applySqlEditsToTableDataSnapshot_ACU(
       undefined,
       { requireKnownTables, requireKnownInsertColumns: true },
     );
-    const statements = materializeSystemRowIdsForSqlInserts_ACU(reboundStatements, snapshotCopy);
+    let statements = materializeSystemRowIdsForSqlInserts_ACU(reboundStatements, snapshotCopy);
+    if (Array.isArray(operationOptions.specialIndexLockedSheetKeys) && operationOptions.specialIndexLockedSheetKeys.length > 0) {
+      statements = materializeSpecialIndexCodesForSqlInserts_ACU(
+        statements,
+        snapshotCopy,
+        operationOptions.specialIndexLockedSheetKeys,
+      );
+    }
     await engine.init();
     syncBridge.loadFromTableData(snapshotCopy, { strict: true });
     engine.runBatch(statements);
 
-    const workingData = syncBridge.exportToTableData(resolveSnapshotMate_ACU(snapshotCopy), { strict: true });
+    let workingData = syncBridge.exportToTableData(resolveSnapshotMate_ACU(snapshotCopy), { strict: true });
     const modifiedTableNames = extractTableNamesFromStatements(statements);
     const modifiedKeys = mapSqlTableNamesToSheetKeys_ACU(workingData, modifiedTableNames);
+    if (Array.isArray(operationOptions.specialIndexLockedSheetKeys) && operationOptions.specialIndexLockedSheetKeys.length > 0) {
+      const reconcileByTable = buildSpecialIndexReconcileSqlByTable_ACU(
+        workingData,
+        modifiedKeys,
+        operationOptions.specialIndexLockedSheetKeys,
+      );
+      if (reconcileByTable.size > 0) {
+        const reconcileStatements = [...reconcileByTable.values()].flat();
+        engine.runBatch(reconcileStatements);
+        statements = [...statements, ...reconcileStatements];
+        workingData = syncBridge.exportToTableData(resolveSnapshotMate_ACU(snapshotCopy), { strict: true });
+      }
+    }
     const operationBuild = buildSqlSheetBatchOperations_ACU(statements, workingData, {
       fallbackTargetSheetKeys: operationOptions.targetSheetKeys,
       allowSingleTargetFallback: operationOptions.allowSingleTargetFallback === true,

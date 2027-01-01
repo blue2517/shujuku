@@ -2432,6 +2432,166 @@ describe('SqlTableService', () => {
   });
 
   // ═══════════════════════════════════════════════════════════════
+  // specialIndexLockedSheetKeys（纪要/大纲表编码索引自动编号保护）
+  // ═══════════════════════════════════════════════════════════════
+  describe('applyEditsWithSystemRowIds — 编码索引自动编号保护', () => {
+    it('无 UNIQUE 约束的纪要表重复插入 AM0001 时，自动物化为 AM0002 并同步写入 materializedSqlTexts', async () => {
+      const chronicleData: any = {
+        mate: { type: 'acu', version: 1 },
+        sheet_0: {
+          uid: 'sheet_0',
+          name: '纪要表',
+          sourceData: {
+            ddl: `CREATE TABLE chronicle ( -- 纪要表
+  row_id INTEGER PRIMARY KEY, -- 行号
+  time_span TEXT NOT NULL, -- 时间跨度
+  summary TEXT, -- 概览
+  code_index TEXT NOT NULL -- 编码索引
+);`,
+          },
+          content: [
+            ['row_id', '时间跨度', '概览', '编码索引'],
+            ['1', '2004年1月10日16:30至17:00后', '第一批纪要', 'AM0001'],
+          ],
+          updateConfig: {},
+          exportConfig: {},
+          orderNo: 0,
+        },
+      };
+      mockMergeAll.mockResolvedValue(JSON.parse(JSON.stringify(chronicleData)));
+      await service.loadFromChat();
+
+      const res = service.applyEditsWithSystemRowIds(
+        ["INSERT INTO chronicle (time_span, summary, code_index) VALUES ('2004年1月10日17时25分至2004年1月13日19时后', '第二批纪要', 'AM0001');"],
+        'manual_independent',
+        { specialIndexLockedSheetKeys: ['sheet_0'] } as any,
+      );
+
+      expect(res.success).toBe(true);
+      expect(res.tableData.sheet_0.content.slice(1).map((r: any[]) => r[3])).toEqual(['AM0001', 'AM0002']);
+      expect(service.executeQuery('SELECT row_id, code_index FROM jiyaobiao ORDER BY row_id').values).toEqual([
+        [1, 'AM0001'],
+        [2, 'AM0002'],
+      ]);
+      expect(res.materializedSqlTexts[0]).toContain("'AM0002'");
+      expect(res.materializedSqlTexts[0]).not.toContain("'AM0001'");
+    });
+
+    it('带 UNIQUE + GLOB CHECK 约束的纪要表重复插入 AM0001 或省略编码列时，不触发约束冲突并连续编号', async () => {
+      const chronicleData: any = {
+        mate: { type: 'acu', version: 1 },
+        sheet_0: {
+          uid: 'sheet_0',
+          name: '纪要表',
+          sourceData: {
+            ddl: `CREATE TABLE chronicle ( -- 纪要表
+  row_id INTEGER PRIMARY KEY, -- 行号
+  summary TEXT, -- 概览
+  code_index TEXT NOT NULL UNIQUE CHECK(code_index GLOB 'AM[0-9][0-9][0-9][0-9]') -- 编码索引
+);`,
+          },
+          content: [
+            ['row_id', '概览', '编码索引'],
+            ['1', '第一条', 'AM0001'],
+          ],
+          updateConfig: {},
+          exportConfig: {},
+          orderNo: 0,
+        },
+      };
+      mockMergeAll.mockResolvedValue(JSON.parse(JSON.stringify(chronicleData)));
+      await service.loadFromChat();
+
+      const res = service.applyEditsWithSystemRowIds(
+        [
+          "INSERT INTO chronicle (summary, code_index) VALUES ('重复码', 'AM0001'), ('再重复', 'AM0001');\nINSERT INTO chronicle (summary) VALUES ('省略编码列');",
+        ],
+        'manual_independent',
+        { specialIndexLockedSheetKeys: ['sheet_0'] } as any,
+      );
+
+      expect(res.success).toBe(true);
+      expect(res.tableData.sheet_0.content.slice(1).map((r: any[]) => r[2])).toEqual(['AM0001', 'AM0002', 'AM0003', 'AM0004']);
+      expect(service.executeQuery('SELECT code_index FROM jiyaobiao ORDER BY row_id').values).toEqual([
+        ['AM0001'], ['AM0002'], ['AM0003'], ['AM0004'],
+      ]);
+    });
+
+    it('DELETE 或 UPDATE 造成断号/乱序时（含 UNIQUE + GLOB CHECK），同事务重排为 AM0001..N 并附加修复 SQL', async () => {
+      const chronicleData: any = {
+        mate: { type: 'acu', version: 1 },
+        sheet_0: {
+          uid: 'sheet_0',
+          name: '纪要表',
+          sourceData: {
+            ddl: `CREATE TABLE chronicle ( -- 纪要表
+  row_id INTEGER PRIMARY KEY, -- 行号
+  summary TEXT, -- 概览
+  code_index TEXT NOT NULL UNIQUE CHECK(code_index GLOB 'AM[0-9][0-9][0-9][0-9]') -- 编码索引
+);`,
+          },
+          content: [
+            ['row_id', '概览', '编码索引'],
+            ['1', '第一条', 'AM0001'],
+            ['2', '第二条', 'AM0002'],
+            ['3', '第三条', 'AM0003'],
+          ],
+          updateConfig: {},
+          exportConfig: {},
+          orderNo: 0,
+        },
+      };
+      mockMergeAll.mockResolvedValue(JSON.parse(JSON.stringify(chronicleData)));
+      await service.loadFromChat();
+
+      const res = service.applyEditsWithSystemRowIds(
+        ['DELETE FROM chronicle WHERE row_id = 1;'],
+        'manual_independent',
+        { specialIndexLockedSheetKeys: ['sheet_0'] } as any,
+      );
+
+      expect(res.success).toBe(true);
+      expect(res.tableData.sheet_0.content.slice(1).map((r: any[]) => r[2])).toEqual(['AM0001', 'AM0002']);
+      expect(res.materializedSqlTexts[0]).toContain("UPDATE jiyaobiao SET code_index = 'AM0001' WHERE row_id = 2");
+      expect(res.materializedSqlTexts[0]).toContain("UPDATE jiyaobiao SET code_index = 'AM0002' WHERE row_id = 3");
+    });
+
+    it('未开启自动编号锁（未传入 specialIndexLockedSheetKeys）时，保留 AI 原始编码不改写', async () => {
+      const chronicleData: any = {
+        mate: { type: 'acu', version: 1 },
+        sheet_0: {
+          uid: 'sheet_0',
+          name: '纪要表',
+          sourceData: {
+            ddl: `CREATE TABLE chronicle ( -- 纪要表
+  row_id INTEGER PRIMARY KEY, -- 行号
+  summary TEXT, -- 概览
+  code_index TEXT NOT NULL -- 编码索引
+);`,
+          },
+          content: [
+            ['row_id', '概览', '编码索引'],
+            ['1', '第一条', 'AM0001'],
+          ],
+          updateConfig: {},
+          exportConfig: {},
+          orderNo: 0,
+        },
+      };
+      mockMergeAll.mockResolvedValue(JSON.parse(JSON.stringify(chronicleData)));
+      await service.loadFromChat();
+
+      const res = service.applyEditsWithSystemRowIds(
+        ["INSERT INTO chronicle (summary, code_index) VALUES ('手动编码', 'CUSTOM-9');"],
+        'manual_independent',
+      );
+
+      expect(res.success).toBe(true);
+      expect(res.tableData.sheet_0.content.slice(1).map((r: any[]) => r[2])).toEqual(['AM0001', 'CUSTOM-9']);
+    });
+  });
+
+  // ═══════════════════════════════════════════════════════════════
   // dispose
   // ═══════════════════════════════════════════════════════════════
   describe('dispose', () => {

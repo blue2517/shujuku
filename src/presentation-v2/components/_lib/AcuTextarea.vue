@@ -2,7 +2,10 @@
   <textarea
     ref="textareaRef"
     class="acu-textarea"
-    :class="{ 'acu-textarea--auto-resize': autoResize }"
+    :class="{
+      'acu-textarea--auto-resize': autoResize,
+      'acu-textarea--resizable': isResizable,
+    }"
     :value="modelValue"
     :placeholder="placeholder"
     :rows="rows"
@@ -14,7 +17,7 @@
 </template>
 
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import {
   acuCancelAnimationFrame,
   acuClearTimeout,
@@ -30,14 +33,18 @@ const props = withDefaults(defineProps<{
   rows?: number;
   maxRows?: number;
   autoResize?: boolean;
+  resizable?: boolean;
   disabled?: boolean;
 }>(), {
   placeholder: undefined,
   rows: 4,
   maxRows: undefined,
   autoResize: false,
+  resizable: true,
   disabled: false,
 });
+
+const isResizable = computed(() => props.resizable && !props.autoResize);
 
 const emit = defineEmits<{
   (e: 'update:modelValue', value: string): void;
@@ -78,12 +85,7 @@ function getRowsHeight(el: HTMLTextAreaElement, rows: number): number {
 }
 
 function resizeTextarea(el = textareaRef.value): void {
-  if (!el) return;
-  if (!props.autoResize) {
-    el.style.height = '';
-    el.style.overflowY = '';
-    return;
-  }
+  if (!el || !props.autoResize) return;
 
   const minRows = normalizeRows(props.rows, 1);
   const maxRows = props.maxRows === undefined
@@ -143,8 +145,10 @@ function onInput(ev: Event): void {
 }
 
 function onFocus(ev: FocusEvent): void {
-  resizeTextarea();
-  scheduleTextareaResize();
+  if (props.autoResize) {
+    resizeTextarea();
+    scheduleTextareaResize();
+  }
   emit('focus', ev);
 }
 
@@ -153,6 +157,7 @@ function onBlur(ev: FocusEvent): void {
 }
 
 onMounted(() => {
+  if (!props.autoResize) return;
   void nextTick(() => {
     resizeTextarea();
     scheduleTextareaResize();
@@ -167,8 +172,29 @@ onBeforeUnmount(() => {
 });
 
 watch(
-  () => [props.modelValue, props.rows, props.maxRows, props.autoResize],
+  () => props.autoResize,
+  (enabled, prevEnabled) => {
+    if (!enabled) {
+      clearScheduledResize();
+      stopWatchingSize();
+      if (prevEnabled && textareaRef.value) {
+        textareaRef.value.style.height = '';
+        textareaRef.value.style.overflowY = '';
+      }
+      return;
+    }
+    void nextTick(() => {
+      resizeTextarea();
+      scheduleTextareaResize();
+      watchSizeForAutoResize();
+    });
+  },
+);
+
+watch(
+  () => [props.modelValue, props.rows, props.maxRows],
   () => {
+    if (!props.autoResize) return;
     void nextTick(() => {
       resizeTextarea();
       scheduleTextareaResize();
@@ -207,6 +233,11 @@ watch(
 .acu-textarea--auto-resize {
   overflow-x: hidden !important;
   overflow-y: auto;
+}
+.acu-textarea--resizable {
+  min-height: 48px;
+  overflow: auto;
+  resize: vertical !important;
 }
 .acu-textarea:hover:not(:disabled) {
   background: linear-gradient(var(--acu-hover-overlay), var(--acu-hover-overlay)), var(--acu-bg-2) !important;

@@ -19,6 +19,7 @@ function mountTextarea(opts: {
   rows?: number;
   maxRows?: number;
   autoResize?: boolean;
+  resizable?: boolean;
 } = {}): Mounted {
   const wrapper = defineComponent({
     setup() {
@@ -28,6 +29,7 @@ function mountTextarea(opts: {
         rows: opts.rows,
         maxRows: opts.maxRows,
         autoResize: opts.autoResize,
+        resizable: opts.resizable,
         'onUpdate:modelValue': (next: string) => {
           value.value = next;
         },
@@ -166,5 +168,38 @@ describe('AcuTextarea', () => {
 
     expect(textarea.style.height).toBe('260px');
     expect(textarea.style.overflowY).toBe('auto');
+  });
+
+  it('非 autoResize 默认启用纵向拖动缩放，并在聚焦和输入时保留用户手动拖动的高度', async () => {
+    const { el } = mountTextarea({ initial: '初始提示词', rows: 8 });
+    const textarea = el.querySelector<HTMLTextAreaElement>('textarea.acu-textarea')!;
+    await nextTick();
+
+    expect(textarea.classList.contains('acu-textarea--resizable')).toBe(true);
+    expect(textarea.classList.contains('acu-textarea--auto-resize')).toBe(false);
+
+    // 模拟用户拖动右下角调整高度
+    textarea.style.height = '340px';
+    textarea.dispatchEvent(new Event('focus', { bubbles: true }));
+    await nextTick();
+    expect(textarea.style.height).toBe('340px');
+
+    textarea.value = '修改后的提示词内容';
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    await nextTick();
+    expect(textarea.style.height).toBe('340px');
+  });
+
+  it('resizable=false 或 autoResize=true 时不添加手动纵向缩放类', async () => {
+    const nonResizable = mountTextarea({ rows: 4, resizable: false });
+    const autoResizing = mountTextarea({ rows: 4, autoResize: true });
+    await nextTick();
+
+    expect(
+      nonResizable.el.querySelector('textarea.acu-textarea')!.classList.contains('acu-textarea--resizable'),
+    ).toBe(false);
+    expect(
+      autoResizing.el.querySelector('textarea.acu-textarea')!.classList.contains('acu-textarea--resizable'),
+    ).toBe(false);
   });
 });

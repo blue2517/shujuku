@@ -7425,5 +7425,169 @@ describe('runtime schema 冻结与双权威修复', () => {
       mockSettings.tableMaxRetries = prevRetries;
     }
   });
+
+  it('SQLite 多批追平（同 chunk 内多 bucket）：第二批重新冻结 live runtimeData，可见第一批填表结果且自动保护纪要编码', async () => {
+    const { isSummaryOrOutlineTable_ACU, parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
+    const { ensureStorageProviderReady_ACU, disposeStorageProvider } = await import('../../../src/service/table/table-storage-strategy');
+
+    const chronicleDdl = 'CREATE TABLE chronicle (\n  row_id INTEGER PRIMARY KEY, -- 行号\n  summary TEXT, -- 概览\n  code_index TEXT NOT NULL -- 编码索引\n);';
+    const templateChronicle: any = {
+      mate: { type: 'acu', version: 1 },
+      sheet_0: {
+        uid: 'sheet_0',
+        name: '纪要表',
+        sourceData: { ddl: chronicleDdl },
+        content: [['row_id', '概览', '编码索引']],
+        updateConfig: {},
+        exportConfig: {},
+        orderNo: 0,
+      },
+    };
+
+    vi.mocked(isSummaryOrOutlineTable_ACU).mockImplementation((name: string) => String(name || '').includes('纪要'));
+    vi.mocked(parseTableTemplateJson_ACU).mockReturnValue(JSON.parse(JSON.stringify(templateChronicle)));
+
+    const chat: any[] = [
+      {
+        is_user: false,
+        mes: 'AI 锚点',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              checkpoint: { kind: 'full', reason: 'init', createdAt: 1, data: JSON.parse(JSON.stringify(templateChronicle)) },
+              logEntries: [],
+            },
+          },
+        },
+      },
+      { is_user: true, mes: '用户1' },
+      { is_user: false, mes: 'AI 第1批剧情' },
+      { is_user: true, mes: '用户2' },
+      { is_user: false, mes: 'AI 第2批剧情' },
+    ];
+    mockChatArrayForSeedStage.length = 0;
+    mockChatArrayForSeedStage.push(...chat);
+
+    const provider = await ensureStorageProviderReady_ACU();
+    await provider.replaceAllData(JSON.parse(JSON.stringify(templateChronicle)));
+    mockEnsureStorageProviderReady.mockResolvedValue(provider as any);
+
+    const seenRuntimeRowsByBatch: any[][][] = [];
+    const seenSpecialIndexLockedKeysByBatch: Array<readonly string[] | undefined> = [];
+    mockPrepareAIInput.mockImplementation(async (_messages: any, _mode: string, _keys: string[] | null, opts: any) => {
+      seenRuntimeRowsByBatch.push(JSON.parse(JSON.stringify(opts?.sqlApplyScope?.runtimeData?.sheet_0?.content || [])));
+      seenSpecialIndexLockedKeysByBatch.push(opts?.sqlApplyScope?.specialIndexLockedSheetKeys);
+      return { tableDataText: 'table', messagesText: 'msg' };
+    });
+
+    // 两批 AI 即使都输出 AM0001：
+    // 1) 第二批的 sqlApplyScope.runtimeData 必须已经包含第一批插入的 AM0001 行；
+    // 2) 编码索引自动编号保护应自动将第二批写入物化为 AM0002。
+    mockCallCustomOpenAI
+      .mockResolvedValueOnce("<tableEdit>INSERT INTO chronicle (summary, code_index) VALUES ('第一批纪要', 'AM0001');</tableEdit>")
+      .mockResolvedValueOnce("<tableEdit>INSERT INTO chronicle (summary, code_index) VALUES ('第二批纪要', 'AM0001');</tableEdit>");
+
+    try {
+      const result = await processGroupedRuntimeChunk_ACU(
+        [{ key: 'chronicle', groupId: 0, indices: [2, 4], batchSize: 1, sheetKeys: ['sheet_0'], requestOptions: null }],
+        'manual_independent',
+      );
+
+      expect(result.success, result.error).toBe(true);
+      expect(result.committedBucketCount).toBe(2);
+      // 批 1 开始前为空表；批 2 开始前必须能看到批 1 插入的 AM0001 行
+      expect(seenRuntimeRowsByBatch).toHaveLength(2);
+      expect(seenRuntimeRowsByBatch[0]).toEqual([['row_id', '概览', '编码索引']]);
+      expect(seenRuntimeRowsByBatch[1]).toEqual([
+        ['row_id', '概览', '编码索引'],
+        ['1', '第一批纪要', 'AM0001'],
+      ]);
+      // 两批均携带 specialIndexLockedSheetKeys=['sheet_0']
+      expect(seenSpecialIndexLockedKeysByBatch).toEqual([['sheet_0'], ['sheet_0']]);
+      // 最终 SQLite 中两行编码严格为 AM0001、AM0002（无重复）
+      expect(provider.executeQuery('SELECT row_id, summary, code_index FROM jiyaobiao ORDER BY row_id').values).toEqual([
+        [1, '第一批纪要', 'AM0001'],
+        [2, '第二批纪要', 'AM0002'],
+      ]);
+    } finally {
+      disposeStorageProvider();
+      vi.mocked(isSummaryOrOutlineTable_ACU).mockReturnValue(false);
+    }
+  });
+
+  it('stage_only 跨边界前多批追平（非 SQLite）：第二批基底叠加第一批 staging 结果，不回退空模板也不覆盖第一批数据', async () => {
+    const { isSqliteMode } = await import('../../../src/service/table/storage-mode');
+    const { parseTableTemplateJson_ACU } = await import('../../../src/shared/utils');
+
+    vi.mocked(isSqliteMode).mockReturnValue(false);
+    const emptyTemplate: any = {
+      mate: { type: 'acu', version: 1 },
+      sheet_0: { name: '纪要表', content: [['row_id', '概览', '编码索引']], updateConfig: {} },
+    };
+    vi.mocked(parseTableTemplateJson_ACU).mockReturnValue(JSON.parse(JSON.stringify(emptyTemplate)));
+
+    // 原 full checkpoint 位于 messageIndex=4，前两批（0, 2）早于原根且尚未有任何聊天 V2 帧。
+    const chat: any[] = [
+      { is_user: false, mes: 'AI 0' },
+      { is_user: true, mes: '用户1' },
+      { is_user: false, mes: 'AI 2' },
+      { is_user: true, mes: '用户3' },
+      {
+        is_user: false,
+        mes: 'AI 4',
+        TavernDB_ACU_IsolatedData: {
+          '': {
+            _acu_storage_version: 2,
+            storageFrame: {
+              version: 2,
+              checkpoint: { kind: 'full', reason: 'init', createdAt: 1, data: JSON.parse(JSON.stringify(emptyTemplate)) },
+              logEntries: [],
+            },
+          },
+        },
+      },
+    ];
+    mockChatArrayForSeedStage.length = 0;
+    mockChatArrayForSeedStage.push(...chat);
+
+    const seenBaseRowsByBatch: any[][][] = [];
+    mockPrepareAIInput.mockImplementation(async (_messages: any, _mode: string, _keys: string[] | null, opts: any) => {
+      seenBaseRowsByBatch.push(JSON.parse(JSON.stringify(opts?.tableData?.sheet_0?.content || [])));
+      return { tableDataText: 'table', messagesText: 'msg' };
+    });
+    mockCallCustomOpenAI
+      .mockResolvedValueOnce('<tableEdit>batch1</tableEdit>')
+      .mockResolvedValueOnce('<tableEdit>batch2</tableEdit>');
+    mockParseAndApplyTableEditsToData.mockImplementation((aiResponse: string, tableData: any) => {
+      if (aiResponse.includes('batch1')) {
+        tableData.sheet_0.content.push(['1', '第一批纪要', 'AM0001']);
+      } else {
+        tableData.sheet_0.content.push(['2', '第二批纪要', 'AM0002']);
+      }
+      return { success: true, modifiedKeys: ['sheet_0'], appliedEdits: 1 };
+    });
+
+    const result = await processGroupedRuntimeChunk_ACU(
+      [{ key: 'chronicle', groupId: 0, indices: [0, 2], batchSize: 1, sheetKeys: ['sheet_0'], requestOptions: null }],
+      'manual_independent',
+      { commitMode: 'stage_only', syncAfterCommit: false, stagedTargetSheetKeys: ['sheet_0'] },
+    );
+
+    expect(result.success, result.error).toBe(true);
+    expect(result.committedBucketCount).toBe(2);
+    // 第二批必须看到第一批 staged 的行，而不是被 V2 空回放重置为空模板
+    expect(seenBaseRowsByBatch).toEqual([
+      [['row_id', '概览', '编码索引']],
+      [['row_id', '概览', '编码索引'], ['1', '第一批纪要', 'AM0001']],
+    ]);
+    // 最终内存 staging 快照同时保留两批数据
+    expect(mockCurrentJsonTableData.sheet_0.content).toEqual([
+      ['row_id', '概览', '编码索引'],
+      ['1', '第一批纪要', 'AM0001'],
+      ['2', '第二批纪要', 'AM0002'],
+    ]);
+  });
 });
 

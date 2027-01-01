@@ -94,6 +94,12 @@ export interface SqlTableApplyScope_ACU {
    */
   readonly runtimeData?: TableDataObject_ACU;
   /**
+   * 本次填表启用了「编码索引自动编号」（specialIndexLock）的纪要/大纲类表键列表。
+   * SQLite 写路径据此在 INSERT 物化与同事务提交前自动维护顺序编号（AM0001..），
+   * 保证 live SQLite、导出视图与 V2 sql_sheet_batch 回放日志一致。
+   */
+  readonly specialIndexLockedSheetKeys?: readonly string[];
+  /**
    * 请求前冻结 runtime schema 失败的结构化标记（provider 未 ready / 导出失败 /
    * schema 解析失败）。消费方必须先检查并 fail-closed：不进入 UNIFIED_GROUP_ERROR_FEEDBACK、
    * 不触发第二次模型调用、不等待 5 秒重试。
