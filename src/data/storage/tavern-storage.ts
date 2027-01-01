@@ -10,7 +10,7 @@ import { logDebug_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
 import { isExtensionMode } from '../../shared/runtime-env';
 
 // ── 常量 ──
-import { idbRequestToPromise_ACU, isIndexedDbAvailable_ACU } from '../../shared/idb-import-temp';
+import { idbRequestToPromise_ACU, isIndexedDbAvailable_ACU } from '../../shared/idb-utils';
 
 export const USE_TAVERN_SETTINGS_STORAGE_ACU = true;
 export const TAVERN_SETTINGS_NAMESPACE_ACU = `${SCRIPT_ID_PREFIX_ACU}__userscript_settings_v1`;

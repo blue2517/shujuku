@@ -8,16 +8,12 @@ export const dashboardCopy = {
       "这里显示当前聊天和已开启功能的状态。只有标为“需要处理”的项目才会影响使用；未启用或待准备通常不需要操作。",
     togglesTitle: "开关",
     togglesDescription:
-      "基础设置：当前聊天中可随时开关的功能。高级设置：调整后可能影响数据库运行，请谨慎修改。",
+      "集中管理常用开关、功能模块、填表执行选项与存储模式。",
   },
-  groups: {
-    ariaLabel: "开关分组切换",
-    basic: "基础设置",
-    advanced: "高级设置",
-  },
-  developerToggle: {
-    label: "启用开发者选项",
-    description: "默认关闭。显示开发者页面，不推荐无经验用户启用。",
+  runtime: {
+    maxConcurrentGroupsLabel: "最大并发更新组数",
+    maxConcurrentGroupsHint:
+      "大于 1 时，多个表格分组可能同时调用填表 API。数值越大越快，但 API 压力和失败后排查难度也越高。",
   },
   storage: {
     sectionLabel: "存储模式",
@@ -131,10 +127,6 @@ export const dashboardCopy = {
         ? "当前存储模式是 SQLite，还没有加载表格模板。第一次填表前，请确认模板已经补好 SQL 表结构信息。"
         : "当前存储模式是原生 JSON，还没有加载表格模板。继续使用原生 JSON 时无需处理 SQL 模板信息。";
     },
-    looksSqlBadge: "开发者提示",
-    looksSqlSummary(ddlCount: number, total: number): string {
-      return `当前存储模式是原生 JSON，开发者检查发现 ${ddlCount}/${total} 张表包含 SQL 结构信息。若要使用 SQLite，请在高级设置里选择“SQLite”；继续使用原生 JSON 时通常无需处理。`;
-    },
     nativeModeBadge: "原生 JSON",
     nativeModeSummary(total: number): string {
       return `当前存储模式是原生 JSON，已加载 ${total} 张表。模板中的 SQL 信息不会影响原生 JSON 模式运行；需要切换 SQLite 时再检查模板。`;
@@ -183,9 +175,9 @@ export const dashboardCopy = {
     title: "运行日志",
     action: "查看运行日志",
     noErrorBadge: "无报错",
-    noErrorSummary(warnCount: number, showDeveloperDiagnostics = false): string {
-      return showDeveloperDiagnostics && warnCount
-        ? `本次前端会话没有记录到 Error 级别日志；开发者模式下可见 ${warnCount} 条 Warn。`
+    noErrorSummary(warnCount: number): string {
+      return warnCount
+        ? `本次前端会话没有记录到 Error 级别日志，另有 ${warnCount} 条 Warn。`
         : "本次前端会话没有记录到 Error 级别日志。";
     },
     errorBadge(errorCount: number): string {
@@ -256,11 +248,6 @@ export const dashboardCopy = {
       description:
         "默认开启。详情前往对应页面；默认仅召回记忆，进阶版含剧情规划。仅推荐在测试或自由发挥时关闭。",
     },
-    externalImport: {
-      label: "外部导入",
-      description:
-        "手动功能。将 TXT 小说快速转为未精修的世界书条目，方便制作角色卡。",
-    },
     contentReplace: {
       label: "正文替换",
       description:
@@ -270,6 +257,11 @@ export const dashboardCopy = {
       label: "交火模式",
       description:
         "默认关闭。详情前往对应页面，增强记忆召回效果。需配置向量API服务。",
+    },
+    strictJsonTableFill: {
+      label: "严格 JSON 填表响应",
+      description:
+        "默认关闭。开启后原生表格输出结构化操作，SQLite 输出 JSON 包裹的 SQL 脚本。",
     },
   },
   templatePreset: {

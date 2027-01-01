@@ -129,27 +129,8 @@ describe('PlotPage', () => {
     mount.__resetAcuV2MountForTests();
   });
 
-  it('开发者选项关闭时，编辑抽屉不渲染"匹配替换"字段', async () => {
+  it('编辑抽屉默认直接渲染"匹配替换"字段（含 5 个数字字段）与关闭按钮', async () => {
     const { mount } = await mountPlotPage();
-
-    const editButton = Array.from(document.querySelectorAll('button'))
-      .find(b => b.getAttribute('title') === '编辑当前预设') as HTMLButtonElement | undefined;
-    expect(editButton).not.toBeUndefined();
-    editButton!.click();
-    await new Promise(r => setTimeout(r, 0));
-
-    const drawer = document.querySelector('.acu-v2-drawer');
-    expect(drawer).not.toBeNull();
-    expect(drawer!.textContent || '').not.toContain('匹配替换（进阶）');
-    const footerButtons = Array.from(drawer!.querySelectorAll<HTMLButtonElement>('.acu-v2-plot-drawer__actions button'));
-    expect(footerButtons[0].textContent?.trim()).toBe('关闭');
-    expect(footerButtons[0].classList.contains('acu-btn--default')).toBe(true);
-    expect(drawer!.textContent || '').not.toContain('取消');
-    mount.__resetAcuV2MountForTests();
-  });
-
-  it('开发者选项开启时，在编辑抽屉渲染"匹配替换"字段（含 5 个数字字段）', async () => {
-    const { mount } = await mountPlotPage({ devOptions: { plotAdvanced: true } });
 
     expect(document.querySelector('.acu-v2-plot-page')!.textContent || '').not.toContain('匹配替换（进阶）');
 
@@ -166,6 +147,10 @@ describe('PlotPage', () => {
     expect(drawerText).toContain('随当前剧情推进预设保存');
     expect(drawerText.indexOf('标签筛选')).toBeLessThan(drawerText.indexOf('匹配替换（进阶）'));
     expect(drawerText.indexOf('匹配替换（进阶）')).toBeLessThan(drawerText.indexOf('当前任务使用的 API'));
+    const footerButtons = Array.from(drawer!.querySelectorAll<HTMLButtonElement>('.acu-v2-plot-drawer__actions button'));
+    expect(footerButtons[0].textContent?.trim()).toBe('关闭');
+    expect(footerButtons[0].classList.contains('acu-btn--default')).toBe(true);
+    expect(drawerText).not.toContain('取消');
 
     const inputs = Array.from(document.querySelectorAll('.acu-v2-plot-match-fields input[type="number"]'));
     expect(inputs).toHaveLength(5);
@@ -174,7 +159,7 @@ describe('PlotPage', () => {
   });
 
   it('编辑抽屉保存匹配替换参数到当前剧情推进预设', async () => {
-    const { mount, settings } = await mountPlotPage({ devOptions: { plotAdvanced: true } });
+    const { mount, settings } = await mountPlotPage();
 
     const editButton = Array.from(document.querySelectorAll('button'))
       .find(b => b.getAttribute('title') === '编辑当前预设') as HTMLButtonElement | undefined;

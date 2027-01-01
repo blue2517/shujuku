@@ -8,11 +8,10 @@
 import { currentJsonTableData_ACU, settings_ACU } from '../../service/runtime/state-manager';
 import { saveSettingsAndNotify_ACU } from './settings-ui-helpers';
 import { escapeHtml_ACU } from '../../shared/html-helpers';
-import { parseTableTemplateJson_ACU } from '../../shared/utils';
 import { getSelectedManualSheetKeys_ACU } from '../triggers/settings-ui-sync';
 import { getSortedSheetKeys_ACU } from '../../service/template/chat-scope';
 import { jQuery_API_ACU } from '../dom-utils';
-import { $manualTableSelector_ACU, $importTableSelector_ACU } from '../state/ui-refs';
+import { $manualTableSelector_ACU } from '../state/ui-refs';
 import type { UIComponent_ACU } from '../component-base';
 
 // ─── 组件配置接口 ──────────────────────────────────────
@@ -156,26 +155,6 @@ const manualSelector = new TableSelectorComponent({
   emptyKeysText: '暂无表格可选。',
 });
 
-const importSelector = new TableSelectorComponent({
-  getDataSource: () => getImportBaseTableData_ACU(),
-  getSelectedKeys: () => {
-    const resolved = getSelectedImportSheetKeys_ACU();
-    if (!Array.isArray(settings_ACU.importSelectedTables) || JSON.stringify(settings_ACU.importSelectedTables) !== JSON.stringify(resolved)) {
-      settings_ACU.importSelectedTables = resolved;
-      saveSettingsAndNotify_ACU();
-    }
-    return resolved;
-  },
-  getContainer: () => $importTableSelector_ACU,
-  saveSelection: (keys: string[]) => {
-    settings_ACU.importSelectedTables = keys;
-    settings_ACU.hasImportTableSelection = true;
-    saveSettingsAndNotify_ACU();
-  },
-  emptyDataText: '尚未加载表格结构。',
-  emptyKeysText: '暂无表格可选。',
-});
-
 // ─── 兼容层：保留原有导出函数签名 ─────────────────────
 
 export function renderManualTableSelector_ACU() {
@@ -193,53 +172,6 @@ export function getManualSelectionFromUI_ACU() {
     return keys;
   }
   return getSelectedManualSheetKeys_ACU();
-}
-
-// ─── 外部导入表格选择器 ────────────────────────────────
-
-export function getImportBaseTableData_ACU() {
-  try {
-    const templateData = parseTableTemplateJson_ACU({ stripSeedRows: true });
-    if (templateData) return templateData;
-  } catch (e) {
-    // ignore
-  }
-  return currentJsonTableData_ACU || null;
-}
-
-export function getSelectedImportSheetKeys_ACU() {
-  const base = getImportBaseTableData_ACU();
-  if (!base) return [];
-  const availableKeys = getSortedSheetKeys_ACU(base);
-  const saved = Array.isArray(settings_ACU.importSelectedTables) ? settings_ACU.importSelectedTables : [];
-  if (!settings_ACU.hasImportTableSelection) return availableKeys;
-  const validSaved = saved.filter((k: string) => availableKeys.includes(k));
-  return validSaved;
-}
-
-export function renderImportTableSelector_ACU() {
-  const $container = $importTableSelector_ACU;
-  if (!$container || !$container.length) return;
-  importSelector.mount($container);
-}
-
-export function getImportSelectionFromUI_ACU() {
-  const keys = importSelector.getSelectionFromUI();
-  if (keys.length > 0 || settings_ACU.hasImportTableSelection) {
-    settings_ACU.importSelectedTables = keys;
-    settings_ACU.hasImportTableSelection = true;
-    saveSettingsAndNotify_ACU();
-    return keys;
-  }
-  return getSelectedImportSheetKeys_ACU();
-}
-
-export function handleImportSelectAll_ACU() {
-  importSelector.selectAll();
-}
-
-export function handleImportSelectNone_ACU() {
-  importSelector.selectNone();
 }
 
 export function handleManualSelectAll_ACU() {

@@ -384,4 +384,49 @@ describe('TablePage', () => {
     mount.__resetAcuV2MountForTests();
   });
 
+  it('标签筛选面板支持切换「填表上下文排除用户楼层」（默认关闭）并自定义用户/助手标签', async () => {
+    const { mount, settings, saveSettings } = await mountTablePage();
+
+    const page = document.querySelector('.acu-v2-table-page') as HTMLElement;
+    const filterPanel = page.querySelector<HTMLElement>('#table-filter-panel')!;
+    expect(filterPanel.textContent).toContain('填表上下文排除用户楼层');
+
+    const excludeToggle = filterPanel.querySelector<HTMLButtonElement>(
+      'button[data-acu-setting-key="tableContextExcludeUserMessages"]',
+    )!;
+    expect(excludeToggle).not.toBeNull();
+    expect(excludeToggle.getAttribute('aria-checked')).toBe('false');
+
+    const userTagInput = filterPanel.querySelector<HTMLInputElement>(
+      '[data-acu-setting-key="tableContextUserTag"] input',
+    )!;
+    const assistantTagInput = filterPanel.querySelector<HTMLInputElement>(
+      '[data-acu-setting-key="tableContextAssistantTag"] input',
+    )!;
+    expect(userTagInput.value).toBe('用户输入');
+    expect(assistantTagInput.value).toBe('助手回复');
+    expect(userTagInput.disabled).toBe(false);
+
+    userTagInput.value = '<导演指令>';
+    userTagInput.dispatchEvent(new Event('change', { bubbles: true }));
+    assistantTagInput.value = '剧情正文';
+    assistantTagInput.dispatchEvent(new Event('change', { bubbles: true }));
+    await nextTick();
+
+    expect(settings.tableContextUserTag).toBe('导演指令');
+    expect(settings.tableContextAssistantTag).toBe('剧情正文');
+    expect(userTagInput.value).toBe('导演指令');
+    expect(assistantTagInput.value).toBe('剧情正文');
+
+    excludeToggle.click();
+    await nextTick();
+
+    expect(settings.tableContextExcludeUserMessages).toBe(true);
+    expect(excludeToggle.getAttribute('aria-checked')).toBe('true');
+    expect(userTagInput.disabled).toBe(true);
+    expect(saveSettings).toHaveBeenCalled();
+
+    mount.__resetAcuV2MountForTests();
+  });
+
 });

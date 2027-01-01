@@ -127,10 +127,9 @@ import { $popupInstance_ACU } from '../state/ui-refs';
                   // 默认启用时：仅对"非数据库生成条目"做默认勾选（数据库生成条目不在UI显示，也不需要用户勾选）
                   (cfg.enabledEntries as Record<string, any>)[bookName] = bookEntries                      .filter((entry: Record<string, any>) => {
                           const comment = entry?.comment || entry?.name || '';
-                          let normalizedComment = String(comment).replace(/^ACU-\[[^\]]+\]-/, '');
-                          normalizedComment = normalizedComment.replace(/^外部导入-(?:[^-]+-)?/, '');
+                          const normalizedComment = String(comment).replace(/^ACU-\[[^\]]+\]-/, '');
 
-                          // UI 不显示：数据库生成条目（含隔离/外部导入前缀），以及 OutlineTable
+                          // UI 不显示：数据库生成条目，以及 OutlineTable
                           if (normalizedComment.startsWith('TavernDB-ACU-OutlineTable')) return false;
                           const isDbGenerated =
                               normalizedComment.startsWith('TavernDB-ACU-') ||
@@ -150,10 +149,9 @@ import { $popupInstance_ACU } from '../state/ui-refs';
               const visibleEntries: Record<string, any>[] = [];
               bookEntries.forEach((entry: Record<string, any>) => {
                   const comment = entry?.comment || entry?.name || '';
-                  let normalizedComment = String(comment).replace(/^ACU-\[[^\]]+\]-/, '');
-                  normalizedComment = normalizedComment.replace(/^外部导入-(?:[^-]+-)?/, '');
+                  const normalizedComment = String(comment).replace(/^ACU-\[[^\]]+\]-/, '');
 
-                  // UI 不显示：数据库生成条目（含隔离/外部导入前缀），以及 OutlineTable
+                  // UI 不显示：数据库生成条目，以及 OutlineTable
                   if (normalizedComment.startsWith('TavernDB-ACU-OutlineTable')) return;
                   const isDbGenerated =
                       normalizedComment.startsWith('TavernDB-ACU-') ||
@@ -527,30 +525,6 @@ import { $popupInstance_ACU } from '../state/ui-refs';
           const match = bookText.includes(q) || matchedBooks.has(book);
           $h.toggle(match);
       });
-  }
-
-  // [新增] 填充外部导入专用的世界书选择器
-  export async function populateImportWorldbookTargetSelector_ACU() {
-      if (!$popupInstance_ACU) return;
-      const $select = $popupInstance_ACU.find(`#${SCRIPT_ID_PREFIX_ACU}-import-worldbook-injection-target`);
-      if (!$select.length) return;
-      $select.empty();
-      try {
-          const bookNames = await getWorldbookNames_ACU();
-          // 只添加世界书选项，不添加角色卡绑定和常规更新目标选项
-          bookNames.forEach((bookName: string) => {
-              $select.append(`<option value="${escapeHtml_ACU(bookName)}">${escapeHtml_ACU(bookName)}</option>`);
-          });
-          // 设置当前选中的值
-          $select.val(settings_ACU.importWorldbookTarget || '');
-          // 应用筛选（若存在）
-          try {
-              const $filter = $popupInstance_ACU.find(`#${SCRIPT_ID_PREFIX_ACU}-import-worldbook-injection-target-filter`);
-              if ($filter.length) applyWorldbookSelectFilter_ACU($select, $filter.val());
-          } catch (e) {}
-      } catch (error) {
-          logError_ACU('Failed to populate import worldbook target selector:', error);
-      }
   }
 
   export async function populateWorldbookList_ACU() {

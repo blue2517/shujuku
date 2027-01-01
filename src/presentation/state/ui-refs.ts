@@ -55,10 +55,7 @@ export let $apiConfigSectionToggle_ACU: JQRef,
   $saveRetainRecentLayersButton_ACU: JQRef,
   $manualTableSelector_ACU: JQRef,
   $manualTableSelectAll_ACU: JQRef,
-  $manualTableSelectNone_ACU: JQRef,
-  $importTableSelector_ACU: JQRef,
-  $importTableSelectAll_ACU: JQRef,
-  $importTableSelectNone_ACU: JQRef;
+  $manualTableSelectNone_ACU: JQRef;
 
 export function _set_$popupInstance_ACU(v: JQRef) { $popupInstance_ACU = v; }
 
@@ -111,7 +108,4 @@ export function _assignUIPlaceholders_ACU(map: Record<string, JQRef>) {
   if (map.$manualTableSelector_ACU !== undefined) $manualTableSelector_ACU = map.$manualTableSelector_ACU;
   if (map.$manualTableSelectAll_ACU !== undefined) $manualTableSelectAll_ACU = map.$manualTableSelectAll_ACU;
   if (map.$manualTableSelectNone_ACU !== undefined) $manualTableSelectNone_ACU = map.$manualTableSelectNone_ACU;
-  if (map.$importTableSelector_ACU !== undefined) $importTableSelector_ACU = map.$importTableSelector_ACU;
-  if (map.$importTableSelectAll_ACU !== undefined) $importTableSelectAll_ACU = map.$importTableSelectAll_ACU;
-  if (map.$importTableSelectNone_ACU !== undefined) $importTableSelectNone_ACU = map.$importTableSelectNone_ACU;
 }

@@ -46,7 +46,6 @@ import {
   getCurrentTableDisplayData_ACU,
   getCurrentCharSettings_ACU,
   getCurrentWorldbookConfig_ACU,
-  getSelectedImportTableKeys_ACU,
   getSelectedManualTableKeys_ACU,
  hasRuntimeTableData_ACU,
 } from '../../../src/service/settings/settings-readers';
@@ -56,8 +55,6 @@ beforeEach(() => {
   mockSettings.zeroTkOccupyModeDefault = false;
   mockSettings.manualSelectedTables = [];
   mockSettings.hasManualSelection = false;
-  mockSettings.importSelectedTables = [];
-  mockSettings.hasImportTableSelection = false;
   currentTables = { sheet_b: {}, sheet_a: {} };
   parseTableTemplate.mockReset();
   parseTableTemplate.mockReturnValue(null);
@@ -129,25 +126,6 @@ describe('持久化表格选择读取器', () => {
     mockSettings.manualSelectedTables = ['sheet_b', 'deleted', 'sheet_b'];
 
     expect(getSelectedManualTableKeys_ACU()).toEqual(['sheet_b', 'sheet_b']);
-  });
-
-  it('导入选择优先使用无种子行模板；显式空选择不回退为全选', () => {
-    parseTableTemplate.mockReturnValue({ template_b: {}, template_a: {} });
-    expect(getSelectedImportTableKeys_ACU()).toEqual(['template_a', 'template_b']);
-
-    mockSettings.hasImportTableSelection = true;
-    mockSettings.importSelectedTables = [];
-
-    expect(getSelectedImportTableKeys_ACU()).toEqual([]);
-    expect(parseTableTemplate).toHaveBeenCalledWith({ stripSeedRows: true });
-  });
-
-  it('模板不可用时导入选择回退到当前聊天表格', () => {
-    parseTableTemplate.mockImplementation(() => { throw new Error('invalid template'); });
-    mockSettings.hasImportTableSelection = true;
-    mockSettings.importSelectedTables = ['sheet_b', 'deleted'];
-
-    expect(getSelectedImportTableKeys_ACU()).toEqual(['sheet_b']);
   });
 });
 

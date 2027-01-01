@@ -41,7 +41,6 @@
       </section>
 
       <AcuDisclosureGroup
-        v-if="showAdvanced"
         class="acu-form-fill-update-settings-panel__advanced"
         label="高级参数"
         :meta="advancedMetaLabel"
@@ -88,15 +87,6 @@ import AcuSelect, { type AcuSelectOption } from "./_lib/AcuSelect.vue";
 import AcuToggle from "./_lib/AcuToggle.vue";
 
 type UpdateEveryId = "1" | "3" | "5" | "custom";
-
-withDefaults(
-  defineProps<{
-    showAdvanced?: boolean;
-  }>(),
-  {
-    showAdvanced: true,
-  },
-);
 
 const settings = useFormFillSettings();
 const {

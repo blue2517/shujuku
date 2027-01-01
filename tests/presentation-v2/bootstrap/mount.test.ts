@@ -42,10 +42,6 @@ function setParent(parent: any) {
   });
 }
 
-function persistAdvancedMode(): void {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify({ uiMode: { mode: 'advanced' } }));
-}
-
 afterEach(() => {
   // jsdom 默认 window.parent === window；测试结束恢复
   setParent(window);
@@ -59,7 +55,6 @@ describe('mount — 当前文档场景', () => {
   });
 
   it('window.parent === window 时，根节点和 SFC 样式都注入当前 document', async () => {
-    persistAdvancedMode();
     const { mount, host, styleRuntime } = await freshImport();
     expect(host.getAcuHostSource()).toBe('current-document');
 
@@ -78,12 +73,15 @@ describe('mount — 当前文档场景', () => {
 
     const text = root!.textContent || '';
     expect(text).toContain('SP·数据库 VIII');
-    // 高手模式默认页是 dashboard，sidebar 有"概览/配置/功能/工具"四组标题
+    // 默认页是 dashboard，sidebar 有"概览/配置/功能/工具"四组标题，且无基础/开发者模式切换
     expect(text).toContain('仪表盘');
     expect(text).toContain('概览');
     expect(text).toContain('配置');
     expect(text).toContain('功能');
     expect(text).toContain('工具');
+    expect(text).not.toContain('基础模式');
+    expect(text).not.toContain('高手模式');
+    expect(text).not.toContain('开发者选项');
 
     mount.__resetAcuV2MountForTests();
   });
@@ -191,7 +189,6 @@ describe('mount — 当前文档场景', () => {
   });
 
   it('汉堡按钮打开移动端导航抽屉，点击页面项后关闭抽屉并切换页面', async () => {
-    persistAdvancedMode();
     const { mount } = await freshImport();
     await mount.openAcuV2App();
 
@@ -349,7 +346,6 @@ describe('mount — 父文档场景（iframe 模拟）', () => {
 
   it('父文档挂载时，Vue 创建的表单控件属于父文档 realm', async () => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify({
-      uiMode: { mode: 'advanced' },
       router: { activePageId: 'api' },
     }));
 

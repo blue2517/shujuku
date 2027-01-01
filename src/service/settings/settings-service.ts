@@ -15,7 +15,7 @@ import { getCurrentTemplatePresetName_ACU, normalizeTemplatePresetSelectionValue
 import { persistSettingsToStorage_ACU } from '../../data/storage/config-storage';
 import { getCurrentVectorMemoryConfig_ACU } from '../vector/vector-memory-config';
 import { clearLatestSummaryVectorRecallSnapshot_ACU } from '../vector/summary-vector-recall-cache';
-import { isIndexedDbAvailable_ACU } from '../../shared/idb-import-temp';
+import { isIndexedDbAvailable_ACU } from '../../shared/idb-utils';
 import { configIdbCacheLoaded_ACU, ensureConfigIdbCacheLoaded_ACU, getConfigStorage_ACU, initTavernSettingsBridge_ACU, migrateKeyToTavernStorageIfNeeded_ACU, pendingSettingsReloadFromIdb_ACU, _set_pendingSettingsReloadFromIdb_ACU} from '../../data/storage/tavern-storage';
 import { ensureTagRulesCompat_ACU } from '../plot/plot-logic';
 import { getDefaultTemplateSnapshot_ACU, getTemplatePreset_ACU } from '../template/template-preset-service';
@@ -899,11 +899,13 @@ export   function buildDefaultSettings_ACU() {
           // [填表功能] 正文标签排除：将指定标签内容从上下文中移除
           tableContextExcludeTags: '',
           tableContextExcludeRules: [] as any[],
+          // [填表功能] 上下文消息包装与楼层过滤
+          tableContextExcludeUserMessages: false,
+          tableContextUserTag: '用户输入',
+          tableContextAssistantTag: '助手回复',
           // [填表功能] 仅识别最后一对 <tableEdit> 标签
           tableEditLastPairOnly: true,
           removeTags: '',
-          importSplitSize: 10000,
-          importPromptExcludeImportedWorldbookEntries: true, // [新增] 仅外部导入时，填表提示词中的世界书占位符屏蔽所有带"外部导入-"标签的条目
           skipUpdateFloors: 0, // 跳过更新楼层（全局）
           retainRecentLayers: 100, // [新增] 保留最近N层本地数据 (0或空=全部保留)
           manualSelectedTables: [] as any[],

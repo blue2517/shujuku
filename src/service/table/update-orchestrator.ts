@@ -194,7 +194,6 @@ export interface GroupFillJob_ACU {
     requestOptions: Record<string, any> | null;
     baseSnapshot: Record<string, any>;
     baseRevision?: string | null;
-    isImportMode?: boolean;
     /** AI 请求发起前锁定的提交作用域；后续不得重新读取全局当前聊天。 */
     chatKey?: string;
     isolationKey?: string;
@@ -638,10 +637,8 @@ function buildWriteSetForSheetKeys_ACU(sheetKeys: string[] | null | undefined, f
 
 function buildFlightModeHiddenRowsBeforePersist_ACU(
     beforeData: Record<string, any>,
-    isImportMode: boolean,
 ): (afterData: Record<string, any>) => { rollback?: () => void } | void {
     return (afterData) => {
-        if (isImportMode) return;
         const state = getCurrentFlightModeState_ACU();
         if (!state.enabled) return;
         const hiddenRowIds = getHiddenChronicleRowIdsAfterBigSummaryInsert_ACU(beforeData, afterData, state);
@@ -978,7 +975,6 @@ export async function collectGroupFillResponse_ACU(
     try {
         dynamicContent = await prepareAIInput_ACU(job.messagesForContext, job.updateMode, job.targetSheetKeys, {
             tableData: job.baseSnapshot,
-            excludeImportTaggedWorldbookEntries: job.isImportMode === true && settings_ACU.importPromptExcludeImportedWorldbookEntries !== false,
             agentGreenlights: Array.isArray(pendingFinalGenerationGreenlights_ACU) ? [...pendingFinalGenerationGreenlights_ACU] : [],
             isolationKey: job.isolationKey,
             templateScope: job.templateScope,
@@ -1301,7 +1297,6 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
     options: {
         saveTargetIndex: number;
         updateMode: string;
-        isImportMode: boolean;
         chatKey?: string;
         isolationKey?: string;
         templateScope?: TemplateScope_ACU;
@@ -1515,7 +1510,6 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
             manualRefillProgress: options.manualRefillProgress,
             manualCatchUpRunId: options.manualCatchUpRunId,
             commitMode: options.commitMode,
-            skipChatSave: options.isImportMode,
         }, async () => {
             const provider = await ensureStorageProviderReady_ACU();
             if (typeof provider.applyEditsWithSystemRowIds !== 'function') {
@@ -1624,7 +1618,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
                     trackAsUpdate: true,
                     operations,
                     revisionWriteSet,
-                    beforePersist: buildFlightModeHiddenRowsBeforePersist_ACU(baseSnapshot, options.isImportMode),
+                    beforePersist: buildFlightModeHiddenRowsBeforePersist_ACU(baseSnapshot),
                 },
             };
         });
@@ -1638,8 +1632,8 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
                 errorCategory: commitResult.errorCategory || 'infrastructure',
             };
         }
-        if (!options.isImportMode && options.syncAfterCommit !== false && commitResult.tableData) {
-            await updateReadableLorebookEntry_ACU(true, false, null, commitResult.tableData);
+        if (options.syncAfterCommit !== false && commitResult.tableData) {
+            await updateReadableLorebookEntry_ACU(true, commitResult.tableData);
         }
         return { success: true, modifiedKeys: commitResult.value.modifiedKeys, tableData: commitResult.tableData as any };
     }
@@ -1675,7 +1669,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
                 if (Array.isArray(parseResult.operations)) operations.push(...parseResult.operations);
             }
         } else {
-            parseResult = parseAndApplyTableEditsToData_ACU(response.aiResponse!, workingTableData, options.updateMode, options.isImportMode);
+            parseResult = parseAndApplyTableEditsToData_ACU(response.aiResponse!, workingTableData, options.updateMode);
         }
         const parseResultObject = typeof parseResult === 'object' && parseResult !== null ? parseResult : null;
         const parseSuccess = parseResultObject ? parseResultObject.success : !!parseResult;
@@ -1714,7 +1708,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
     applySpecialIndexSequenceToSummaryTables_ACU(workingTableData);
 
     const modifiedKeys = [...modifiedKeySet].sort();
-    if (!options.isImportMode) {
+    {
         const isFirstTimeInit = await checkIfFirstTimeInit_ACU();
         // 模板只起指导作用：快照只覆盖模板声明的表。
         // 模板范围外的表保持休眠，其数据留在更早的帧与保留边界 checkpoint 中，不被覆盖也不被删除。
@@ -1791,7 +1785,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
             value: { modifiedKeys },
             tableData: workingTableData as any,
             persist: {
-                beforePersist: buildFlightModeHiddenRowsBeforePersist_ACU(baseSnapshot, options.isImportMode),
+                beforePersist: buildFlightModeHiddenRowsBeforePersist_ACU(baseSnapshot),
             },
         }));
         if (!commitResult.success) {
@@ -1811,7 +1805,7 @@ async function applyUnifiedGroupFillResponsesCore_ACU(
                 metrics: { targetMessageIndex: options.saveTargetIndex },
             });
             try {
-                await updateReadableLorebookEntry_ACU(true, false, null, workingTableData);
+                await updateReadableLorebookEntry_ACU(true, workingTableData);
                 lorebookSpan.end({ success: true });
             } catch (error) {
                 lorebookSpan.end({ success: false });
@@ -1868,7 +1862,6 @@ async function processGroupedRuntimeChunkCore_ACU(
     groups: GroupedRuntimeUpdateGroup_ACU[],
     mode: string,
     options: {
-        isImportMode?: boolean;
         abortController?: AbortController;
         replaceExistingIncremental?: boolean;
         buildManualRefillProgress?: (bucket: {
@@ -1997,7 +1990,7 @@ async function processGroupedRuntimeChunkCore_ACU(
             const finalSaveTargetIndex = lastMessageIndexOfBatch;
 
             const updateMode = resolveUpdateMode_ACU(mode);
-            const bucketKey = `${finalSaveTargetIndex}|${batchNumber}|${updateMode}|${options.isImportMode === true ? 1 : 0}`;
+            const bucketKey = `${finalSaveTargetIndex}|${batchNumber}|${updateMode}`;
             const plannedJob: PlannedGroupedRuntimeJob_ACU = {
                 group,
                 batchNumber,
@@ -2168,7 +2161,6 @@ async function processGroupedRuntimeChunkCore_ACU(
                     requestOptions: effectiveRequestOptions,
                     baseSnapshot,
                     baseRevision,
-                    isImportMode: options.isImportMode === true,
                     chatKey: executionScope.chatKey,
                     isolationKey: executionScope.isolationKey,
                     templateScope: executionScope.templateScope,
@@ -2314,7 +2306,6 @@ async function processGroupedRuntimeChunkCore_ACU(
             const applyResult = await applyUnifiedGroupFillResponses_ACU(responses, baseSnapshot, {
                 saveTargetIndex: bucket.saveTargetIndex,
                 updateMode: bucket.updateMode,
-                isImportMode: options.isImportMode === true,
                 ...(options.replaceExistingIncremental === true ? {
                     replaceExistingIncremental: {
                         targetMessageIndices: replacementMessageIndices,
@@ -2652,7 +2643,6 @@ export async function executeAutoFillStagingGroups_ACU(
 export async function executeCardUpdateCore_ACU(
     messagesToUse: any[],
     saveTargetIndex: number,
-    isImportMode: boolean,
     updateMode: string,
     isSilentMode: boolean,
     targetSheetKeys: string[] | null,
@@ -2661,7 +2651,7 @@ export async function executeCardUpdateCore_ACU(
     progressContext: BatchUpdateProgressContext | null = null,
     onProgress?: (event: CardUpdateProgressEvent) => void,
     admissionContext?: {
-        /** 跳过写目标回放根准入（import/内部合法路径显式声明，不得由普通自动入口使用）。 */
+        /** 跳过写目标回放根准入（内部合法路径显式声明，不得由普通自动入口使用）。 */
         skipWriteTargetAdmission?: boolean;
     },
 ): Promise<CardUpdateResult> {
@@ -2705,9 +2695,7 @@ export async function executeCardUpdateCore_ACU(
         // 不受写目标回放根约束；provisional bridge（manual catch-up）例外由
         // manualCatchUpRunId 匹配 active bridge 放行。
         if (writeTargetAdmission.allow === false) {
-            // 仅普通自动/legacy 路径受写目标回放根约束；import 只生成候选不写聊天 frame，
-            // skipWriteTargetAdmission 由内部合法路径显式声明（不得被普通自动入口使用）。
-            if (!isImportMode && !admissionContext?.skipWriteTargetAdmission) {
+            if (!admissionContext?.skipWriteTargetAdmission) {
             // allow===false 分支必然携带 reason/targetMessageIndex/latestFullCheckpointIndex；
             // 联合类型收窄因 reason?: never 失效，此处显式取窄成员。
             const admissionFailure = writeTargetAdmission as { allow: false; reason: string; targetMessageIndex: number; latestFullCheckpointIndex: number };
@@ -2746,7 +2734,6 @@ export async function executeCardUpdateCore_ACU(
                     requestOptions,
                     baseSnapshot: rawBaseSnapshot,
                     baseRevision,
-                    isImportMode,
                     chatKey: executionScope.chatKey,
                     isolationKey: executionScope.isolationKey,
                     templateScope: executionScope.templateScope,
@@ -2792,7 +2779,6 @@ export async function executeCardUpdateCore_ACU(
                         updateGroupKeys: null,
                         trackingSheetKeys: null,
                         trackAsUpdate: true,
-                        skipChatSave: isImportMode,
                     }, async () => {
                         const provider = await ensureStorageProviderReady_ACU();
                         if (typeof provider.applyEditsWithSystemRowIds !== 'function') {
@@ -2830,18 +2816,6 @@ export async function executeCardUpdateCore_ACU(
                         }
                         const operations = operationBuild.operations;
                         applySpecialIndexSequenceToSummaryTables_ACU(runtimeData);
-
-                        if (isImportMode) {
-                            emitProgress({ phase: 'chunk_done' });
-                            logDebug_ACU('Import mode: skipping save to chat history for this chunk.');
-                            return {
-                                success: true,
-                                value: { success: true, modifiedKeys: parsedKeys },
-                                tableData: runtimeData as any,
-                                mutationResult: { changes: parseResult.appliedEdits || 0, errors: [] },
-                                persist: { revisionWriteSet: parsedKeys.map(sheetKey => ({ kind: 'sheet' as const, sheetKey })) },
-                            };
-                        }
 
                         emitProgress({ phase: 'saving' });
                         let keysToPersist = parsedKeys;
@@ -2898,7 +2872,7 @@ export async function executeCardUpdateCore_ACU(
                                 trackAsUpdate: true,
                                 operations,
                                 revisionWriteSet,
-                                beforePersist: buildFlightModeHiddenRowsBeforePersist_ACU(rawBaseSnapshot, isImportMode),
+                                beforePersist: buildFlightModeHiddenRowsBeforePersist_ACU(rawBaseSnapshot),
                             },
                         };
                     });
@@ -2910,8 +2884,8 @@ export async function executeCardUpdateCore_ACU(
                         );
                     }
                     modifiedKeys = commitResult.value.modifiedKeys;
-                    if (!isImportMode && commitResult.tableData) {
-                        await updateReadableLorebookEntry_ACU(true, false, null, commitResult.tableData);
+                    if (commitResult.tableData) {
+                        await updateReadableLorebookEntry_ACU(true, commitResult.tableData);
                     }
                     success = true;
                     break;
@@ -2933,10 +2907,9 @@ export async function executeCardUpdateCore_ACU(
                     updateGroupKeys: null,
                     trackingSheetKeys: null,
                     trackAsUpdate: true,
-                    skipChatSave: isImportMode,
                 }, async ({ workingData }) => {
                     let workingTableData = (workingData || {}) as Record<string, any>;
-                    const parseResult: any = parseAndApplyTableEditsToData_ACU(aiResponse, workingTableData, updateMode, isImportMode);
+                    const parseResult: any = parseAndApplyTableEditsToData_ACU(aiResponse, workingTableData, updateMode);
 
                     let parseSuccess = false;
                     let parsedKeys: string[] = [];
@@ -2955,16 +2928,6 @@ export async function executeCardUpdateCore_ACU(
 
                     applySpecialIndexSequenceToSummaryTables_ACU(workingTableData);
                     const revisionWriteSet = parsedKeys.map(sheetKey => ({ kind: 'sheet' as const, sheetKey }));
-                    if (isImportMode) {
-                        emitProgress({ phase: 'chunk_done' });
-                        logDebug_ACU("Import mode: skipping save to chat history for this chunk.");
-                        return {
-                            success: true,
-                            value: { success: true, modifiedKeys: parsedKeys },
-                            tableData: workingTableData as any,
-                            persist: { revisionWriteSet },
-                        };
-                    }
 
                     emitProgress({ phase: 'saving' });
 
@@ -3034,7 +2997,7 @@ export async function executeCardUpdateCore_ACU(
                             trackAsUpdate: true,
                             operations,
                             revisionWriteSet,
-                            beforePersist: buildFlightModeHiddenRowsBeforePersist_ACU(rawBaseSnapshot, isImportMode),
+                            beforePersist: buildFlightModeHiddenRowsBeforePersist_ACU(rawBaseSnapshot),
                         },
                     };
                 });
@@ -3048,8 +3011,8 @@ export async function executeCardUpdateCore_ACU(
                     };
                 }
                 modifiedKeys = updateOutcome.value.modifiedKeys;
-                if (!isImportMode && updateOutcome.tableData) {
-                    await updateReadableLorebookEntry_ACU(true, false, null, updateOutcome.tableData);
+                if (updateOutcome.tableData) {
+                    await updateReadableLorebookEntry_ACU(true, updateOutcome.tableData);
                 }
 
                 success = true;
@@ -3094,19 +3057,17 @@ export async function executeCardUpdateCore_ACU(
 
             emitProgress({ phase: 'complete' });
 
-            if (!isImportMode) {
-                try {
-                    await loadAllChatMessages_ACU();
-                    const boundaryCheckpoint = await ensureV2BoundaryCheckpointForRetainedBuffer_ACU({ reason: 'auto_update', save: true });
-                    if (!boundaryCheckpoint.success) {
-                        logWarn_ACU(`[Auto Update] 自动更新完成，但 AI 楼层边界 checkpoint 建立失败: ${boundaryCheckpoint.error || '未知错误'}`);
-                    }
-                } catch (checkpointError: any) {
-                    logWarn_ACU(
-                        `[Auto Update] 自动更新完成，但 AI 楼层边界 checkpoint 建立异常: ${checkpointError?.message || checkpointError}`,
-                        checkpointError,
-                    );
+            try {
+                await loadAllChatMessages_ACU();
+                const boundaryCheckpoint = await ensureV2BoundaryCheckpointForRetainedBuffer_ACU({ reason: 'auto_update', save: true });
+                if (!boundaryCheckpoint.success) {
+                    logWarn_ACU(`[Auto Update] 自动更新完成，但 AI 楼层边界 checkpoint 建立失败: ${boundaryCheckpoint.error || '未知错误'}`);
                 }
+            } catch (checkpointError: any) {
+                logWarn_ACU(
+                    `[Auto Update] 自动更新完成，但 AI 楼层边界 checkpoint 建立异常: ${checkpointError?.message || checkpointError}`,
+                    checkpointError,
+                );
             }
 
             // [spv3.6.6] 填表完成后异步触发交火向量索引防抖归档
@@ -3114,7 +3075,7 @@ export async function executeCardUpdateCore_ACU(
             // 避免 embedding API 调用阻塞"正在保存"提示框。
             // 使用 flush queue 替代直接调用，由防抖定时器统一调度。
             // [spv3.6.9] 增加诊断日志，记录入队结果（queued/skipped）
-            if (!isImportMode && success && getCurrentWorldbookConfig_ACU().summaryVectorIndexModeEnabled === true) {
+            if (success && getCurrentWorldbookConfig_ACU().summaryVectorIndexModeEnabled === true) {
                 enqueueSummaryVectorIndexFlush_ACU({
                     targetMessageIndex: saveTargetIndex,
                     mode: 'sync',

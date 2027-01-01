@@ -24,7 +24,7 @@ import './shared/text-optimization';
 // data 层
 // ═══════════════════════════════════════════════════════════════
 import './shared/data-constants';
-import './shared/idb-import-temp';
+import './shared/idb-utils';
 import './data/storage/tavern-storage';
 import './data/storage/chat-history';
 import './shared/defaults';
@@ -51,7 +51,6 @@ import './service/optimization/content-optimization';
 // presentation 层
 // ═══════════════════════════════════════════════════════════════
 import './presentation/triggers/update-process';
-import './presentation/triggers/import-process';
 import './presentation/bootstrap/init';
 import './presentation/bootstrap/api-registry';
 import './presentation/theme/toast';
@@ -62,7 +61,6 @@ import './presentation/components/template-preset-ui';
 import './presentation/components/optimization-ui';
 import './presentation/components/worldbook-selector';
 import './presentation/components/update-status-display';
-import './presentation/components/import-status-ui';
 import './presentation/triggers/update-trigger';
 import './presentation/triggers/data-admin-ui';
 import './presentation/triggers/settings-ui-sync';

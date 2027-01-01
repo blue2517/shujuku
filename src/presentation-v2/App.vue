@@ -148,14 +148,12 @@ import MainArea from "./components/MainArea.vue";
 import Sidebar from "./components/Sidebar.vue";
 import { useChatChangedListener } from "./composables/useChatChangedListener";
 import { useTemplateRuntimeChangeListener } from "./composables/useTemplateRuntimeChangeListener";
-import { useDevOptions } from "./composables/useDevOptions";
 import { canCloseUi } from "./composables/useUiCloseGuard";
 import { useDialogStore } from "./stores/dialog-store";
 import { useRootShellStore } from "./stores/root-shell-store";
 import { useRouterStore } from "./stores/router-store";
 import { isCustomThemeId, useThemeStore } from "./stores/theme-store";
 import { useToastStore } from "./stores/toast-store";
-import { useUiModeStore } from "./stores/ui-mode-store";
 import { useVisualizerStore } from "./stores/visualizer-store";
 import VisualizerSurface from "./surfaces/visualizer/VisualizerSurface.vue";
 import type { AcuV2ThemeId } from "./theme/theme-types";
@@ -174,7 +172,6 @@ const dialogStore = useDialogStore();
 const appearanceStore = useAppearanceStore();
 const themeStore = useThemeStore();
 const toastStore = useToastStore();
-const uiMode = useUiModeStore();
 const visualizer = useVisualizerStore();
 const isMobileNavOpen = ref(false);
 const isMobileNavRendered = ref(false);
@@ -309,14 +306,7 @@ onMounted(() => {
 useChatChangedListener();
 useTemplateRuntimeChangeListener();
 
-// 关掉"启用开发者选项"且当前页是开发者一级页时，回退到默认页（plan §D24）
-const devOptions = useDevOptions();
-watch(() => devOptions.developerOptionsEnabled.value, () => {
-  router.ensureActiveVisible();
-});
-
 onMounted(() => router.ensureActiveVisible());
-watch(() => uiMode.mode, () => router.ensureActiveVisible());
 watch(() => rootShell.isOpen, (isOpen) => {
   if (!isOpen) toastStore.clear();
 });

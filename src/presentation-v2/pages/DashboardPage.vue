@@ -43,34 +43,31 @@
         :title="dashboardCopy.panels.togglesTitle"
         :description="dashboardCopy.panels.togglesDescription"
       >
-        <AcuSegmentedControl
-          v-model="activeGroup"
-          :options="groupOptions"
-          :aria-label="dashboardCopy.groups.ariaLabel"
-          size="sm"
-        />
+        <div class="acu-v2-dashboard-page__toggle-list">
+          <ToggleRow
+            v-for="item in dashboard.toggles.value"
+            :key="item.key"
+            :item="item"
+            @change="handleToggleChange(item.key, $event)"
+          />
 
-        <div
-          class="acu-v2-dashboard-page__toggle-list"
-          :data-acu-toggle-group="activeGroup"
-        >
-          <template v-if="activeGroup === 'basic'">
-            <ToggleRow
-              v-for="item in dashboard.basicToggles.value"
-              :key="item.key"
-              :item="item"
-              @change="handleToggleChange(item.key, $event)"
-            />
-          </template>
+          <div class="acu-v2-dashboard-page__runtime-section">
+            <AcuFormRow
+              :label="dashboardCopy.runtime.maxConcurrentGroupsLabel"
+              :hint="dashboardCopy.runtime.maxConcurrentGroupsHint"
+            >
+              <AcuInput
+                type="number"
+                :min="1"
+                :step="1"
+                data-acu-setting-key="maxConcurrentGroups"
+                :model-value="dashboard.maxConcurrentGroups.value"
+                @change="dashboard.setMaxConcurrentGroups($event)"
+              />
+            </AcuFormRow>
+          </div>
 
-          <template v-else>
-            <ToggleRow
-              v-for="item in dashboard.advancedToggles.value"
-              :key="item.key"
-              :item="item"
-              @change="handleToggleChange(item.key, $event)"
-            />
-
+          <div class="acu-v2-dashboard-page__storage-section">
             <DashboardStorageModeSection
               :model-value="dashboard.storageMode.value"
               :options="dashboard.storageOptions"
@@ -82,7 +79,7 @@
             >
               {{ dashboard.storageMessage.value.text }}
             </AcuMessage>
-          </template>
+          </div>
         </div>
       </AcuPanel>
     </AcuPanelGrid>
@@ -90,13 +87,14 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref, watch } from "vue";
+import { onMounted, watch } from "vue";
 import AcuBadge from "../components/_lib/AcuBadge.vue";
 import AcuButton from "../components/_lib/AcuButton.vue";
+import AcuFormRow from "../components/_lib/AcuFormRow.vue";
+import AcuInput from "../components/_lib/AcuInput.vue";
 import AcuMessage from "../components/_lib/AcuMessage.vue";
 import AcuPanel from "../components/_lib/AcuPanel.vue";
 import AcuPanelGrid from "../components/_lib/AcuPanelGrid.vue";
-import AcuSegmentedControl from "../components/_lib/AcuSegmentedControl.vue";
 import DashboardStorageModeSection from "../components/DashboardStorageModeSection.vue";
 import ToggleRow from "../components/DashboardToggleRow.vue";
 import { useChatChangedTick } from "../composables/useChatChangedListener";
@@ -104,7 +102,6 @@ import { useTemplateRuntimeChangeTick } from "../composables/useTemplateRuntimeC
 import { useDashboardPage } from "../composables/useDashboardPage";
 import {
   FEATURE_GATE_CONTENT_REPLACE,
-  FEATURE_GATE_IMPORT,
   FEATURE_GATE_PLOT,
   FEATURE_GATE_VECTOR_INDEX,
 } from "../router/page-registry";
@@ -120,12 +117,6 @@ const routerStore = useRouterStore();
 const dialogStore = useDialogStore();
 const toastStore = useToastStore();
 
-const activeGroup = ref<"basic" | "advanced">("basic");
-const groupOptions = [
-  { value: "basic", label: dashboardCopy.groups.basic },
-  { value: "advanced", label: dashboardCopy.groups.advanced },
-];
-
 async function refreshAll(): Promise<void> {
   plotStore.refreshFromSettings();
   await dashboard.refresh();
@@ -140,14 +131,8 @@ function syncFeaturePageGates(): void {
   );
   routerStore.syncFeatureGate(FEATURE_GATE_PLOT, plotStore.enabled === true);
   routerStore.syncFeatureGate(
-    FEATURE_GATE_IMPORT,
-    dashboard.advancedToggles.value.some(
-      (item) => item.key === "externalImportPageEnabled" && item.value,
-    ),
-  );
-  routerStore.syncFeatureGate(
     FEATURE_GATE_VECTOR_INDEX,
-    dashboard.advancedToggles.value.some(
+    dashboard.toggles.value.some(
       (item) => item.key === "summaryVectorIndexModeEnabled" && item.value,
     ),
   );
@@ -240,7 +225,15 @@ watch(useTemplateRuntimeChangeTick(), () => {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  margin-top: 14px;
+}
+
+.acu-v2-dashboard-page__runtime-section,
+.acu-v2-dashboard-page__storage-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 14px;
+  border-top: 1px solid var(--acu-border-2);
 }
 
 .acu-v2-dashboard-page__health-list {

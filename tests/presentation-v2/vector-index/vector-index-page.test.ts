@@ -300,8 +300,8 @@ describe('VectorIndexPage', () => {
     expect(text).toContain('模型名');
     expect(text).not.toContain(`服务${'地址'}`);
     expect(text).not.toContain(`模型${'名称'}`);
-    expect(text).not.toContain('召回参数');
-    expect(text).not.toContain('归档与分块');
+    expect(text).toContain('召回参数');
+    expect(text).toContain('归档与分块');
     expect(text).toContain('关键词生成');
     expect(text).toContain('关键词生成提示词');
     expect(text).toContain('使用默认提示词');
@@ -345,7 +345,7 @@ describe('VectorIndexPage', () => {
     expect(promptPanel.querySelector('.acu-v2-vector-index-page__prompt-overview')).toBeNull();
     const mobileNavItems = Array.from(page!.querySelectorAll('.acu-mobile-panel-nav__item'))
       .map(item => item.textContent?.trim());
-    expect(mobileNavItems).toEqual(['索引状态', '关键词', '向量服务', '提示词', '效果诊断']);
+    expect(mobileNavItems).toEqual(['索引状态', '关键词', '向量服务', '提示词', '召回参数', '归档分块', '效果诊断']);
 
     mount.__resetAcuV2MountForTests();
   });
@@ -374,8 +374,8 @@ describe('VectorIndexPage', () => {
     mount.__resetAcuV2MountForTests();
   });
 
-  it('开发者选项开启后显示交火高级索引参数面板', async () => {
-    const { mount } = await mountVectorIndexPage({ devOptions: { vectorIndexAdvanced: true } });
+  it('默认直接显示交火召回参数与归档分块面板', async () => {
+    const { mount } = await mountVectorIndexPage();
 
     const text = document.querySelector('.acu-v2-vector-index-page')?.textContent || '';
     expect(text).toContain('召回参数');
@@ -595,24 +595,18 @@ describe('VectorIndexPage', () => {
     mount.__resetAcuV2MountForTests();
   });
 
-  it('固定排除设置 UI 已移出交火模式页（基础与高级面板均不再渲染该输入框）', async () => {
-    const basicMount = await mountVectorIndexPage({ devOptions: { vectorIndexAdvanced: false } });
-    const basicLabels = Array.from(document.querySelectorAll('.acu-v2-vector-index-page .acu-form-row__label'))
+  it('固定排除设置 UI 已移出交火模式页（不再渲染该输入框）', async () => {
+    const { mount } = await mountVectorIndexPage();
+    const labels = Array.from(document.querySelectorAll('.acu-v2-vector-index-page .acu-form-row__label'))
       .map(el => el.textContent || '');
-    expect(basicLabels.some(label => /固定排除/.test(label))).toBe(false);
-    basicMount.mount.__resetAcuV2MountForTests();
-
-    const advMount = await mountVectorIndexPage({ devOptions: { vectorIndexAdvanced: true } });
-    const advLabels = Array.from(document.querySelectorAll('.acu-v2-vector-index-page .acu-form-row__label'))
-      .map(el => el.textContent || '');
-    expect(advLabels.some(label => /固定排除/.test(label))).toBe(false);
+    expect(labels.some(label => /固定排除/.test(label))).toBe(false);
     const recallPanelDesc = document.querySelector('#vector-index-recall-panel .acu-panel__description-region')?.textContent || '';
     expect(recallPanelDesc).toContain('剧情推进');
-    advMount.mount.__resetAcuV2MountForTests();
+    mount.__resetAcuV2MountForTests();
   });
 
   it('每批归档行数写入交火索引实际读取的 summaryIndexArchiveMaxConcurrency 字段', async () => {
-    const { mount, config, saveSettings } = await mountVectorIndexPage({ devOptions: { vectorIndexAdvanced: true } });
+    const { mount, config, saveSettings } = await mountVectorIndexPage();
 
     const row = Array.from(document.querySelectorAll('.acu-v2-vector-index-page .acu-form-row'))
       .find(el => /归档批次/.test(el.textContent || ''));
@@ -631,7 +625,7 @@ describe('VectorIndexPage', () => {
   });
 
   it('高级面板不再暴露 V2 writer kill switch 与 scope allowlist', async () => {
-    const { mount } = await mountVectorIndexPage({ devOptions: { vectorIndexAdvanced: true } });
+    const { mount } = await mountVectorIndexPage();
     expect(document.querySelector('.acu-v2-vector-index-page__scope-allowlist')).toBeNull();
     expect(document.body.textContent || '').not.toContain('V2 写入闸门');
     mount.__resetAcuV2MountForTests();
@@ -659,7 +653,7 @@ describe('VectorIndexPage', () => {
 
     expect(document.querySelector('.acu-v2-vector-index-page')?.textContent || '').not.toContain('共享总上限');
     const topKRows = Array.from(document.querySelectorAll('.acu-v2-vector-index-page .acu-form-row'))
-      .filter(el => el.textContent?.includes('TopK'));
+      .filter(el => el.querySelector('.acu-form-row__label')?.textContent?.includes('TopK'));
     expect(topKRows).toHaveLength(1);
     const topKInput = topKRows[0].querySelector('input') as HTMLInputElement;
     topKInput.value = '40';

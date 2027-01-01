@@ -101,14 +101,12 @@ export function isWorldbookEntryVisibleForPageUI_ACU(
   if (getWorldbookSnapshotEntryForDisplay_ACU(snapshotEntryIndexByBook, bookName, entry)) return true;
   const comment = String(entry?.comment || entry?.name || '');
   const commentWithoutIsolationPrefix = comment.replace(/^ACU-\[[^\]]+\]-/, '');
-  if (!commentWithoutIsolationPrefix.trim().startsWith('外部导入-')) {
-    const normalized = commentWithoutIsolationPrefix.replace(/^外部导入-(?:[^-]+-)?/, '');
-    if (normalized.startsWith('TavernDB-ACU-OutlineTable')
-      || normalized.startsWith('TavernDB-ACU-')
-      || normalized.startsWith('重要人物条目')
-      || normalized.startsWith('总结条目')
-      || normalized.startsWith('小总结条目')) return false;
-  }
+  const normalized = commentWithoutIsolationPrefix.trim();
+  if (normalized.startsWith('TavernDB-ACU-OutlineTable')
+    || normalized.startsWith('TavernDB-ACU-')
+    || normalized.startsWith('重要人物条目')
+    || normalized.startsWith('总结条目')
+    || normalized.startsWith('小总结条目')) return false;
   return !PAGE_BLOCKED_KEYWORDS_ACU.some(keyword => comment.includes(keyword));
 }
 

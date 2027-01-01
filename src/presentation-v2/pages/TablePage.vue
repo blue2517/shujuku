@@ -65,6 +65,54 @@
             <div class="acu-v2-table-page__toggle-row">
               <div class="acu-v2-table-page__toggle-head">
                 <span class="acu-v2-table-page__toggle-label">
+                  填表上下文排除用户楼层
+                </span>
+                <AcuToggle
+                  :model-value="settings.tableContextExcludeUserMessages.value"
+                  aria-label="填表上下文排除用户楼层"
+                  data-acu-setting-key="tableContextExcludeUserMessages"
+                  @update:model-value="settings.setTableContextExcludeUserMessages($event)"
+                />
+              </div>
+              <p class="acu-v2-table-page__toggle-desc">
+                默认关闭。开启后，填表提示词 $1 仅拼接助手回复楼层，忽略用户消息；世界书关键词扫描仍保留完整对话内容。
+              </p>
+            </div>
+
+            <div class="acu-v2-table-page__tag-grid">
+              <AcuFormRow
+                label="用户消息标签"
+                hint="用于 $1 中包裹用户楼层，留空恢复默认「用户输入」。"
+              >
+                <AcuInput
+                  :model-value="settings.tableContextUserTag.value"
+                  placeholder="用户输入"
+                  aria-label="用户消息标签"
+                  data-acu-setting-key="tableContextUserTag"
+                  :disabled="settings.tableContextExcludeUserMessages.value"
+                  @update:model-value="settings.tableContextUserTag.value = String($event)"
+                  @change="settings.setTableContextUserTag(String($event))"
+                />
+              </AcuFormRow>
+
+              <AcuFormRow
+                label="助手回复标签"
+                hint="用于 $1 中包裹助手楼层，留空恢复默认「助手回复」。"
+              >
+                <AcuInput
+                  :model-value="settings.tableContextAssistantTag.value"
+                  placeholder="助手回复"
+                  aria-label="助手回复标签"
+                  data-acu-setting-key="tableContextAssistantTag"
+                  @update:model-value="settings.tableContextAssistantTag.value = String($event)"
+                  @change="settings.setTableContextAssistantTag(String($event))"
+                />
+              </AcuFormRow>
+            </div>
+
+            <div class="acu-v2-table-page__toggle-row">
+              <div class="acu-v2-table-page__toggle-head">
+                <span class="acu-v2-table-page__toggle-label">
                   丢弃纯越权 SQL 语句
                 </span>
                 <AcuToggle
@@ -160,6 +208,8 @@
 import { computed, onMounted, ref, watch } from 'vue';
 import AcuBadge, { type AcuBadgeVariant } from '../components/_lib/AcuBadge.vue';
 import AcuButton from '../components/_lib/AcuButton.vue';
+import AcuFormRow from '../components/_lib/AcuFormRow.vue';
+import AcuInput from '../components/_lib/AcuInput.vue';
 import AcuMessage from '../components/_lib/AcuMessage.vue';
 import AcuMobilePanelNav from '../components/_lib/AcuMobilePanelNav.vue';
 import AcuPanel from '../components/_lib/AcuPanel.vue';
@@ -353,6 +403,18 @@ useUiCloseGuard(confirmPromptClose);
   color: var(--acu-text-3);
   font-size: var(--acu-font-size-caption, 11px);
   line-height: 1.5;
+}
+
+.acu-v2-table-page__tag-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 560px) {
+  .acu-v2-table-page__tag-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 .acu-v2-table-page__actions {

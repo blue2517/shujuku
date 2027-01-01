@@ -5,6 +5,11 @@ import { setFeatureApiPreset_ACU } from "../../service/settings/feature-preset-r
 import { setUpdateNumberFields_ACU, setTableContextRules_ACU, setCharCardPrompt_ACU } from "../../service/settings/settings-write-service";
 import { getCurrentStorageMode } from "../../service/table/storage-mode";
 import {
+  DEFAULT_TABLE_CONTEXT_ASSISTANT_TAG_ACU,
+  DEFAULT_TABLE_CONTEXT_USER_TAG_ACU,
+  normalizeTableContextBlockTag_ACU,
+} from "../../shared/constants";
+import {
   DEFAULT_AUTO_UPDATE_FREQUENCY_ACU,
   DEFAULT_AUTO_UPDATE_THRESHOLD_ACU,
   DEFAULT_AUTO_UPDATE_TOKEN_THRESHOLD_ACU,
@@ -68,6 +73,9 @@ export interface FormFillSettingsState {
   numberFields: ComputedRef<FormFillNumberField[]>;
   tableApiPreset: Ref<string>;
   tableEditLastPairOnly: Ref<boolean>;
+  tableContextExcludeUserMessages: Ref<boolean>;
+  tableContextUserTag: Ref<string>;
+  tableContextAssistantTag: Ref<string>;
   strictJsonTableFillEnabled: Ref<boolean>;
   discardUnauthorizedTableEditsEnabled: Ref<boolean>;
   extractRules: Ref<FormFillRulePair[]>;
@@ -83,6 +91,9 @@ export interface FormFillSettingsState {
     patch: Partial<Record<NumberSettingKey, number | string>>,
   ) => void;
   setTableEditLastPairOnly: (value: boolean) => void;
+  setTableContextExcludeUserMessages: (value: boolean) => void;
+  setTableContextUserTag: (value: string) => void;
+  setTableContextAssistantTag: (value: string) => void;
   setStrictJsonTableFillEnabled: (value: boolean) => void;
   setDiscardUnauthorizedTableEditsEnabled: (value: boolean) => void;
   setExtractRules: (rules: FormFillRulePair[]) => void;
@@ -321,6 +332,21 @@ export function useFormFillSettings(): FormFillSettingsState {
   const tableEditLastPairOnly = ref(
     settings_ACU.tableEditLastPairOnly !== false,
   );
+  const tableContextExcludeUserMessages = ref(
+    settings_ACU.tableContextExcludeUserMessages === true,
+  );
+  const tableContextUserTag = ref(
+    normalizeTableContextBlockTag_ACU(
+      settings_ACU.tableContextUserTag,
+      DEFAULT_TABLE_CONTEXT_USER_TAG_ACU,
+    ),
+  );
+  const tableContextAssistantTag = ref(
+    normalizeTableContextBlockTag_ACU(
+      settings_ACU.tableContextAssistantTag,
+      DEFAULT_TABLE_CONTEXT_ASSISTANT_TAG_ACU,
+    ),
+  );
   const strictJsonTableFillEnabled = ref(
     settings_ACU.strictJsonTableFillEnabled === true,
   );
@@ -356,6 +382,16 @@ export function useFormFillSettings(): FormFillSettingsState {
     values.value = nextValues;
     tableApiPreset.value = String(settings_ACU.tableApiPreset || "");
     tableEditLastPairOnly.value = settings_ACU.tableEditLastPairOnly !== false;
+    tableContextExcludeUserMessages.value =
+      settings_ACU.tableContextExcludeUserMessages === true;
+    tableContextUserTag.value = normalizeTableContextBlockTag_ACU(
+      settings_ACU.tableContextUserTag,
+      DEFAULT_TABLE_CONTEXT_USER_TAG_ACU,
+    );
+    tableContextAssistantTag.value = normalizeTableContextBlockTag_ACU(
+      settings_ACU.tableContextAssistantTag,
+      DEFAULT_TABLE_CONTEXT_ASSISTANT_TAG_ACU,
+    );
     strictJsonTableFillEnabled.value = settings_ACU.strictJsonTableFillEnabled === true;
     discardUnauthorizedTableEditsEnabled.value = settings_ACU.discardUnauthorizedTableEditsEnabled !== false;
     extractRules.value = normalizeRules(
@@ -416,6 +452,36 @@ export function useFormFillSettings(): FormFillSettingsState {
   function setTableEditLastPairOnly(value: boolean): void {
     tableEditLastPairOnly.value = !!value;
     settings_ACU.tableEditLastPairOnly = tableEditLastPairOnly.value;
+    saveSettings_ACU();
+    message.value = null;
+  }
+
+  function setTableContextExcludeUserMessages(value: boolean): void {
+    tableContextExcludeUserMessages.value = !!value;
+    settings_ACU.tableContextExcludeUserMessages =
+      tableContextExcludeUserMessages.value;
+    saveSettings_ACU();
+    message.value = null;
+  }
+
+  function setTableContextUserTag(value: string): void {
+    const normalized = normalizeTableContextBlockTag_ACU(
+      value,
+      DEFAULT_TABLE_CONTEXT_USER_TAG_ACU,
+    );
+    tableContextUserTag.value = normalized;
+    settings_ACU.tableContextUserTag = normalized;
+    saveSettings_ACU();
+    message.value = null;
+  }
+
+  function setTableContextAssistantTag(value: string): void {
+    const normalized = normalizeTableContextBlockTag_ACU(
+      value,
+      DEFAULT_TABLE_CONTEXT_ASSISTANT_TAG_ACU,
+    );
+    tableContextAssistantTag.value = normalized;
+    settings_ACU.tableContextAssistantTag = normalized;
     saveSettings_ACU();
     message.value = null;
   }
@@ -614,6 +680,9 @@ export function useFormFillSettings(): FormFillSettingsState {
     numberFields,
     tableApiPreset,
     tableEditLastPairOnly,
+    tableContextExcludeUserMessages,
+    tableContextUserTag,
+    tableContextAssistantTag,
     strictJsonTableFillEnabled,
     discardUnauthorizedTableEditsEnabled,
     extractRules,
@@ -627,6 +696,9 @@ export function useFormFillSettings(): FormFillSettingsState {
     setNumber,
     setNumbers,
     setTableEditLastPairOnly,
+    setTableContextExcludeUserMessages,
+    setTableContextUserTag,
+    setTableContextAssistantTag,
     setStrictJsonTableFillEnabled,
     setDiscardUnauthorizedTableEditsEnabled,
     setExtractRules,

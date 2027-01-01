@@ -100,7 +100,7 @@ import { stripAngleBracketsInsideThinkingBlocks_ACU } from '../../../shared/thin
     return { inner: chosen.raw, cleaned, mode: 'comment_fallback', hasOpen, hasClose };
   }
 
-  export function parseAndApplyTableEditsToData_ACU(aiResponse: string, tableData: any, updateMode = 'standard', isImportMode = false) {
+  export function parseAndApplyTableEditsToData_ACU(aiResponse: string, tableData: any, updateMode = 'standard') {
     if (!tableData) {
         logError_ACU('Cannot apply edits, tableData is not loaded.');
         return false;
@@ -535,12 +535,12 @@ import { stripAngleBracketsInsideThinkingBlocks_ACU } from '../../../shared/thin
     return { success: true, modifiedKeys: modifiedSheetKeys, appliedEdits };
   }
 
-  export function parseAndApplyTableEdits_ACU(aiResponse: string, updateMode = 'standard', isImportMode = false) {
+  export function parseAndApplyTableEdits_ACU(aiResponse: string, updateMode = 'standard') {
     if (!currentJsonTableData_ACU) {
         logError_ACU('Cannot apply edits, currentJsonTableData_ACU is not loaded.');
         return false;
     }
-    return parseAndApplyTableEditsToData_ACU(aiResponse, currentJsonTableData_ACU, updateMode, isImportMode);
+    return parseAndApplyTableEditsToData_ACU(aiResponse, currentJsonTableData_ACU, updateMode);
   }
 
   /**

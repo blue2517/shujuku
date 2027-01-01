@@ -122,7 +122,6 @@ async function mountDashboardPage(
   tableData = createTableData(),
   options: {
     chatFileIdentifier?: string;
-    developerOptionsEnabled?: boolean;
     warnLogEnabled?: boolean;
     failStorageSwitch?: boolean;
     historyState?: Record<string, unknown>;
@@ -159,7 +158,6 @@ async function mountDashboardPage(
     JSON.stringify({
       router: { activePageId: "dashboard" },
       devOptions: {
-        developerOptionsEnabled: options.developerOptionsEnabled === true,
         warnLogEnabled: options.warnLogEnabled === true,
       },
     }),
@@ -335,7 +333,6 @@ describe("DashboardPage", () => {
     expect(text).not.toContain("配置状态");
     expect(text).not.toContain("当前使用 table-fast");
     expect(text).not.toContain("默认预设（全局）");
-    expect(text).not.toContain("存储模式原生SQL");
     expect(
       page!.querySelector(".acu-v2-dashboard-page__setup-item"),
     ).toBeNull();
@@ -365,14 +362,24 @@ describe("DashboardPage", () => {
     ).toBe(true);
     expect(vectorHealth!.querySelector(".acu-badge--neutral")).not.toBeNull();
 
-    // 基础设置默认呈现
-    expect(text).toContain("基础设置");
+    // 所有开关、填表运行参数与存储模式全部直接展示，不再分基础设置/高级设置或开发者选项
+    expect(text).not.toContain("基础设置");
+    expect(text).not.toContain("高级设置");
     expect(text).not.toContain("功能开关");
-    expect(text).toContain("高级设置");
+    expect(text).not.toContain("启用开发者选项");
     expect(text).toContain("自动更新");
     expect(text).toContain("静默提示框");
     expect(text).toContain("开启流式输出");
     expect(text).toContain("0TK 占用模式");
+    expect(text).toContain("剧情推进");
+    expect(text).toContain("交火模式");
+    expect(text).toContain("严格 JSON 填表响应");
+    expect(text).toContain("最大并发更新组数");
+    expect(text).toContain("存储模式");
+    expect(text).toContain("原生 JSON");
+    expect(text).toContain("SQLite");
+    expect(text).toContain("兼容性最佳");
+    expect(text).toContain("选择表格数据的保存方式");
 
     const visibleToggleKeys = Array.from(
       document.querySelectorAll<HTMLButtonElement>(
@@ -385,22 +392,35 @@ describe("DashboardPage", () => {
       "toastMuteEnabled",
       "zeroTkOccupyModeDefault",
       "streamingEnabled",
+      "plotEnabled",
+      "summaryVectorIndexModeEnabled",
+      "strictJsonTableFillEnabled",
     ]);
 
-    // 默认在基础设置视图下，高级字段不可见
-    expect(
-      document.querySelector('button[data-acu-toggle-key="plotEnabled"]'),
-    ).toBeNull();
     expect(text).not.toContain("启用条件模板功能");
-    expect(text).not.toContain("交火模式默认关闭");
-    expect(text).not.toContain("启用开发者选项");
     expect(text).not.toContain("启用SQL存储");
-    // 旧存储模式 radio 不再由配置状态面板承载
     expect(text).not.toContain("决定表格数据如何持久化");
+
+    const storageGroup = document.querySelector(
+      'div[role="radiogroup"][aria-label="存储模式"]',
+    );
+    expect(storageGroup).not.toBeNull();
+    expect(storageGroup!.closest(".acu-dashboard-storage-mode")).not.toBeNull();
     expect(
-      document.querySelector('div[role="radiogroup"][aria-label="存储模式"]'),
-    ).toBeNull();
-    expect(text).not.toContain("SQLite");
+      storageGroup!.classList.contains("acu-dashboard-storage-mode__switch"),
+    ).toBe(true);
+    const cards = Array.from(
+      document.querySelectorAll<HTMLElement>(
+        ".acu-dashboard-storage-mode__card",
+      ),
+    );
+    expect(cards).toHaveLength(2);
+    expect(
+      cards[0].classList.contains("acu-dashboard-storage-mode__card--active"),
+    ).toBe(true);
+    expect(
+      cards[1].classList.contains("acu-dashboard-storage-mode__card--active"),
+    ).toBe(false);
 
     // 旧设计已删除：subtitle / 刷新按钮 / API 三件套面板 / 规范填表 toggle
     expect(text).not.toContain("数据库运行态");
@@ -505,7 +525,7 @@ describe("DashboardPage", () => {
     mount.__resetAcuV2MountForTests();
   });
 
-  it("原生 JSON 存储但表格模板包含 SQL 信息时默认显示中性说明", async () => {
+  it("原生 JSON 存储但表格模板包含 SQL 信息时显示中性说明", async () => {
     const settings = createSettings();
     const { mount } = await mountDashboardPage(settings, createSqlTableData());
 
@@ -528,29 +548,6 @@ describe("DashboardPage", () => {
         "acu-v2-dashboard-page__health-item--warning",
       ),
     ).toBe(false);
-
-    mount.__resetAcuV2MountForTests();
-  });
-
-  it("开发者模式显示原生 JSON 下的 SQL 模板诊断", async () => {
-    const settings = createSettings();
-    const { mount } = await mountDashboardPage(settings, createSqlTableData(), {
-      developerOptionsEnabled: true,
-    });
-
-    const sqlHealth = Array.from(
-      document.querySelectorAll<HTMLElement>(
-        ".acu-v2-dashboard-page__health-item",
-      ),
-    ).find((item) => (item.textContent || "").includes("SQL 模式"));
-
-    expect(sqlHealth).toBeDefined();
-    expect(sqlHealth!.textContent || "").toContain("开发者提示");
-    expect(sqlHealth!.textContent || "").toContain("开发者检查发现");
-    expect(sqlHealth!.textContent || "").toContain("选择“SQLite”");
-    expect(
-      sqlHealth!.classList.contains("acu-v2-dashboard-page__health-item--info"),
-    ).toBe(true);
 
     mount.__resetAcuV2MountForTests();
   });
@@ -642,11 +639,11 @@ describe("DashboardPage", () => {
     mount.__resetAcuV2MountForTests();
   });
 
-  it("运行日志 Warn 计数默认隐藏，仅开发者模式显示", async () => {
+  it("运行日志开启 Warn 采集后直接显示 Warn 计数，不依赖开发者模式", async () => {
     const normal = await mountDashboardPage();
     let logBuffer = await import("../../../src/shared/log-buffer");
 
-    logBuffer.pushLog("warn", ["[ACU]", "普通警告"]);
+    logBuffer.pushLog("warn", ["[ACU]", "未采集的警告"]);
     await Promise.resolve();
 
     let pageText =
@@ -656,20 +653,19 @@ describe("DashboardPage", () => {
 
     normal.mount.__resetAcuV2MountForTests();
 
-    const developer = await mountDashboardPage(createSettings(), createTableData(), {
-      developerOptionsEnabled: true,
+    const withWarn = await mountDashboardPage(createSettings(), createTableData(), {
       warnLogEnabled: true,
     });
     logBuffer = await import("../../../src/shared/log-buffer");
-    logBuffer.pushLog("warn", ["[ACU]", "开发者警告"]);
+    logBuffer.pushLog("warn", ["[ACU]", "已采集警告"]);
     await Promise.resolve();
 
     pageText =
       document.querySelector(".acu-v2-dashboard-page")?.textContent || "";
-    expect(pageText).toContain("开发者模式下可见");
     expect(pageText).toContain("条 Warn");
+    expect(pageText).not.toContain("开发者模式");
 
-    developer.mount.__resetAcuV2MountForTests();
+    withWarn.mount.__resetAcuV2MountForTests();
   });
 
   it("交火模式开启但向量模型缺失时显示独立提醒", async () => {
@@ -723,71 +719,30 @@ describe("DashboardPage", () => {
     mount.__resetAcuV2MountForTests();
   });
 
-  it("切换到高级设置后显示高级开关、存储模式选择与开发者总开关", async () => {
-    const { mount } = await mountDashboardPage();
+  it("修改严格 JSON 填表响应开关和最大并发更新组数会直接保存 settings", async () => {
+    const { mount, settings, saveSettings } = await mountDashboardPage();
 
-    // 找到 segmented control 的"高级设置"按钮
-    const segmentedButtons = Array.from(
-      document.querySelectorAll('button[role="radio"]'),
-    ) as HTMLButtonElement[];
-    const advancedBtn = segmentedButtons.find(
-      (b) => (b.textContent || "").trim() === "高级设置",
-    );
-    expect(advancedBtn).toBeDefined();
-    advancedBtn!.click();
+    const strictToggle = document.querySelector(
+      'button[data-acu-toggle-key="strictJsonTableFillEnabled"]',
+    ) as HTMLButtonElement;
+    expect(strictToggle).not.toBeNull();
+    expect(strictToggle.getAttribute("aria-checked")).toBe("false");
+    strictToggle.click();
     await new Promise((r) => setTimeout(r, 0));
 
-    const text =
-      document.querySelector(".acu-v2-dashboard-page")?.textContent || "";
-    expect(text).toContain("剧情推进");
-    expect(text).not.toContain("智能续写");
-    expect(text).toContain("外部导入");
-    expect(text).toContain("交火模式");
-    expect(text).toContain("存储模式");
-    expect(text).toContain("原生 JSON");
-    expect(text).toContain("SQLite");
-    expect(text).toContain("兼容性最佳");
-    expect(text).toContain("启用开发者选项");
-    expect(text).not.toContain("启用SQL存储");
-    expect(text).not.toContain("启用条件模板功能");
-    expect(text).not.toContain("0TK 占用模式");
-    expect(text).toContain("选择表格数据的保存方式");
+    expect(settings.strictJsonTableFillEnabled).toBe(true);
+    expect(strictToggle.getAttribute("aria-checked")).toBe("true");
+    expect(saveSettings).toHaveBeenCalled();
 
-    const visibleToggleKeys = Array.from(
-      document.querySelectorAll<HTMLButtonElement>(
-        "button[data-acu-toggle-key]",
-      ),
-    ).map((button) => button.dataset.acuToggleKey);
-    expect(visibleToggleKeys).toEqual([
-      "plotEnabled",
-      "externalImportPageEnabled",
-      "summaryVectorIndexModeEnabled",
-      "developerOptionsEnabled",
-    ]);
+    const maxConcurrentInput = document.querySelector(
+      '[data-acu-setting-key="maxConcurrentGroups"] input',
+    ) as HTMLInputElement | null;
+    expect(maxConcurrentInput).not.toBeNull();
+    maxConcurrentInput!.value = "4";
+    maxConcurrentInput!.dispatchEvent(new Event("change", { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 0));
 
-    const storageGroup = document.querySelector(
-      'div[role="radiogroup"][aria-label="存储模式"]',
-    );
-    expect(storageGroup).not.toBeNull();
-    expect(storageGroup!.closest(".acu-dashboard-storage-mode")).not.toBeNull();
-    expect(
-      storageGroup!.classList.contains("acu-dashboard-storage-mode__switch"),
-    ).toBe(true);
-    const cards = Array.from(
-      document.querySelectorAll<HTMLElement>(
-        ".acu-dashboard-storage-mode__card",
-      ),
-    );
-    expect(cards).toHaveLength(2);
-    expect(
-      cards[0].classList.contains("acu-dashboard-storage-mode__card--active"),
-    ).toBe(true);
-    expect(
-      cards[1].classList.contains("acu-dashboard-storage-mode__card--active"),
-    ).toBe(false);
-    expect(text.indexOf("启用开发者选项")).toBeLessThan(
-      text.indexOf("存储模式原生SQL"),
-    );
+    expect(settings.maxConcurrentGroups).toBe(4);
 
     mount.__resetAcuV2MountForTests();
   });
@@ -810,17 +765,8 @@ describe("DashboardPage", () => {
     mount.__resetAcuV2MountForTests();
   });
 
-  it("高级设置里的存储模式选择会切换到 SQLite", async () => {
+  it("仪表盘里的存储模式选择会切换到 SQLite", async () => {
     const { mount, settings, saveSettings } = await mountDashboardPage();
-
-    const segmentedButtons = Array.from(
-      document.querySelectorAll('button[role="radio"]'),
-    ) as HTMLButtonElement[];
-    const advancedBtn = segmentedButtons.find(
-      (b) => (b.textContent || "").trim() === "高级设置",
-    );
-    advancedBtn!.click();
-    await new Promise((r) => setTimeout(r, 0));
 
     const page = document.querySelector(
       ".acu-v2-dashboard-page",
@@ -862,12 +808,6 @@ describe("DashboardPage", () => {
   it("关闭 v2 后清空 toast，重开不显示旧通知", async () => {
     const { mount } = await mountDashboardPage();
 
-    const segmentedButtons = Array.from(
-      document.querySelectorAll('button[role="radio"]'),
-    ) as HTMLButtonElement[];
-    segmentedButtons.find((b) => (b.textContent || "").trim() === "高级设置")!.click();
-    await new Promise((r) => setTimeout(r, 0));
-
     const storageButtons = Array.from(
       document.querySelectorAll<HTMLButtonElement>(
         'div[role="radiogroup"][aria-label="存储模式"] button[role="radio"]',
@@ -893,12 +833,6 @@ describe("DashboardPage", () => {
       failStorageSwitch: true,
     });
 
-    const segmentedButtons = Array.from(
-      document.querySelectorAll('button[role="radio"]'),
-    ) as HTMLButtonElement[];
-    segmentedButtons.find((b) => (b.textContent || "").trim() === "高级设置")!.click();
-    await new Promise((r) => setTimeout(r, 0));
-
     const storageButtons = Array.from(
       document.querySelectorAll<HTMLButtonElement>(
         'div[role="radiogroup"][aria-label="存储模式"] button[role="radio"]',
@@ -914,24 +848,14 @@ describe("DashboardPage", () => {
     mount.__resetAcuV2MountForTests();
   });
 
-  it("高级设置承载功能页开关，并控制对应一级页可见性", async () => {
+  it("仪表盘承载功能页开关，并控制对应一级页可见性", async () => {
     const { mount, settings } = await mountDashboardPage();
-
-    const segmentedButtons = Array.from(
-      document.querySelectorAll('button[role="radio"]'),
-    ) as HTMLButtonElement[];
-    const advancedBtn = segmentedButtons.find(
-      (b) => (b.textContent || "").trim() === "高级设置",
-    );
-    expect(advancedBtn).toBeDefined();
-    advancedBtn!.click();
-    await new Promise((r) => setTimeout(r, 0));
 
     let text =
       document.querySelector(".acu-v2-dashboard-page")?.textContent || "";
     expect(text).toContain("剧情推进");
     expect(text).not.toContain("智能续写");
-    expect(text).toContain("外部导入");
+    expect(text).not.toContain("外部导入");
     expect(text).toContain("交火模式");
     expect(text).not.toContain("启用正文替换");
 
@@ -943,7 +867,7 @@ describe("DashboardPage", () => {
     ).not.toContain("智能续写");
     expect(
       document.querySelector(".acu-v2-sidebar")?.textContent || "",
-    ).toContain("外部导入");
+    ).not.toContain("外部导入");
     expect(
       document.querySelector(".acu-v2-sidebar")?.textContent || "",
     ).not.toContain("交火模式");
@@ -951,24 +875,13 @@ describe("DashboardPage", () => {
     const plotToggle = document.querySelector(
       'button[data-acu-toggle-key="plotEnabled"]',
     ) as HTMLButtonElement;
-    const importToggle = document.querySelector(
-      'button[data-acu-toggle-key="externalImportPageEnabled"]',
-    ) as HTMLButtonElement;
     const vectorToggle = document.querySelector(
       'button[data-acu-toggle-key="summaryVectorIndexModeEnabled"]',
     ) as HTMLButtonElement;
     expect(plotToggle).not.toBeNull();
     expect(document.querySelector('button[data-acu-toggle-key="continuationPageEnabled"]')).toBeNull();
-    expect(importToggle).not.toBeNull();
+    expect(document.querySelector('button[data-acu-toggle-key="externalImportPageEnabled"]')).toBeNull();
     expect(vectorToggle).not.toBeNull();
-
-    importToggle.click();
-    await Promise.resolve();
-
-    expect(settings.externalImportPageEnabled).toBe(false);
-    text = document.querySelector(".acu-v2-sidebar")?.textContent || "";
-    expect(text).not.toContain("功能");
-    expect(text).not.toContain("外部导入");
 
     plotToggle.click();
     vectorToggle.click();
@@ -984,20 +897,11 @@ describe("DashboardPage", () => {
     mount.__resetAcuV2MountForTests();
   });
 
-  it("maxRetries=49 时在外部导入下方显示正文替换开关，开启后才显示页面并启用功能", async () => {
+  it("maxRetries=49 时显示正文替换开关，开启后才显示页面并启用功能", async () => {
     const settings = createSettings();
     settings.plotSettings.loopSettings = { maxRetries: 49 };
     settings.contentOptimizationSettings.enabled = false;
     const { mount } = await mountDashboardPage(settings);
-
-    const segmentedButtons = Array.from(
-      document.querySelectorAll('button[role="radio"]'),
-    ) as HTMLButtonElement[];
-    const advancedBtn = segmentedButtons.find(
-      (b) => (b.textContent || "").trim() === "高级设置",
-    );
-    advancedBtn!.click();
-    await new Promise((r) => setTimeout(r, 0));
 
     const text =
       document.querySelector(".acu-v2-dashboard-page")?.textContent || "";
@@ -1014,11 +918,15 @@ describe("DashboardPage", () => {
       ),
     ).map((button) => button.dataset.acuToggleKey);
     expect(visibleToggleKeys).toEqual([
+      "flightMode",
+      "autoUpdateEnabled",
+      "toastMuteEnabled",
+      "zeroTkOccupyModeDefault",
+      "streamingEnabled",
       "plotEnabled",
-      "externalImportPageEnabled",
       "contentReplaceEnabled",
       "summaryVectorIndexModeEnabled",
-      "developerOptionsEnabled",
+      "strictJsonTableFillEnabled",
     ]);
 
     const toggle = document.querySelector(
@@ -1054,31 +962,6 @@ describe("DashboardPage", () => {
     ).toBeNull();
     expect(settings.promptTemplateSettings.enabled).toBe(true);
     expect(saveSettings).toHaveBeenCalled();
-
-    mount.__resetAcuV2MountForTests();
-  });
-
-  it("开发者总开关会写入 dev-options 持久化", async () => {
-    const { mount } = await mountDashboardPage();
-
-    const segmentedButtons = Array.from(
-      document.querySelectorAll('button[role="radio"]'),
-    ) as HTMLButtonElement[];
-    const advancedBtn = segmentedButtons.find(
-      (b) => (b.textContent || "").trim() === "高级设置",
-    );
-    advancedBtn!.click();
-    await new Promise((r) => setTimeout(r, 0));
-
-    const devToggle = document.querySelector(
-      'button[data-acu-toggle-key="developerOptionsEnabled"]',
-    ) as HTMLButtonElement;
-    expect(devToggle).not.toBeNull();
-    devToggle.click();
-    await Promise.resolve();
-
-    const persisted = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
-    expect(persisted?.devOptions?.developerOptionsEnabled).toBe(true);
 
     mount.__resetAcuV2MountForTests();
   });

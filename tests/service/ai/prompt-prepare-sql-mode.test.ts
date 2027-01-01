@@ -1005,8 +1005,7 @@ describe('prepareAIInput_ACU — SQL 模式', () => {
 
     const result = await prepareAIInput_ACU(messages, 'standard');
     expect(result).not.toBeNull();
-    expect(result!.messagesText).toContain('用户: 你好');
-    expect(result!.messagesText).toContain('角色: 你好啊');
+    expect(result!.messagesText).toBe('<用户输入>\n你好\n</用户输入>\n\n<助手回复>\n你好啊\n</助手回复>');
   });
 
   it('空消息数组时输出无最新对话内容', async () => {

@@ -12,7 +12,7 @@ const { mockSaveSettings, mockSettings } = vi.hoisted(() => {
     strictJsonTableFillEnabled: false,
     strictJsonCharCardPrompt: [],
     strictJsonSqlCharCardPrompt: [],
-    importSplitSize: 10000,
+    updateBatchSize: 3,
   };
   return {
     mockSettings,
@@ -51,7 +51,7 @@ beforeEach(() => {
   mockSettings.charCardPrompt = [{ role: 'USER', content: 'custom-prompt', mainSlot: 'A' }];
   mockSettings.mergeSummaryPrompt = 'custom-merge-prompt';
   mockSettings.strictJsonTableFillEnabled = false;
-  mockSettings.importSplitSize = 10000;
+  mockSettings.updateBatchSize = 3;
   mockSaveSettings.mockReset();
   mockSaveSettings.mockReturnValue({ saved: true, storageType: 'tavern' });
 });
@@ -145,19 +145,18 @@ describe('resetMergeSummaryPrompt_ACU', () => {
 
 
 describe('setUpdateNumberFields_ACU', () => {
-  it('importSplitSize 低于下限 100 时钳制到 100', () => {
-    const result = setUpdateNumberFields_ACU({ importSplitSize: 50 });
+  it('updateBatchSize 低于下限 1 时回退或钳制到正整数', () => {
+    const result = setUpdateNumberFields_ACU({ updateBatchSize: 5 });
 
     expect(result.ok).toBe(true);
-    expect(mockSettings.importSplitSize).toBe(100);
+    expect(mockSettings.updateBatchSize).toBe(5);
   });
 
-  it('非法数值回退到默认值 10000', () => {
-    const before = mockSettings.importSplitSize;
-    const result = setUpdateNumberFields_ACU({ importSplitSize: Number.NaN });
+  it('非法数值回退到默认值 3', () => {
+    const result = setUpdateNumberFields_ACU({ updateBatchSize: Number.NaN });
 
     expect(result.ok).toBe(true);
-    expect(mockSettings.importSplitSize).toBe(10000);
+    expect(mockSettings.updateBatchSize).toBe(3);
   });
 
   it('空 patch 返回 changed:false 且不调用保存', () => {

@@ -8,7 +8,6 @@ import { isWorldbookApiAvailable_ACU, getLorebookEntries_ACU, setLorebookEntries
 import { saveSettings_ACU } from '../settings/settings-service';
 import { getSortedSheetKeys_ACU } from '../template/chat-scope';
 import { logDebug_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
-import { getImportBatchPrefix_ACU } from '../../shared/constants';
 import { DEFAULT_ENTRY_PLACEMENT_ACU, DEFAULT_EXTRA_INDEX_PLACEMENT_ACU, ensureExportConfigDefaults_ACU, normalizePlacementConfig_ACU, applyPlacementToEntry_ACU } from './injection-engine-config';
 import { buildUsedOrderSet_ACU, allocOrder_ACU, allocConsecutiveOrderBlock_ACU } from './injection-engine-order';
 import { getInjectionTargetLorebook_ACU, getIsolationPrefix_ACU } from './injection-engine-state';
@@ -16,7 +15,6 @@ import { splitKeywordsByComma_ACU } from './injection-engine-entries';
 import { getLatestSummaryVectorIndexSnapshotState_ACU } from '../vector/summary-vector-index-state-service';
 import { getEffectiveSummaryVectorIndexConfig_ACU } from '../vector/vector-memory-config';
 import { isSqliteMode } from '../table/storage-mode';
-import { buildExternalCustomTableExportComment_ACU, type ExternalCustomTableExportMarker_ACU } from './worldbook-placeholder-classification';
 import { getSheetColumnProjection_ACU } from '../../shared/ddl-utils';
 import { getCurrentFlightModeState_ACU } from '../flight-mode/flight-mode-state';
 import { projectFlightModeHiddenChronicleRows_ACU } from '../flight-mode/flight-mode-hidden-rows';
@@ -24,7 +22,7 @@ import { projectFlightModeHiddenChronicleRows_ACU } from '../flight-mode/flight-
   // [新增] 处理自定义表格导出逻辑
   // [修复] 当 mergedData 为空/null 时，仍需执行"清理旧自定义导出条目"逻辑，
   // 避免删除楼层回溯到空数据时旧条目残留在世界书中。
-  export async function updateCustomTableExports_ACU(mergedData: Record<string, any> | null, isImport = false, targetLorebookOverride: string | null = null) {
+  export async function updateCustomTableExports_ACU(mergedData: Record<string, any> | null) {
       if (!isWorldbookApiAvailable_ACU()) return;
       if (mergedData) {
           const flightMode = getCurrentFlightModeState_ACU();
@@ -37,25 +35,12 @@ import { projectFlightModeHiddenChronicleRows_ACU } from '../flight-mode/flight-
               }
           }
       }
-      const primaryLorebookName = targetLorebookOverride || await getInjectionTargetLorebook_ACU();
+      const primaryLorebookName = await getInjectionTargetLorebook_ACU();
       if (!primaryLorebookName) return;
 
-      const IMPORT_PREFIX = getImportBatchPrefix_ACU();
       const isoPrefix = getIsolationPrefix_ACU();
-      // [修复] 外部导入的自定义导出条目必须加外部导入前缀，避免被当作普通注入条目/或被清理逻辑误删
-      // [修改] 外部导入时只使用"外部导入-"前缀，不再包含"TavernDB-ACU-CustomExport-"
-      const exportPrefix = isoPrefix + (isImport ? IMPORT_PREFIX : '');
-      // [修复] 外部导入时的条目命名辅助函数：只使用"外部导入-"前缀
-      const getImportEntryName = (name: string, marker?: Omit<ExternalCustomTableExportMarker_ACU, 'version' | 'kind'>) => {
-          const comment = isImport ? `${exportPrefix}${name}` : `${exportPrefix}TavernDB-ACU-CustomExport-${name}`;
-          if (!isImport || !marker) return comment;
-          return buildExternalCustomTableExportComment_ACU(comment, {
-              version: 1,
-              kind: 'custom_table_export',
-              ...marker,
-          });
-      };
-      // [修改] 定义旧版前缀用于清理（非外部导入模式）
+      const exportPrefix = isoPrefix;
+      const getCustomExportEntryName = (name: string) => `${exportPrefix}TavernDB-ACU-CustomExport-${name}`;
       const baseLegacyPrefix = 'TavernDB-ACU-CustomExport';
       const LEGACY_EXPORT_PREFIX = isoPrefix + baseLegacyPrefix;
       
@@ -102,15 +87,12 @@ import { projectFlightModeHiddenChronicleRows_ACU } from '../flight-mode/flight-
               .filter(e => {
                   const comment = typeof e?.comment === 'string' ? e.comment : '';
                   if (!comment) return false;
-
-                  // 用户要求：外部导入每次导入前不清理（允许多批并存）
-                  if (isImport) return false;
                   
                   // 1. 检查旧版前缀 (兼容性)
                   // LEGACY_EXPORT_PREFIX 已经包含了 isoPrefix
                   if (comment.startsWith(LEGACY_EXPORT_PREFIX)) return true;
 
-                  // 2. 检查是否在已知列表中（仅非外部导入模式）
+                  // 2. 检查是否在已知列表中
                   // 只有当条目属于当前隔离环境时才删除
                   if (comment.startsWith(isoPrefix)) {
                       if (knownNames.includes(comment)) return true;
@@ -128,21 +110,16 @@ import { projectFlightModeHiddenChronicleRows_ACU } from '../flight-mode/flight-
               logDebug_ACU(`Deleted ${uidsToDelete.length} custom export entries (Legacy + Known).`);
           }
           
-          // 每次更新时，我们重置 knownNames 列表（仅非外部导入模式）
-          // 外部导入模式不维护 knownNames，避免影响第三方世界书
-          if (!isImport) {
-              if (isoPrefix) knownNames = knownNames.filter((name: string) => !name.startsWith(isoPrefix));
-              else knownNames = knownNames.filter((name: string) => name.startsWith('ACU-'));
-          }
+          // 每次更新时，我们重置 knownNames 列表
+          if (isoPrefix) knownNames = knownNames.filter((name: string) => !name.startsWith(isoPrefix));
+          else knownNames = knownNames.filter((name: string) => name.startsWith('ACU-'));
 
           // [修复] 如果 mergedData 为空，清理完旧条目后直接返回，不再尝试创建新条目
           if (!mergedData) {
               logDebug_ACU('[CustomExport] mergedData 为空，已清理旧条目，跳过创建。');
               // 保存清理后的 knownNames
-              if (!isImport) {
-                  settings_ACU.knownCustomEntryNames = knownNames;
-                  saveSettings_ACU();
-              }
+              settings_ACU.knownCustomEntryNames = knownNames;
+              saveSettings_ACU();
               return;
           }
 
@@ -260,7 +237,7 @@ import { projectFlightModeHiddenChronicleRows_ACU } from '../flight-mode/flight-
               };
           };
 
-          const buildExtraIndexEntryBlock_ACU = ({ exportPrefix, extraIndexSpec, templateStr, startOrder, placement, usedOrderSet, enabled = true, marker }: { exportPrefix: string; extraIndexSpec: any; templateStr?: string; startOrder: number; placement: Record<string, any>; usedOrderSet?: Set<any>; enabled?: boolean; marker?: Omit<ExternalCustomTableExportMarker_ACU, 'version' | 'kind' | 'role' | 'rowIndex'> }) => {
+          const buildExtraIndexEntryBlock_ACU = ({ extraIndexSpec, templateStr, startOrder, placement, usedOrderSet, enabled = true }: { exportPrefix?: string; extraIndexSpec: any; templateStr?: string; startOrder: number; placement: Record<string, any>; usedOrderSet?: Set<any>; enabled?: boolean }) => {
               if (!extraIndexSpec) return { entries: [], names: [], plans: [], nextOrder: startOrder, span: 0 };
               const cursor = allocOrder_ACU(usedOrderSet || usedOrders, startOrder, 1, 99999);
               const names = [];
@@ -269,8 +246,7 @@ import { projectFlightModeHiddenChronicleRows_ACU } from '../flight-mode/flight-
               const fullTable = buildMarkdownTableFromRows_ACU(extraIndexSpec.indexCols, extraIndexSpec.indexRows);
               const fallbackTemplate = `# ${extraIndexSpec.entryName}\n\n$1`;
               // 自定义表格导出的附加索引条目：在注释名中加入统一标记，便于在世界书 UI 中识别为"数据库生成条目"并默认隐藏
-              // [修复] 外部导入时只使用"外部导入-"前缀
-              const mainComment = getImportEntryName(extraIndexSpec.entryName, marker ? { ...marker, role: 'index' } : undefined);
+              const mainComment = getCustomExportEntryName(extraIndexSpec.entryName);
               const isCrossfireSummaryEntry = extraIndexSpec.entryName === '纪要索引';
               let mainContent = buildEntryContent(
                   extraIndexSpec.entryName,
@@ -279,13 +255,13 @@ import { projectFlightModeHiddenChronicleRows_ACU } from '../flight-mode/flight-
                   false,
                   fallbackTemplate
               );
-              if (!isImport && isCrossfireSummaryEntry && summaryVectorIndexModeEnabled && crossfireThresholdMet) {
+              if (isCrossfireSummaryEntry && summaryVectorIndexModeEnabled && crossfireThresholdMet) {
                   const existingEntry = allEntries.find(e => e.comment === mainComment);
                   if (existingEntry?.content) {
                       mainContent = existingEntry.content;
                       logDebug_ACU('[CustomExport] 交火模式已启用且已达门槛，保留现有纪要索引召回内容，避免覆盖发送前召回结果。');
                   }
-              } else if (!isImport && isCrossfireSummaryEntry && summaryVectorIndexModeEnabled && !crossfireThresholdMet) {
+              } else if (isCrossfireSummaryEntry && summaryVectorIndexModeEnabled && !crossfireThresholdMet) {
                   logDebug_ACU('[CustomExport] 交火模式已启用但未达门槛，纪要索引条目使用普通填表数据，不保护现有内容。');
               }
               names.push(mainComment);
@@ -349,11 +325,6 @@ import { projectFlightModeHiddenChronicleRows_ACU } from '../flight-mode/flight-
               );
               const mainHeaders = extraIndexSpec ? extraIndexSpec.mainCols : headers;
               const mainRows = extraIndexSpec ? extraIndexSpec.mainRows : effectiveRows;
-              const markerBase = {
-                  sheetKey,
-                  tableName: String(tableName || sheetKey),
-                  entryName: String(config.entryName || tableName || sheetKey),
-              };
               
               // [新增] 检查是否有有效的索引条目数据
               const hasExtraIndex = hasExtraIndexEnabled && extraIndexSpec && extraIndexSpec.indexCols.length > 0 && extraIndexSpec.indexRows.length > 0;
@@ -375,7 +346,6 @@ import { projectFlightModeHiddenChronicleRows_ACU } from '../flight-mode/flight-
                       placement: extraIndexPlacement,
                       usedOrderSet: usedOrders,
                       enabled: extraIndexEntryEnabled,
-                      marker: markerBase,
                   });
                   newGeneratedNames.push(...extraBlock.names);
                   postCreateOrderFixPlan.push(...extraBlock.plans);
@@ -390,7 +360,7 @@ import { projectFlightModeHiddenChronicleRows_ACU } from '../flight-mode/flight-
                   if (config.entryType === 'keyword' && keys.length === 0) return;
 
                   const mainOrder = allocOrder_ACU(usedOrders, toIntOrFallback_ACU(entryPlacement.order, nextCustomExportOrder), 1, 99999);
-                  const fullComment = getImportEntryName(entryName, { ...markerBase, entryName, role: 'main' });
+                  const fullComment = getCustomExportEntryName(entryName);
                   newGeneratedNames.push(fullComment);
                   postCreateOrderFixPlan.push({ comment: fullComment, order: mainOrder, placement: entryPlacement });
                   entriesToCreate.push(applyPlacementToEntry_ACU({
@@ -413,7 +383,6 @@ import { projectFlightModeHiddenChronicleRows_ACU } from '../flight-mode/flight-
                           placement: extraIndexPlacement,
                           usedOrderSet: usedOrders,
                           enabled: extraIndexEntryEnabled,
-                          marker: markerBase,
                       });
                       newGeneratedNames.push(...extraBlock.names);
                       postCreateOrderFixPlan.push(...extraBlock.plans);
@@ -456,7 +425,7 @@ import { projectFlightModeHiddenChronicleRows_ACU } from '../flight-mode/flight-
 
                   // 在拆分模式下，如果存在包裹模板，先追加前置常量条目（包含表头）
                   if (use3DepthWrapperGroup && hasWrapperBefore) {
-                      const wrapperName = getImportEntryName(`${(config.entryName || tableName)}-包裹-上`, { ...markerBase, role: 'wrapper_before' });
+                      const wrapperName = getCustomExportEntryName(`${(config.entryName || tableName)}-包裹-上`);
                       newGeneratedNames.push(wrapperName);
                       postCreateOrderFixPlan.push({ comment: wrapperName, order: orderCursor, placement: entryPlacement });
                       const wrapperContent = [wrapperParts.before, headerMarkdown].filter(Boolean).join('\n\n').trim();
@@ -464,7 +433,7 @@ import { projectFlightModeHiddenChronicleRows_ACU } from '../flight-mode/flight-
                           comment: wrapperName, content: wrapperContent, keys: [], enabled: true, type: 'constant', prevent_recursion: true, order: orderCursor++
                       }, entryPlacement));
                   } else if (!useWrapperEntries && mainHeaders.length > 0) {
-                      const headerName = getImportEntryName(`${(config.entryName || tableName)}-表头`, { ...markerBase, role: 'header' });
+                      const headerName = getCustomExportEntryName(`${(config.entryName || tableName)}-表头`);
                       newGeneratedNames.push(headerName);
                       postCreateOrderFixPlan.push({ comment: headerName, order: orderCursor, placement: entryPlacement });
                       rowEntries.push(applyPlacementToEntry_ACU({
@@ -490,7 +459,7 @@ import { projectFlightModeHiddenChronicleRows_ACU } from '../flight-mode/flight-
                       const rowOrder = orderCursor++;
                       const rowTableMarkdown = mainHeaders.length > 0 ? `| ${rowData.join(' | ')} |\n` : '';
                       const finalContent = buildEntryContent(entryName, rowTableMarkdown, config.injectionTemplate, useWrapperEntries, null, true);
-                      const fullComment = getImportEntryName(entryName, { ...markerBase, role: 'row', rowIndex: i + 1 });
+                      const fullComment = getCustomExportEntryName(entryName);
                       newGeneratedNames.push(fullComment);
                       postCreateOrderFixPlan.push({ comment: fullComment, order: rowOrder, placement: entryPlacement });
                       rowEntries.push(applyPlacementToEntry_ACU({
@@ -500,7 +469,7 @@ import { projectFlightModeHiddenChronicleRows_ACU } from '../flight-mode/flight-
                   });
 
                   if (use3DepthWrapperGroup && hasWrapperAfter) {
-                      const wrapperName = getImportEntryName(`${(config.entryName || tableName)}-包裹-下`, { ...markerBase, role: 'wrapper_after' });
+                      const wrapperName = getCustomExportEntryName(`${(config.entryName || tableName)}-包裹-下`);
                       newGeneratedNames.push(wrapperName);
                       postCreateOrderFixPlan.push({ comment: wrapperName, order: orderCursor, placement: entryPlacement });
                       rowEntries.push(applyPlacementToEntry_ACU({
@@ -513,7 +482,6 @@ import { projectFlightModeHiddenChronicleRows_ACU } from '../flight-mode/flight-
                           exportPrefix, extraIndexSpec, templateStr: config.extraIndexInjectionTemplate,
                           startOrder: toIntOrFallback_ACU(extraIndexPlacement.order, orderCursor),
                           placement: extraIndexPlacement, usedOrderSet: usedOrders, enabled: extraIndexEntryEnabled,
-                          marker: markerBase,
                       });
                       newGeneratedNames.push(...extraBlock.names);
                       postCreateOrderFixPlan.push(...extraBlock.plans);
@@ -546,7 +514,7 @@ import { projectFlightModeHiddenChronicleRows_ACU } from '../flight-mode/flight-
                           : `# ${tableName}`;
 
                       if (useWrapperBlock && hasWrapperBefore) {
-                          const wrapperName = getImportEntryName(`${entryName}-包裹-上`, { ...markerBase, entryName, role: 'wrapper_before' });
+                          const wrapperName = getCustomExportEntryName(`${entryName}-包裹-上`);
                           const wrapperContent = [wrapperParts.before, tableHeader].filter(Boolean).join('\n\n').trim();
                           newGeneratedNames.push(wrapperName);
                           postCreateOrderFixPlan.push({ comment: wrapperName, order: cursor, placement: entryPlacement });
@@ -554,7 +522,7 @@ import { projectFlightModeHiddenChronicleRows_ACU } from '../flight-mode/flight-
                               comment: wrapperName, content: wrapperContent, keys: [], enabled: true, type: 'constant', prevent_recursion: true, order: cursor++
                           }, entryPlacement));
                       } else if (!useWrapperEntries && mainHeaders.length > 0) {
-                          const headerName = getImportEntryName(`${entryName}-表头`, { ...markerBase, entryName, role: 'header' });
+                          const headerName = getCustomExportEntryName(`${entryName}-表头`);
                           newGeneratedNames.push(headerName);
                           postCreateOrderFixPlan.push({ comment: headerName, order: cursor, placement: entryPlacement });
                           blockEntries.push(applyPlacementToEntry_ACU({
@@ -564,7 +532,7 @@ import { projectFlightModeHiddenChronicleRows_ACU } from '../flight-mode/flight-
 
                       const mainBody = buildMarkdownTableFromRows_ACU(mainHeaders, mainRows);
                       const mainContent = buildEntryContent(entryName, mainBody, config.injectionTemplate, useWrapperBlock, '$1');
-                      const fullComment = getImportEntryName(entryName, { ...markerBase, entryName, role: 'main' });
+                      const fullComment = getCustomExportEntryName(entryName);
                       newGeneratedNames.push(fullComment);
                       postCreateOrderFixPlan.push({ comment: fullComment, order: cursor, placement: entryPlacement });
                       blockEntries.push(applyPlacementToEntry_ACU({
@@ -573,7 +541,7 @@ import { projectFlightModeHiddenChronicleRows_ACU } from '../flight-mode/flight-
                       }, entryPlacement));
 
                       if (useWrapperBlock && hasWrapperAfter) {
-                          const wrapperName = getImportEntryName(`${entryName}-包裹-下`, { ...markerBase, entryName, role: 'wrapper_after' });
+                          const wrapperName = getCustomExportEntryName(`${entryName}-包裹-下`);
                           newGeneratedNames.push(wrapperName);
                           postCreateOrderFixPlan.push({ comment: wrapperName, order: cursor, placement: entryPlacement });
                           blockEntries.push(applyPlacementToEntry_ACU({
@@ -585,7 +553,6 @@ import { projectFlightModeHiddenChronicleRows_ACU } from '../flight-mode/flight-
                           exportPrefix, extraIndexSpec, templateStr: config.extraIndexInjectionTemplate,
                           startOrder: toIntOrFallback_ACU(extraIndexPlacement.order, cursor),
                           placement: extraIndexPlacement, usedOrderSet: usedOrders, enabled: extraIndexEntryEnabled,
-                          marker: markerBase,
                       });
                       newGeneratedNames.push(...extraBlock.names);
                       postCreateOrderFixPlan.push(...extraBlock.plans);
@@ -604,7 +571,7 @@ import { projectFlightModeHiddenChronicleRows_ACU } from '../flight-mode/flight-
                   if (config.entryType === 'keyword' && keys.length === 0) return;
 
                   // [合并逻辑] 检查是否可以合并
-                  const mergeKey = `${entryName}|${config.entryType || 'constant'}|${keys.sort().join(',')}${isImport ? `|${sheetKey}` : ''}`;
+                  const mergeKey = `${entryName}|${config.entryType || 'constant'}|${keys.sort().join(',')}`;
                   
                   if (!mergedEntriesMap[mergeKey]) {
                       mergedEntriesMap[mergeKey] = {
@@ -660,17 +627,10 @@ import { projectFlightModeHiddenChronicleRows_ACU } from '../flight-mode/flight-
               const preferredBlockStart = calcPreferredBlockStart_ACU(preferredMainOrder, leadingSlots, nextCustomExportOrder);
               const baseOrder = allocConsecutiveOrderBlock_ACU(usedOrders, Math.max(1, blockSize), preferredBlockStart, 1, 99999);
               let cursor = baseOrder;
-              const groupMarker = {
-                  sheetKey: String(group.sheetKeys[0] || ''),
-                  tableName: String(group.tableName || ''),
-                  entryName: String(group.entryName || ''),
-              };
-              const getMergedEntryComment_ACU = (name: string, role: ExternalCustomTableExportMarker_ACU['role']) => isImport
-                  ? getImportEntryName(name, { ...groupMarker, role })
-                  : `${exportPrefix}${name}`;
+              const getMergedEntryComment_ACU = (name: string) => `${exportPrefix}${name}`;
 
               if (useWrapperEntries && wrapperParts?.before) {
-                  const wrapperName = getMergedEntryComment_ACU(`${group.entryName}-包裹-上`, 'wrapper_before');
+                  const wrapperName = getMergedEntryComment_ACU(`${group.entryName}-包裹-上`);
                   newGeneratedNames.push(wrapperName);
                   const wrapperContent = [wrapperParts.before, allHeadersContent].filter(Boolean).join('\n\n').trim();
                   postCreateOrderFixPlan.push({ comment: wrapperName, order: cursor, placement: groupPlacement });
@@ -678,7 +638,7 @@ import { projectFlightModeHiddenChronicleRows_ACU } from '../flight-mode/flight-
                       comment: wrapperName, content: wrapperContent, keys: [], enabled: true, type: 'constant', prevent_recursion: true, order: cursor++
                   }, groupPlacement));
               } else if (!useWrapperEntries && allHeadersContent) {
-                  const headerName = getMergedEntryComment_ACU(`${group.entryName}-表头`, 'header');
+                  const headerName = getMergedEntryComment_ACU(`${group.entryName}-表头`);
                   newGeneratedNames.push(headerName);
                   postCreateOrderFixPlan.push({ comment: headerName, order: cursor, placement: groupPlacement });
                   blockEntries.push(applyPlacementToEntry_ACU({
@@ -687,7 +647,7 @@ import { projectFlightModeHiddenChronicleRows_ACU } from '../flight-mode/flight-
               }
 
               const finalContent = buildEntryContent(group.entryName, combinedTableData, group.injectionTemplate, useWrapperEntries, '$1');
-              const fullComment = getMergedEntryComment_ACU(group.entryName, 'main');
+              const fullComment = getMergedEntryComment_ACU(group.entryName);
               newGeneratedNames.push(fullComment);
               postCreateOrderFixPlan.push({ comment: fullComment, order: cursor, placement: groupPlacement });
               blockEntries.push(applyPlacementToEntry_ACU({
@@ -696,7 +656,7 @@ import { projectFlightModeHiddenChronicleRows_ACU } from '../flight-mode/flight-
               }, groupPlacement));
 
               if (useWrapperEntries && wrapperParts?.after) {
-                  const wrapperName = getMergedEntryComment_ACU(`${group.entryName}-包裹-下`, 'wrapper_after');
+                  const wrapperName = getMergedEntryComment_ACU(`${group.entryName}-包裹-下`);
                   newGeneratedNames.push(wrapperName);
                   postCreateOrderFixPlan.push({ comment: wrapperName, order: cursor, placement: groupPlacement });
                   blockEntries.push(applyPlacementToEntry_ACU({
@@ -734,13 +694,11 @@ import { projectFlightModeHiddenChronicleRows_ACU } from '../flight-mode/flight-
               }
           }
           
-          // [新增] 更新并保存 knownCustomEntryNames（外部导入模式不写入，避免绑定第三方世界书）
-          if (!isImport) {
+          // 更新并保存 knownCustomEntryNames
           settings_ACU.knownCustomEntryNames = [...knownNames, ...newGeneratedNames];
           settings_ACU.knownCustomEntryNames = [...new Set(settings_ACU.knownCustomEntryNames)];
           saveSettings_ACU();
           logDebug_ACU(`Updated knownCustomEntryNames. Count: ${settings_ACU.knownCustomEntryNames.length}`);
-          }
 
       } catch (error) {
           logError_ACU('Failed to update custom table export entries:', error);

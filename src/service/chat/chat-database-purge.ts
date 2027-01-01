@@ -54,7 +54,6 @@ import {
 } from '../../data/storage/vector-index-hot-cache';
 import { clearTableRuntimeWithoutReload_ACU } from '../table/table-storage-strategy';
 import type { ChatSummaryVectorIndexManifest_ACU, SummaryVectorIndexSafeGcScopeHint_ACU } from '../vector/summary-vector-index-types';
-import { getImportStablePrefix_ACU } from '../../shared/constants';
 import {
     getLorebookEntries_ACU,
     deleteLorebookEntries_ACU,
@@ -275,7 +274,6 @@ async function cleanupVectorManifestsFromSnapshots_ACU(
  */
 async function cleanupDatabaseGeneratedWorldbookEntries_ACU(): Promise<string[]> {
     const warnings: string[] = [];
-    const importPrefix = getImportStablePrefix_ACU();
     const commentTargets = [
         'TavernDB-ACU-WrapperStart',
         'TavernDB-ACU-WrapperEnd',
@@ -301,7 +299,6 @@ async function cleanupDatabaseGeneratedWorldbookEntries_ACU(): Promise<string[]>
             const entries = await getLorebookEntries_ACU(lorebookName);
             const uids = entries
                 .filter(entry => {
-                    if (isImportProtectedComment_ACU(entry.comment, importPrefix)) return false;
                     const comment = String(entry.comment || '');
                     return commentTargets.some(target =>
                         comment === target || new RegExp(`^ACU-\\[[^\\]]+\\]-${target}$`).test(comment),
@@ -319,11 +316,6 @@ async function cleanupDatabaseGeneratedWorldbookEntries_ACU(): Promise<string[]>
         }
     }
     return warnings;
-}
-
-function isImportProtectedComment_ACU(comment: unknown, importPrefix: string): boolean {
-    const rawComment = String(comment || '');
-    return rawComment.startsWith(importPrefix) || rawComment.includes(importPrefix);
 }
 
 

@@ -51,36 +51,6 @@
                 />
               </div>
             </AcuFormRow>
-
-            <div
-              v-if="!devOptions.vectorIndexAdvanced.value"
-              class="acu-v2-vector-index-page__number-grid"
-            >
-              <AcuFormRow
-                label="启用向量最少纪要数"
-                hint="纪要达到该行数才开启向量初筛（小聊天想立刻测试可设 1～20）。"
-              >
-                <AcuInput
-                  :model-value="vector.form.summaryIndexKeywordMinRows"
-                  type="number"
-                  :min="1"
-                  :step="1"
-                  @change="vector.setNumberField('summaryIndexKeywordMinRows', $event)"
-                />
-              </AcuFormRow>
-              <AcuFormRow
-                label="向量最多召回条数（TopK）"
-                hint="从排除近期后的更早历史里最多捞几条。"
-              >
-                <AcuInput
-                  :model-value="vector.form.topK"
-                  type="number"
-                  :min="1"
-                  :step="1"
-                  @change="vector.setNumberField('topK', $event)"
-                />
-              </AcuFormRow>
-            </div>
           </div>
 
           <div
@@ -382,7 +352,6 @@
     </AcuPanelGrid>
 
     <AcuPanelGrid
-      v-if="devOptions.vectorIndexAdvanced.value"
       class="acu-v2-vector-index-page__advanced-grid"
     >
       <AcuPanel
@@ -669,7 +638,6 @@ import AcuToggle from "../components/_lib/AcuToggle.vue";
 import VectorIndexPromptDrawer from "../components/VectorIndexPromptDrawer.vue";
 import { useApiPresetSelectOptions } from "../composables/useApiPresetSelectOptions";
 import { useChatChangedTick } from "../composables/useChatChangedListener";
-import { useDevOptions } from "../composables/useDevOptions";
 import { useUiCloseGuard } from "../composables/useUiCloseGuard";
 import { useVectorApiConfig } from "../composables/useVectorApiConfig";
 import { useVectorIndexConfig } from "../composables/useVectorIndexConfig";
@@ -691,7 +659,6 @@ const SHOW_LEGACY_VECTOR_MAINTENANCE_UI = false;
 const dialogStore = useDialogStore();
 const vector = useVectorIndexConfig();
 const vectorApiConfig = useVectorApiConfig();
-const devOptions = useDevOptions();
 const {
   apiStore,
   followActiveApiLabel,
@@ -703,15 +670,8 @@ const panelNavItems = computed(() => [
   { id: "vector-index-keyword-panel", label: vectorIndexCopy.nav.keyword },
   { id: "vector-index-api-panel", label: vectorIndexCopy.nav.api },
   { id: "vector-index-prompt-panel", label: vectorIndexCopy.nav.prompt },
-  ...(devOptions.vectorIndexAdvanced.value
-    ? [
-        { id: "vector-index-recall-panel", label: vectorIndexCopy.nav.recall },
-        {
-          id: "vector-index-archive-panel",
-          label: vectorIndexCopy.nav.archive,
-        },
-      ]
-    : []),
+  { id: "vector-index-recall-panel", label: vectorIndexCopy.nav.recall },
+  { id: "vector-index-archive-panel", label: vectorIndexCopy.nav.archive },
   { id: "vector-index-diagnostics-panel", label: vectorIndexCopy.nav.diagnostics },
 ]);
 

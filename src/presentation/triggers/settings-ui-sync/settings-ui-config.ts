@@ -366,27 +366,3 @@ import { setCurrentPromptSegments_ACU, resetCurrentPromptToDefault_ACU, setUpdat
    // purgeOldLayerData_ACU 已搬迁到 service/chat/chat-service.ts
    // 通过 re-export 保持外部调用方兼容
    export { purgeOldLayerData_ACU } from '../../../service/chat/chat-service';
- 
-   export function saveImportSplitSize_ACU() {
-       if (!$popupInstance_ACU) return;
-      const $input = $popupInstance_ACU.find(`#${SCRIPT_ID_PREFIX_ACU}-import-split-size`);
-      if (!$input.length) {
-          logError_ACU('保存导入分割大小失败：UI元素未初始化。');
-          return;
-      }
-      const valStr = $input.val() as string;
-      const newSize = parseInt(valStr, 10);
-
-      if (!isNaN(newSize) && newSize >= 100) {
-          // [V1 收敛] 委托 service 事务式写入
-          const result = setUpdateNumberFields_ACU({ importSplitSize: newSize });
-          if (!result.ok) {
-              showToastr_ACU('error', result.message || '导入分割大小保存失败，已回滚。');
-              return;
-          }
-          showToastr_ACU('success', '导入分割大小已保存！');
-      } else {
-          showToastr_ACU('warning', `导入分割大小 "${valStr}" 无效。请输入一个大于等于100的整数。恢复为: ${settings_ACU.importSplitSize}`);
-          $input.val(settings_ACU.importSplitSize);
-      }
-  }

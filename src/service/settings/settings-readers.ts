@@ -72,31 +72,6 @@ export function getSelectedManualTableKeys_ACU(): string[] {
     return saved.filter((key: string) => availableKeys.includes(key));
 }
 
-function getImportTableBaseData_ACU(): Record<string, any> | null {
-    try {
-        const templateData = parseTableTemplateJson_ACU({ stripSeedRows: true });
-        if (templateData && typeof templateData === 'object') return templateData;
-    } catch {
-        // 模板无法解析时回退到当前聊天表格，保持旧选择器的语义。
-    }
-    return currentJsonTableData_ACU || null;
-}
-
-/**
- * 读取导入流程的持久化表选择，完全不依赖 V1 checkbox DOM。
- */
-export function getSelectedImportTableKeys_ACU(): string[] {
-    const baseData = getImportTableBaseData_ACU();
-    if (!baseData) return [];
-    const availableKeys = getSortedSheetKeys_ACU(baseData);
-    if (!settings_ACU.hasImportTableSelection) return availableKeys;
-
-    const saved = Array.isArray(settings_ACU.importSelectedTables)
-        ? settings_ACU.importSelectedTables
-        : [];
-    return saved.filter((key: string) => availableKeys.includes(key));
-}
-
 /**
  * 获取当前表格展示数据（presentation fallback）。
  *

@@ -77,7 +77,7 @@ function clearAutoUpdateToast_ACU(loadingToast: any) {
 async function refreshRuntimeDataAndNotifyAfterAutoUpdate_ACU(): Promise<void> {
     const data = getStorageProvider().getCurrentData() || currentJsonTableData_ACU;
     if (data) {
-        await updateReadableLorebookEntry_ACU(true, false, null, data);
+        await updateReadableLorebookEntry_ACU(true, data);
     }
     try {
         (topLevelWindow_ACU as any).AutoCardUpdaterAPI?._notifyTableUpdate?.();

@@ -17,7 +17,7 @@
  */
 import type { Component } from 'vue';
 
-export type AcuV2PageGroup = 'overview' | 'config' | 'feature' | 'tool' | 'developer';
+export type AcuV2PageGroup = 'overview' | 'config' | 'feature' | 'tool';
 
 export interface AcuV2Page {
   id: string;
@@ -39,5 +39,4 @@ export const ACU_V2_PAGE_GROUPS: readonly AcuV2PageGroupMeta[] = [
   { id: 'config', title: '配置' },
   { id: 'feature', title: '功能' },
   { id: 'tool', title: '工具' },
-  { id: 'developer', title: '开发者' },
 ];

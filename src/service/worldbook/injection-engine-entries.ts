@@ -5,7 +5,6 @@
 import { getCurrentWorldbookConfig_ACU } from '../settings/settings-readers';
 import { isWorldbookApiAvailable_ACU, getLorebookEntries_ACU, setLorebookEntries_ACU, createLorebookEntries_ACU, deleteLorebookEntries_ACU } from '../../data/gateways/worldbook-gateway';
 import { logDebug_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
-import { getImportBatchPrefix_ACU } from '../../shared/constants';
 import { ensureExportConfigDefaults_ACU, normalizePlacementConfig_ACU, getFixedPlacementDefaultsForTable_ACU, applyPlacementToEntry_ACU, isEntryPlacementMatched_ACU } from './injection-engine-config';
 import { buildUsedOrderSet_ACU, allocOrder_ACU, allocConsecutiveOrderBlock_ACU } from './injection-engine-order';
 import { getInjectionTargetLorebook_ACU, getIsolationPrefix_ACU } from './injection-engine-state';
@@ -26,9 +25,9 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
       return raw.split(/[,，]/).map(k => k.trim()).filter(Boolean);
   }
 
-  export async function updateOutlineTableEntry_ACU(outlineTable: any, isImport = false, targetLorebookOverride: string | null = null) { // [外部导入] 添加 isImport 标志
+  export async function updateOutlineTableEntry_ACU(outlineTable: any) {
     if (!isWorldbookApiAvailable_ACU()) return;
-    const primaryLorebookName = targetLorebookOverride || await getInjectionTargetLorebook_ACU();
+    const primaryLorebookName = await getInjectionTargetLorebook_ACU();
     if (!primaryLorebookName) {
         logWarn_ACU('Cannot update outline table entry: No injection target lorebook set.');
         return;
@@ -41,11 +40,9 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
     const outlineEntryEnabled = !zeroTkOccupyMode;
     const summaryIndexEntryEnabled = !zeroTkOccupyMode;
 
-    const IMPORT_PREFIX = getImportBatchPrefix_ACU();
     // [修改] 加入隔离标识前缀
     const isoPrefix = getIsolationPrefix_ACU();
-    const baseComment = isImport ? `${IMPORT_PREFIX}TavernDB-ACU-OutlineTable` : 'TavernDB-ACU-OutlineTable';
-    const OUTLINE_COMMENT = isoPrefix + baseComment;
+    const OUTLINE_COMMENT = isoPrefix + 'TavernDB-ACU-OutlineTable';
 
     try {
         const allEntries = await getLorebookEntries_ACU(primaryLorebookName);
@@ -152,38 +149,32 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
     }
   }
 
-  export async function updateSummaryTableEntries_ACU(summaryTable: any, isImport = false, targetLorebookOverride: string | null = null) { // [外部导入] 添加 isImport 标志
+  export async function updateSummaryTableEntries_ACU(summaryTable: any) {
     if (!isWorldbookApiAvailable_ACU()) return;
-    const primaryLorebookName = targetLorebookOverride || await getInjectionTargetLorebook_ACU();
+    const primaryLorebookName = await getInjectionTargetLorebook_ACU();
     if (!primaryLorebookName) {
         logWarn_ACU('Cannot update summary entries: No injection target lorebook set.');
         return;
     }
 
-    const IMPORT_PREFIX = getImportBatchPrefix_ACU();
     // [修改] 加入隔离标识前缀
     const isoPrefix = getIsolationPrefix_ACU();
-    const baseSummaryPrefix = isImport ? `${IMPORT_PREFIX}总结条目` : '总结条目';
-    const SUMMARY_ENTRY_PREFIX = isoPrefix + baseSummaryPrefix;
+    const SUMMARY_ENTRY_PREFIX = isoPrefix + '总结条目';
     // 旧版兼容前缀也要加上隔离判断
-    const baseSmallSummaryPrefix = isImport ? `${IMPORT_PREFIX}小总结条目` : '小总结条目';
-    const SMALL_SUMMARY_PREFIX = isoPrefix + baseSmallSummaryPrefix;
+    const SMALL_SUMMARY_PREFIX = isoPrefix + '小总结条目';
 
     try {
         const allEntries = await getLorebookEntries_ACU(primaryLorebookName);
         const usedOrders = buildUsedOrderSet_ACU(allEntries);
         
         // --- 1. Delete old summary entries ---
-        // 用户要求：外部导入每次导入前不清理（允许多批并存，避免后一批覆盖前一批）
-        if (!isImport) {
-            const uidsToDelete = allEntries
-                .filter(e => e.comment && (e.comment.startsWith(SUMMARY_ENTRY_PREFIX) || e.comment.startsWith(SMALL_SUMMARY_PREFIX)))
-                .map(e => e.uid);
+        const uidsToDelete = allEntries
+            .filter(e => e.comment && (e.comment.startsWith(SUMMARY_ENTRY_PREFIX) || e.comment.startsWith(SMALL_SUMMARY_PREFIX)))
+            .map(e => e.uid);
 
-            if (uidsToDelete.length > 0) {
-                await deleteLorebookEntries_ACU(primaryLorebookName, uidsToDelete);
-                logDebug_ACU(`Deleted ${uidsToDelete.length} old summary lorebook entries.`);
-            }
+        if (uidsToDelete.length > 0) {
+            await deleteLorebookEntries_ACU(primaryLorebookName, uidsToDelete);
+            logDebug_ACU(`Deleted ${uidsToDelete.length} old summary lorebook entries.`);
         }
 
         // --- 2. Re-create entries from the table ---
@@ -259,21 +250,18 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
     }
   }
 
-  export async function updateImportantPersonsRelatedEntries_ACU(importantPersonsTable: any, isImport = false, targetLorebookOverride: string | null = null) { // [外部导入] 添加 isImport 标志
+  export async function updateImportantPersonsRelatedEntries_ACU(importantPersonsTable: any) {
     if (!isWorldbookApiAvailable_ACU()) return;
-    const primaryLorebookName = targetLorebookOverride || await getInjectionTargetLorebook_ACU();
+    const primaryLorebookName = await getInjectionTargetLorebook_ACU();
     if (!primaryLorebookName) {
         logWarn_ACU('Cannot update important persons entries: No injection target lorebook set.');
         return;
     }
 
-    const IMPORT_PREFIX = getImportBatchPrefix_ACU();
     // [修改] 加入隔离标识前缀
     const isoPrefix = getIsolationPrefix_ACU();
-    const basePersonEntryPrefix = isImport ? `${IMPORT_PREFIX}重要人物条目` : '重要人物条目';
-    const PERSON_ENTRY_PREFIX = isoPrefix + basePersonEntryPrefix;
-    const basePersonIndexComment = isImport ? `${IMPORT_PREFIX}TavernDB-ACU-ImportantPersonsIndex` : 'TavernDB-ACU-ImportantPersonsIndex';
-    const PERSON_INDEX_COMMENT = isoPrefix + basePersonIndexComment;
+    const PERSON_ENTRY_PREFIX = isoPrefix + '重要人物条目';
+    const PERSON_INDEX_COMMENT = isoPrefix + 'TavernDB-ACU-ImportantPersonsIndex';
     const personsCfg = ensureExportConfigDefaults_ACU(importantPersonsTable?.exportConfig, importantPersonsTable?.name || '重要人物表');
     const personsEntryPlacement = normalizePlacementConfig_ACU(
         personsCfg.fixedEntryPlacement,
@@ -289,17 +277,14 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
         const usedOrders = buildUsedOrderSet_ACU(allEntries);
         
         // --- 1. 全量删除 ---
-        // 用户要求：外部导入每次导入前不清理（允许多批并存，避免后一批覆盖前一批）
-        if (!isImport) {
-            // 找出所有由插件管理的旧条目 (人物条目 + 索引条目)
-            const uidsToDelete = allEntries
-                .filter(e => e.comment && (e.comment.startsWith(PERSON_ENTRY_PREFIX) || e.comment === PERSON_INDEX_COMMENT || e.comment.includes('PersonsHeader')))
-                .map(e => e.uid);
+        // 找出所有由插件管理的旧条目 (人物条目 + 索引条目)
+        const uidsToDelete = allEntries
+            .filter(e => e.comment && (e.comment.startsWith(PERSON_ENTRY_PREFIX) || e.comment === PERSON_INDEX_COMMENT || e.comment.includes('PersonsHeader')))
+            .map(e => e.uid);
 
-            if (uidsToDelete.length > 0) {
-                await deleteLorebookEntries_ACU(primaryLorebookName, uidsToDelete);
-                logDebug_ACU(`Deleted ${uidsToDelete.length} old person-related lorebook entries.`);
-            }
+        if (uidsToDelete.length > 0) {
+            await deleteLorebookEntries_ACU(primaryLorebookName, uidsToDelete);
+            logDebug_ACU(`Deleted ${uidsToDelete.length} old person-related lorebook entries.`);
         }
 
         // --- 2. 全量重建 ---
@@ -369,10 +354,9 @@ function projectWorldbookTable_ACU(table: any): { headers: string[]; rows: any[]
         // 2.1.5 创建重要人物表表头条目
         const personsHeaderContent = `# ${importantPersonsTable.name}\n\n| ${headers.join(' | ')} |\n|${headers.map(() => '---').join('|')}|`;
         const personsHeaderEntryData = applyPlacementToEntry_ACU({
-            // [修复] 外部导入时 PersonsHeader 也必须带外部导入前缀，避免被清理逻辑误删
-            comment: isoPrefix + (isImport ? `${IMPORT_PREFIX}TavernDB-ACU-PersonsHeader` : 'TavernDB-ACU-PersonsHeader'),
+            comment: isoPrefix + 'TavernDB-ACU-PersonsHeader',
             content: personsHeaderContent,
-            keys: [isoPrefix + (isImport ? `${IMPORT_PREFIX}TavernDB-ACU-PersonsHeader-Key` : 'TavernDB-ACU-PersonsHeader-Key')],
+            keys: [isoPrefix + 'TavernDB-ACU-PersonsHeader-Key'],
             enabled: true,
             type: 'constant',
             order: null,

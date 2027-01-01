@@ -28,7 +28,7 @@ export function createWorldbookAiApi(_ctx: ApiGroupContext): Record<string, Func
         // 即时同步世界书注入条目
         syncWorldbookEntries: async function({ createIfNeeded = true } = {}) {
             try {
-                await updateReadableLorebookEntry_ACU(!!createIfNeeded, false);
+                await updateReadableLorebookEntry_ACU(!!createIfNeeded);
                 return true;
             } catch (e) {
                 logError_ACU('syncWorldbookEntries failed:', e);
@@ -86,7 +86,7 @@ export function createWorldbookAiApi(_ctx: ApiGroupContext): Record<string, Func
                 setZeroTkOccupyMode_ACU(!isEnabled);
                 if (currentJsonTableData_ACU) {
                     const { outlineTable } = formatJsonToReadable_ACU(currentJsonTableData_ACU);
-                    await updateOutlineTableEntry_ACU(outlineTable, false);
+                    await updateOutlineTableEntry_ACU(outlineTable);
                 }
                 return true;
             } catch (e) {
@@ -101,7 +101,7 @@ export function createWorldbookAiApi(_ctx: ApiGroupContext): Record<string, Func
                 setZeroTkOccupyMode_ACU(!!modeEnabled);
                 if (currentJsonTableData_ACU) {
                     const { outlineTable } = formatJsonToReadable_ACU(currentJsonTableData_ACU);
-                    await updateOutlineTableEntry_ACU(outlineTable, false);
+                    await updateOutlineTableEntry_ACU(outlineTable);
                 }
                 return true;
             } catch (e) {

@@ -124,7 +124,6 @@ export type UpdateNumberSettingKey_ACU =
   | 'maxConcurrentGroups'
   | 'skipUpdateFloors'
   | 'retainRecentLayers'
-  | 'importSplitSize'
   | 'tableMaxRetries';
 
 const UPDATE_NUMBER_DEFAULTS_ACU: Record<UpdateNumberSettingKey_ACU, number> = {
@@ -135,15 +134,12 @@ const UPDATE_NUMBER_DEFAULTS_ACU: Record<UpdateNumberSettingKey_ACU, number> = {
   maxConcurrentGroups: 1,
   skipUpdateFloors: 0,
   retainRecentLayers: 100,
-  importSplitSize: 10000,
   tableMaxRetries: 3,
 };
 
 function normalizeUpdateNumber_ACU(key: UpdateNumberSettingKey_ACU, value: unknown): number | null {
   const fallback = UPDATE_NUMBER_DEFAULTS_ACU[key];
-  const min = key === 'importSplitSize'
-    ? 100
-    : (key === 'autoUpdateThreshold' || key === 'autoUpdateTokenThreshold' || key === 'skipUpdateFloors' || key === 'retainRecentLayers' ? 0 : 1);
+  const min = key === 'autoUpdateThreshold' || key === 'autoUpdateTokenThreshold' || key === 'skipUpdateFloors' || key === 'retainRecentLayers' ? 0 : 1;
   const normalized = min > 0
     ? normalizePositiveInteger_ACU(value, fallback)
     : normalizeNonNegativeInteger_ACU(value, fallback);

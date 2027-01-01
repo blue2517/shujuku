@@ -9,7 +9,7 @@ import { getCharLorebooks_ACU, getLorebookEntries_ACU, setLorebookEntries_ACU, i
 import { settings_ACU, currentJsonTableData_ACU } from '../../service/runtime/state-manager';
 import { $popupInstance_ACU } from '../state/ui-refs';
 import { saveSettingsAndNotify_ACU } from '../components/settings-ui-helpers';
-import { applyWorldbookEntryFilter_ACU, applyWorldbookListFilter_ACU, applyWorldbookSelectFilter_ACU, isEntryBlocked_ACU, populateImportWorldbookTargetSelector_ACU, populateWorldbookEntryList_ACU, populateWorldbookList_ACU, renderLazyWorldbookEntryItems_ACU, toggleLazyWorldbookEntryGroup_ACU, updateLazyWorldbookEntryCheckedState_ACU, updateWorldbookSourceView_ACU } from '../components/worldbook-selector';
+import { applyWorldbookEntryFilter_ACU, applyWorldbookListFilter_ACU, applyWorldbookSelectFilter_ACU, isEntryBlocked_ACU, populateWorldbookEntryList_ACU, populateWorldbookList_ACU, renderLazyWorldbookEntryItems_ACU, toggleLazyWorldbookEntryGroup_ACU, updateLazyWorldbookEntryCheckedState_ACU, updateWorldbookSourceView_ACU } from '../components/worldbook-selector';
 import { getLorebookEntriesByNames_ACU, getWorldBooks_ACU, updateReadableLorebookEntry_ACU } from '../../service/worldbook/pipeline';
 import { getInjectionTargetLorebook_ACU, getIsolationPrefix_ACU, updateOutlineTableEntry_ACU } from '../../service/worldbook/injection-engine';
 import { refreshMergedDataAndNotifyWithUI_ACU } from '../components/pipeline-ui-helpers';
@@ -359,33 +359,6 @@ export async function bindWorldbookEvents_ACU(): Promise<void> {
       );
 
       toggleVectorMemoryConfigBlock_ACU();
-      // [新增] 外部导入世界书选择器的事件绑定
-      const $refreshImportWorldbooksButton = $popupInstance_ACU.find(`#${SCRIPT_ID_PREFIX_ACU}-refresh-import-worldbooks`);
-      if ($refreshImportWorldbooksButton.length) {
-          $refreshImportWorldbooksButton.on('click', populateImportWorldbookTargetSelector_ACU);
-      }
-      const $importWorldbookTargetSelect = $popupInstance_ACU.find(`#${SCRIPT_ID_PREFIX_ACU}-import-worldbook-injection-target`);
-      const $importWorldbookTargetFilter = $popupInstance_ACU.find(`#${SCRIPT_ID_PREFIX_ACU}-import-worldbook-injection-target-filter`);
-      const $importPromptExcludeImportedEntriesToggle = $popupInstance_ACU.find(`#${SCRIPT_ID_PREFIX_ACU}-import-prompt-exclude-imported-worldbook-entries`);
-      if ($importWorldbookTargetFilter.length) {
-          $importWorldbookTargetFilter.on('input', function() {
-              applyWorldbookSelectFilter_ACU($importWorldbookTargetSelect, jQuery_API_ACU(this).val());
-          });
-      }
-      if ($importWorldbookTargetSelect.length) {
-          $importWorldbookTargetSelect.on('change', function() {
-              settings_ACU.importWorldbookTarget = jQuery_API_ACU(this).val();
-              saveSettingsAndNotify_ACU();
-              logDebug_ACU(`Import worldbook target changed to: ${settings_ACU.importWorldbookTarget}`);
-          });
-      }
-      if ($importPromptExcludeImportedEntriesToggle.length) {
-          $importPromptExcludeImportedEntriesToggle.off('change.acu_import_prompt_filter').on('change.acu_import_prompt_filter', function() {
-              settings_ACU.importPromptExcludeImportedWorldbookEntries = jQuery_API_ACU(this).is(':checked');
-              saveSettingsAndNotify_ACU();
-              logDebug_ACU(`[外部导入] importPromptExcludeImportedWorldbookEntries=${settings_ACU.importPromptExcludeImportedWorldbookEntries}`);
-          });
-      }
       const resolveWorldbookBookNames_ACU = async () => {
           const worldbookConfig = getCurrentWorldbookConfig_ACU();
           if ((worldbookConfig.source || 'character') === 'manual') {
@@ -497,7 +470,7 @@ export async function bindWorldbookEvents_ACU(): Promise<void> {
               try {
                   if (currentJsonTableData_ACU) {
                       const { outlineTable } = formatJsonToReadable_ACU(currentJsonTableData_ACU);
-                      await updateOutlineTableEntry_ACU(outlineTable, false);
+                      await updateOutlineTableEntry_ACU(outlineTable);
                   }
                   const primaryLorebookName = await getInjectionTargetLorebook_ACU();
                   if (primaryLorebookName && isWorldbookApiAvailable_ACU()) {

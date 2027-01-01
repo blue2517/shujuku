@@ -1214,7 +1214,7 @@ describe('executeCardUpdateCore_ACU', () => {
 
     const result = await executeCardUpdateCore_ACU(
       [{ is_user: false, mes: 'AI回复' }],
-      0, false, 'auto_standard', false,
+      0, 'auto_standard', false,
       ['sheet_0'], null, abortController,
       (event) => progressEvents.push(event)
     );
@@ -1259,7 +1259,7 @@ describe('executeCardUpdateCore_ACU', () => {
 
     const result = await executeCardUpdateCore_ACU(
       [{ is_user: false, mes: 'AI回复' }],
-      0, false, 'auto_standard', false,
+      0, 'auto_standard', false,
       ['sheet_1'], null, new AbortController()
     );
 
@@ -1304,7 +1304,7 @@ describe('executeCardUpdateCore_ACU', () => {
 
     const result = await executeCardUpdateCore_ACU(
       [{ is_user: false, mes: 'AI回复' }],
-      0, false, 'auto_standard', false,
+      0, 'auto_standard', false,
       ['sheet_chronicle', 'sheet_da_zong_jie'], null, new AbortController(),
     );
 
@@ -1344,7 +1344,7 @@ describe('executeCardUpdateCore_ACU', () => {
 
     const result = await executeCardUpdateCore_ACU(
       [{ is_user: false, mes: 'AI回复' }],
-      0, false, 'auto_standard', false,
+      0, 'auto_standard', false,
       ['sheet_1'], null, new AbortController(),
       {
         batchBaseSnapshot: {
@@ -1365,7 +1365,7 @@ describe('executeCardUpdateCore_ACU', () => {
     mockPrepareAIInput.mockResolvedValue(null);
 
     const result = await executeCardUpdateCore_ACU(
-      [], 0, false, 'auto_standard', false,
+      [], 0, 'auto_standard', false,
       null, null, new AbortController()
     );
 
@@ -1379,7 +1379,7 @@ describe('executeCardUpdateCore_ACU', () => {
     mockSettings.tableMaxRetries = 1; // 只重试1次，加快测试
 
     const result = await executeCardUpdateCore_ACU(
-      [], 0, false, 'auto_standard', false,
+      [], 0, 'auto_standard', false,
       null, null, new AbortController()
     );
 
@@ -1394,7 +1394,7 @@ describe('executeCardUpdateCore_ACU', () => {
     mockCallCustomOpenAI.mockResolvedValue('短');
 
     const result = await executeCardUpdateCore_ACU(
-      [], 0, false, 'auto_standard', false,
+      [], 0, 'auto_standard', false,
       null, null, new AbortController()
     );
 
@@ -1407,7 +1407,7 @@ describe('executeCardUpdateCore_ACU', () => {
     mockPrepareAIInput.mockResolvedValue({ tableDataText: '模拟数据' });
 
     const result = await executeCardUpdateCore_ACU(
-      [], 0, false, 'auto_standard', false,
+      [], 0, 'auto_standard', false,
       null, null, new AbortController()
     );
 
@@ -1420,7 +1420,7 @@ describe('executeCardUpdateCore_ACU', () => {
     mockCallCustomOpenAI.mockRejectedValue(new DOMException('Aborted', 'AbortError'));
 
     const result = await executeCardUpdateCore_ACU(
-      [], 0, false, 'auto_standard', false,
+      [], 0, 'auto_standard', false,
       null, null, new AbortController()
     );
 
@@ -1436,7 +1436,7 @@ describe('executeCardUpdateCore_ACU', () => {
     mockPersistTablesToChatMessage.mockResolvedValue({ saved: false, error: 'save failed' });
 
     const result = await executeCardUpdateCore_ACU(
-      [], 0, false, 'auto_standard', false,
+      [], 0, 'auto_standard', false,
       ['sheet_0'], null, new AbortController()
     );
 
@@ -1452,7 +1452,7 @@ describe('executeCardUpdateCore_ACU', () => {
     mockSaveIndependentTable.mockResolvedValue({ saved: true });
 
     const result = await executeCardUpdateCore_ACU(
-      [], 0, false, 'auto_standard', false,
+      [], 0, 'auto_standard', false,
       ['sheet_0'], null, new AbortController()
     );
 
@@ -1479,7 +1479,7 @@ describe('executeCardUpdateCore_ACU', () => {
     mockSaveIndependentTable.mockResolvedValue({ saved: true });
 
     const result = await executeCardUpdateCore_ACU(
-      [], 0, false, 'auto_standard', false,
+      [], 0, 'auto_standard', false,
       ['sheet_0', 'sheet_1'], null, new AbortController()
     );
 
@@ -1493,24 +1493,6 @@ describe('executeCardUpdateCore_ACU', () => {
     }));
   });
 
-  it('import 模式不保存到聊天记录', async () => {
-    mockPrepareAIInput.mockResolvedValue({ tableDataText: '模拟数据' });
-    mockCallCustomOpenAI.mockResolvedValue('<tableEdit>有效内容</tableEdit>');
-    mockParseAndApplyTableEdits.mockReturnValue({ success: true, modifiedKeys: ['sheet_0'] });
-
-    const progressEvents: CardUpdateProgressEvent[] = [];
-
-    const result = await executeCardUpdateCore_ACU(
-      [], 0, true, 'auto_standard', false,
-      null, null, new AbortController(),
-      (event) => progressEvents.push(event)
-    );
-
-    expect(result.success).toBe(true);
-    expect(mockSaveIndependentTable).not.toHaveBeenCalled();
-    expect(progressEvents.map(e => e.phase)).toContain('chunk_done');
-  });
-
   it('无 onProgress 回调时不报错', async () => {
     mockPrepareAIInput.mockResolvedValue({ tableDataText: '模拟数据' });
     mockCallCustomOpenAI.mockResolvedValue('<tableEdit>有效内容</tableEdit>');
@@ -1519,7 +1501,7 @@ describe('executeCardUpdateCore_ACU', () => {
     mockSaveIndependentTable.mockResolvedValue({ saved: true });
 
     const result = await executeCardUpdateCore_ACU(
-      [], 0, false, 'auto_standard', false,
+      [], 0, 'auto_standard', false,
       ['sheet_0'], null, new AbortController()
       // 不传 onProgress
     );
@@ -1534,7 +1516,7 @@ describe('executeCardUpdateCore_ACU', () => {
     mockParseAndApplyTableEdits.mockReturnValue({ success: false, modifiedKeys: [] });
 
     const result = await executeCardUpdateCore_ACU(
-      [], 0, false, 'auto_standard', false,
+      [], 0, 'auto_standard', false,
       null, null, new AbortController()
     );
 
@@ -1561,7 +1543,7 @@ describe('executeCardUpdateCore_ACU', () => {
     });
 
     const result = await executeCardUpdateCore_ACU(
-      [], 0, false, 'auto_standard', false,
+      [], 0, 'auto_standard', false,
       ['sheet_0'], null, new AbortController()
     );
 
@@ -1585,7 +1567,7 @@ describe('executeCardUpdateCore_ACU', () => {
 
     const result = await executeCardUpdateCore_ACU(
       [{ is_user: false, mes: 'AI回复' }],
-      0, false, 'auto_standard', false,
+      0, 'auto_standard', false,
       ['sheet_0'], null, new AbortController()
     );
 
@@ -1604,7 +1586,7 @@ describe('executeCardUpdateCore_ACU', () => {
 
     const result = await executeCardUpdateCore_ACU(
       [{ is_user: false, mes: 'AI回复' }],
-      0, false, 'auto_standard', false,
+      0, 'auto_standard', false,
       ['sheet_0'], null, new AbortController()
     );
 
@@ -3229,7 +3211,7 @@ describe('executeCardUpdateCore_ACU — SQL 错误反馈重试', () => {
     // 启动但不 await，让 fake timer 推进
     const resultPromise = executeCardUpdateCore_ACU(
       [{ is_user: false, mes: 'AI回复' }],
-      0, false, 'auto_standard', false,
+      0, 'auto_standard', false,
       ['sheet_0'], null, new AbortController()
     );
 
@@ -3262,7 +3244,7 @@ describe('executeCardUpdateCore_ACU — SQL 错误反馈重试', () => {
 
     const resultPromise = executeCardUpdateCore_ACU(
       [{ is_user: false, mes: 'AI回复' }],
-      0, false, 'auto_standard', false,
+      0, 'auto_standard', false,
       ['sheet_0'], null, new AbortController()
     );
 
@@ -3303,7 +3285,7 @@ describe('executeCardUpdateCore_ACU — SQL 错误反馈重试', () => {
 
     const resultPromise = executeCardUpdateCore_ACU(
       [{ is_user: false, mes: 'AI回复' }],
-      0, false, 'auto_standard', false,
+      0, 'auto_standard', false,
       ['sheet_0'], null, new AbortController()
     );
 
@@ -3347,7 +3329,7 @@ describe('executeCardUpdateCore_ACU — SQL 错误反馈重试', () => {
     try {
       const result = await executeCardUpdateCore_ACU(
         [{ is_user: false, mes: 'AI回复' }],
-        0, false, 'auto_standard', false,
+        0, 'auto_standard', false,
         ['sheet_0'], null, new AbortController(),
       );
 
@@ -3437,7 +3419,7 @@ describe('executeCardUpdateCore_ACU — V2 replay-root 准入', () => {
 
     const result = await executeCardUpdateCore_ACU(
       [{ is_user: false, mes: 'AI回复' }],
-      24, false, 'auto_standard', false,
+      24, 'auto_standard', false,
       ['sheet_0'], null, new AbortController()
     );
 
@@ -3452,7 +3434,7 @@ describe('executeCardUpdateCore_ACU — V2 replay-root 准入', () => {
 
     const result = await executeCardUpdateCore_ACU(
       [{ is_user: false, mes: 'AI回复' }],
-      23, false, 'auto_standard', false,
+      23, 'auto_standard', false,
       ['sheet_0'], null, new AbortController()
     );
 
@@ -3483,7 +3465,7 @@ describe('executeCardUpdateCore_ACU — V2 replay-root 准入', () => {
 
     const result = await executeCardUpdateCore_ACU(
       [{ is_user: false, mes: 'AI回复' }],
-      23, false, 'auto_standard', false,
+      23, 'auto_standard', false,
       ['sheet_0'], null, new AbortController()
     );
 
@@ -3499,7 +3481,7 @@ describe('executeCardUpdateCore_ACU — V2 replay-root 准入', () => {
 
     const result = await executeCardUpdateCore_ACU(
       [{ is_user: false, mes: 'AI回复' }],
-      0, false, 'auto_standard', false,
+      0, 'auto_standard', false,
       ['sheet_0'], null, new AbortController()
     );
 
@@ -3716,7 +3698,6 @@ describe('collectGroupFillResponse_ACU', () => {
       job.targetSheetKeys,
       expect.objectContaining({
         tableData: job.baseSnapshot,
-        excludeImportTaggedWorldbookEntries: false,
         agentGreenlights: pendingGreenlights,
       })
     );

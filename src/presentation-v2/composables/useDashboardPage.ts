@@ -23,7 +23,11 @@ import { getCurrentStorageMode } from "../../service/table/storage-mode";
 import { resolveTableHistoryStateFromChat_ACU } from "../../service/table/table-history";
 import { switchStorageMode } from "../../service/table/table-storage-strategy";
 import { getCurrentTableDisplayData_ACU } from "../../service/settings/settings-readers";
-import { setStorageMode_ACU, setAutoUpdateEnabled_ACU } from "../../service/settings/settings-write-service";
+import {
+  setStorageMode_ACU,
+  setAutoUpdateEnabled_ACU,
+  setUpdateNumberFields_ACU,
+} from "../../service/settings/settings-write-service";
 import { getSortedSheetKeys_ACU } from "../../service/template/chat-scope";
 import { getActiveTemplatePresetMeta_ACU } from "../../service/template/template-preset-service";
 import {
@@ -60,7 +64,6 @@ import {
 import { dashboardCopy } from "../copy/dashboard-copy";
 import { useToastStore } from "../stores/toast-store";
 import { useApiPresetStore } from "../stores/api-preset-store";
-import { useDevOptions } from "./useDevOptions";
 
 type MessageKind = "info" | "success" | "warning" | "error";
 type HealthKind = "ok" | "info" | "warning" | "error";
@@ -130,13 +133,14 @@ export interface DashboardPageState {
   storageOptions: DashboardStorageOption[];
   tableRows: ComputedRef<DashboardTableStatusRow[]>;
   hasTables: ComputedRef<boolean>;
-  basicToggles: ComputedRef<DashboardToggleItem[]>;
-  advancedToggles: ComputedRef<DashboardToggleItem[]>;
+  toggles: ComputedRef<DashboardToggleItem[]>;
+  maxConcurrentGroups: ComputedRef<number>;
   healthItems: ComputedRef<DashboardHealthItem[]>;
   contentReplaceGateEnabled: ComputedRef<boolean>;
   refresh: () => Promise<void>;
   setFlightMode: (enabled: boolean, options?: { confirmTemplateScopeChange?: boolean }) => Promise<FlightModeTransitionResult_ACU>;
   setToggle: (key: string, value: boolean) => void;
+  setMaxConcurrentGroups: (rawValue: number | string) => void;
   setStorageMode: (mode: string) => Promise<void>;
 }
 
@@ -532,7 +536,6 @@ function formatTableNameSamples(names: string[]): string {
 function buildSqlTemplateHealthItem(
   mode: StorageMode,
   hasActiveChat: boolean,
-  showDeveloperDiagnostics: boolean,
 ): DashboardHealthItem {
   const action = { label: dashboardCopy.sqlHealth.action, pageId: "form-fill" };
   const sqlEnabled = mode === "sqlite";
@@ -563,19 +566,6 @@ function buildSqlTemplateHealthItem(
   }
 
   if (!sqlEnabled) {
-    if (check.ddlCount > 0 && showDeveloperDiagnostics) {
-      return makeHealthItem({
-        key: "sql-template",
-        title: dashboardCopy.sqlHealth.title,
-        badge: dashboardCopy.sqlHealth.looksSqlBadge,
-        kind: "info",
-        summary: dashboardCopy.sqlHealth.looksSqlSummary(
-          check.ddlCount,
-          check.total,
-        ),
-        action,
-      });
-    }
     return makeHealthItem({
       key: "sql-template",
       title: dashboardCopy.sqlHealth.title,
@@ -740,7 +730,7 @@ function interpretLogEntry(entry: LogEntry): string {
     : dashboardCopy.logs.genericWarning;
 }
 
-function buildLogHealthItem(showDeveloperDiagnostics: boolean): DashboardHealthItem {
+function buildLogHealthItem(): DashboardHealthItem {
   const logs = getAllLogs();
   const errorEntries = logs.filter((entry) => entry.level === "error");
   const warnCount = logs.filter((entry) => entry.level === "warn").length;
@@ -750,10 +740,7 @@ function buildLogHealthItem(showDeveloperDiagnostics: boolean): DashboardHealthI
       title: dashboardCopy.logs.title,
       badge: dashboardCopy.logs.noErrorBadge,
       kind: "ok",
-      summary: dashboardCopy.logs.noErrorSummary(
-        showDeveloperDiagnostics ? warnCount : 0,
-        showDeveloperDiagnostics,
-      ),
+      summary: dashboardCopy.logs.noErrorSummary(warnCount),
     });
   }
   const latest = errorEntries[errorEntries.length - 1];
@@ -774,11 +761,6 @@ function buildLogHealthItem(showDeveloperDiagnostics: boolean): DashboardHealthI
 
 export function useDashboardPage(): DashboardPageState {
   const toast = useToastStore();
-  const {
-    developerOptionsEnabled,
-    setDeveloperOptionsEnabled,
-    refresh: refreshDevOptions,
-  } = useDevOptions();
   const initial = safeReadSnapshot();
   const chatFileIdentifier = ref(initial.chatFileIdentifier);
   const coreApisReady = ref(initial.coreApisReady);
@@ -910,12 +892,11 @@ export function useDashboardPage(): DashboardPageState {
     });
   });
 
-  /** 基础设置 — 同一聊天里时不时开关的功能。 */
-  const basicToggles = computed<DashboardToggleItem[]>(() => {
+  const toggles = computed<DashboardToggleItem[]>(() => {
     void dataRefreshTick.value;
     const flightMode = getCurrentFlightModeState_ACU();
     const hasActiveChat = hasActiveChatContext(chatFileIdentifier.value);
-    return [
+    const items: DashboardToggleItem[] = [
       {
         key: "flightMode",
         label: dashboardCopy.toggles.flightMode.label,
@@ -947,24 +928,11 @@ export function useDashboardPage(): DashboardPageState {
         description: dashboardCopy.toggles.streaming.description,
         value: settings_ACU.streamingEnabled === true,
       },
-    ];
-  });
-
-  /** 高级设置 — 配置后基本不动；动了出问题是正常的。 */
-  const advancedToggles = computed<DashboardToggleItem[]>(() => {
-    void dataRefreshTick.value;
-    const items: DashboardToggleItem[] = [
       {
         key: "plotEnabled",
         label: dashboardCopy.toggles.plot.label,
         description: dashboardCopy.toggles.plot.description,
         value: settings_ACU.plotSettings?.enabled === true,
-      },
-      {
-        key: "externalImportPageEnabled",
-        label: dashboardCopy.toggles.externalImport.label,
-        description: dashboardCopy.toggles.externalImport.description,
-        value: settings_ACU.externalImportPageEnabled !== false,
       },
     ];
     if (isContentReplaceUnlockedBySettings()) {
@@ -983,20 +951,24 @@ export function useDashboardPage(): DashboardPageState {
         value: settings_ACU.summaryVectorIndexModeDefault === true,
       },
       {
-        key: "developerOptionsEnabled",
-        label: dashboardCopy.developerToggle.label,
-        description: dashboardCopy.developerToggle.description,
-        value: developerOptionsEnabled.value,
+        key: "strictJsonTableFillEnabled",
+        label: dashboardCopy.toggles.strictJsonTableFill.label,
+        description: dashboardCopy.toggles.strictJsonTableFill.description,
+        value: settings_ACU.strictJsonTableFillEnabled === true,
       },
     );
     return items;
+  });
+
+  const maxConcurrentGroups = computed(() => {
+    void dataRefreshTick.value;
+    return normalizePositiveInteger_ACU(settings_ACU.maxConcurrentGroups, 1);
   });
 
   const healthItems = computed<DashboardHealthItem[]>(() => {
     void dataRefreshTick.value;
     void logRefreshTick.value;
     const hasActiveChat = hasActiveChatContext(chatFileIdentifier.value);
-    const showDeveloperDiagnostics = developerOptionsEnabled.value === true;
     return [
       buildApiHealthItem(coreApisReady.value),
       buildTableHealthItem(
@@ -1005,13 +977,9 @@ export function useDashboardPage(): DashboardPageState {
         aiMessageCount.value,
         hasActiveChat,
       ),
-      buildSqlTemplateHealthItem(
-        storageMode.value,
-        hasActiveChat,
-        showDeveloperDiagnostics,
-      ),
+      buildSqlTemplateHealthItem(storageMode.value, hasActiveChat),
       buildVectorHealthItem(),
-      buildLogHealthItem(showDeveloperDiagnostics),
+      buildLogHealthItem(),
     ];
   });
 
@@ -1043,7 +1011,6 @@ export function useDashboardPage(): DashboardPageState {
   });
 
   async function refresh(): Promise<void> {
-    refreshDevOptions();
     ensurePromptTemplateEnabled();
     syncContentReplaceAvailability();
     const next = safeReadSnapshot();
@@ -1092,10 +1059,8 @@ export function useDashboardPage(): DashboardPageState {
       setZeroTkOccupyMode_ACU(!!value);
     } else if (key === "summaryVectorIndexModeEnabled") {
       setSummaryVectorIndexMode_ACU(!!value);
-    } else if (key === "developerOptionsEnabled") {
-      setDeveloperOptionsEnabled(!!value);
-    } else if (key === "externalImportPageEnabled") {
-      settings_ACU[key] = !!value;
+    } else if (key === "strictJsonTableFillEnabled") {
+      settings_ACU.strictJsonTableFillEnabled = !!value;
       saveSettings_ACU();
     } else if (key === "contentReplaceEnabled") {
       setContentReplaceEnabledBySettings(!!value);
@@ -1115,6 +1080,11 @@ export function useDashboardPage(): DashboardPageState {
       }
     }
     dataRefreshTick.value++;
+  }
+
+  function setMaxConcurrentGroups(rawValue: number | string): void {
+    const normalized = normalizePositiveInteger_ACU(rawValue, 1);
+    setUpdateNumberFields_ACU({ maxConcurrentGroups: normalized });
     dataRefreshTick.value++;
   }
 
@@ -1162,13 +1132,14 @@ export function useDashboardPage(): DashboardPageState {
     storageOptions,
     tableRows,
     hasTables,
-    basicToggles,
-    advancedToggles,
+    toggles,
+    maxConcurrentGroups,
     healthItems,
     contentReplaceGateEnabled,
     refresh,
     setFlightMode,
     setToggle,
+    setMaxConcurrentGroups,
     setStorageMode,
   };
 }

@@ -9,11 +9,9 @@
  */
 import { defineStore } from 'pinia';
 import {
-  ACU_V2_BASIC_PAGE_ID,
   ACU_V2_DEFAULT_PAGE_ID,
   ACU_V2_PAGE_REGISTRY,
   FEATURE_GATE_CONTENT_REPLACE,
-  FEATURE_GATE_IMPORT,
   FEATURE_GATE_PLOT,
   FEATURE_GATE_VECTOR_INDEX,
 } from '../router/page-registry';
@@ -21,7 +19,6 @@ import type { AcuV2Page, AcuV2PageGroup } from '../router/page-types';
 import { ACU_V2_PAGE_GROUPS } from '../router/page-types';
 import { readSection, writeSection } from './persistence';
 import { settings_ACU } from '../../service/runtime/state-manager';
-import { useUiModeStore } from './ui-mode-store';
 import { setContentReplaceEnabledBySettings, syncContentReplaceAvailability } from './content-replace-gate';
 
 const SECTION_KEY = 'router';
@@ -55,7 +52,6 @@ function readInitialFeatureGates(): Record<string, boolean> {
   return {
     [FEATURE_GATE_CONTENT_REPLACE]: syncContentReplaceAvailability(),
     [FEATURE_GATE_PLOT]: settings_ACU?.plotSettings?.enabled === true,
-    [FEATURE_GATE_IMPORT]: settings_ACU?.externalImportPageEnabled !== false,
     [FEATURE_GATE_VECTOR_INDEX]: settings_ACU?.summaryVectorIndexModeDefault === true,
   };
 }
@@ -80,9 +76,6 @@ function readInitialActiveId(featureGates: Record<string, boolean>, isSqliteMode
 }
 
 function isPageVisible(page: AcuV2Page, state: RouterState): boolean {
-  const uiMode = useUiModeStore();
-  if (uiMode.isBasicMode) return page.id === ACU_V2_BASIC_PAGE_ID;
-  if (page.id === ACU_V2_BASIC_PAGE_ID) return false;
   if (page.requiresSqlite && !state.isSqliteMode) return false;
   if (page.featureGate && !state.featureGates[page.featureGate]) return false;
   if (page.visibleWhen && !page.visibleWhen()) return false;
@@ -90,7 +83,7 @@ function isPageVisible(page: AcuV2Page, state: RouterState): boolean {
 }
 
 function defaultVisiblePageId(): string {
-  return useUiModeStore().isBasicMode ? ACU_V2_BASIC_PAGE_ID : ACU_V2_DEFAULT_PAGE_ID;
+  return ACU_V2_DEFAULT_PAGE_ID;
 }
 
 export const useRouterStore = defineStore('acu-v2-router', {
@@ -115,7 +108,6 @@ export const useRouterStore = defineStore('acu-v2-router', {
         config: [],
         feature: [],
         tool: [],
-        developer: [],
       };
       for (const page of this.visiblePages) {
         out[page.group].push(page);

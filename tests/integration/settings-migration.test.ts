@@ -51,7 +51,7 @@ vi.mock('../../src/data/storage/tavern-storage', () => ({
   _set_pendingSettingsReloadFromIdb_ACU: vi.fn(),
 }));
 
-vi.mock('../../src/shared/idb-import-temp', () => ({
+vi.mock('../../src/shared/idb-utils', () => ({
   isIndexedDbAvailable_ACU: vi.fn(() => false),
 }));
 

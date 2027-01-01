@@ -7,7 +7,11 @@ import { manualExtraHint_ACU } from '../../runtime/state-manager';
 import { currentJsonTableData_ACU, settings_ACU } from '../../runtime/state-manager';
 import type { TemplateScope_ACU } from '../../template/chat-scope';
 import type { SqlTableApplyScope_ACU } from '../../../shared/table-storage-provider';
-import { getUserName_ACU } from '../../../data/gateways/host-state-gateway';
+import {
+    DEFAULT_TABLE_CONTEXT_ASSISTANT_TAG_ACU,
+    DEFAULT_TABLE_CONTEXT_USER_TAG_ACU,
+    normalizeTableContextBlockTag_ACU,
+} from '../../../shared/constants';
 import { attachSeedRowsToCurrentDataFromGuide_ACU, ensureChatSheetGuideSeeded_ACU, getEffectiveSeedRowsForSheet_ACU, getSortedSheetKeys_ACU, filterSheetKeysByTemplateScope_ACU, projectSheetForTemplateScope_ACU, resolveTemplateScope_ACU } from '../../template/chat-scope';
 import { getCombinedWorldbookContent_ACU } from '../../worldbook/pipeline';
 import { splitKeywordsByComma_ACU } from '../../worldbook/injection-engine-entries';
@@ -296,7 +300,7 @@ export function resolvePromptRowWindow_ACU(
     messages: any[],
     updateMode = 'standard',
     targetSheetKeys: string[] | null = null,
-    options: { tableData?: any; excludeImportTaggedWorldbookEntries?: boolean; agentGreenlights?: any[]; isolationKey?: string; templateScope?: TemplateScope_ACU; sqlApplyScope?: SqlTableApplyScope_ACU; signal?: AbortSignal; worldbookReadContext?: LorebookReadContext_ACU } = {},
+    options: { tableData?: any; agentGreenlights?: any[]; isolationKey?: string; templateScope?: TemplateScope_ACU; sqlApplyScope?: SqlTableApplyScope_ACU; signal?: AbortSignal; worldbookReadContext?: LorebookReadContext_ACU } = {},
   ) {
     const sqlMode = isSqliteMode();
     const sourceTableData = await resolvePromptSourceTableData_ACU(options, sqlMode);
@@ -478,7 +482,18 @@ export function resolvePromptRowWindow_ACU(
         logDebug_ACU(`[SeedRows] $0 使用 seedRows 作为基础数据：${_seedRowsTablesUsed_ACU.join('、')}`);
     }
     
-    let messagesText = '当前最新对话内容:\n';
+    const excludeUserMessages = settings_ACU.tableContextExcludeUserMessages === true;
+    const userBlockTag = normalizeTableContextBlockTag_ACU(
+        settings_ACU.tableContextUserTag,
+        DEFAULT_TABLE_CONTEXT_USER_TAG_ACU,
+    );
+    const assistantBlockTag = normalizeTableContextBlockTag_ACU(
+        settings_ACU.tableContextAssistantTag,
+        DEFAULT_TABLE_CONTEXT_ASSISTANT_TAG_ACU,
+    );
+
+    let messagesText = '';
+    let worldbookScanText = '';
     const conditionalSeedParts: string[] = [];
     if (messages && messages.length > 0) {
         const extractTags = (settings_ACU.tableContextExtractTags || '').trim();
@@ -486,26 +501,41 @@ export function resolvePromptRowWindow_ACU(
         const excludeTags = (settings_ACU.tableContextExcludeTags || '').trim();
         const excludeRules = normalizeExcludeRules_ACU(settings_ACU.tableContextExcludeRules, excludeTags);
 
-        messagesText += messages.map((msg: any) => {
-            const prefix = msg.is_user ? getUserName_ACU() : msg.name || '角色';
-            let content = msg.mes || msg.message || '';
+        const formattedBlocks: string[] = [];
+        const worldbookScanParts: string[] = [];
 
-            if (!msg.is_user && (extractTags || extractRules.length > 0 || excludeTags || excludeRules.length > 0)) {
+        for (const msg of messages) {
+            const isUser = msg?.is_user === true;
+            let content = String(msg?.mes ?? msg?.message ?? '');
+
+            if (!isUser && (extractTags || extractRules.length > 0 || excludeTags || excludeRules.length > 0)) {
                 content = applyContextTagFilters_ACU(content, { extractTags, extractRules, excludeTags, excludeRules });
             }
-            if (!msg.is_user && typeof content === 'string' && content) {
+            if (!isUser && content) {
                 conditionalSeedParts.push(content);
             }
+            if (content.trim()) {
+                worldbookScanParts.push(content);
+            }
 
-            return `${prefix}: ${content}`;
-        }).join('\n');
+            if (isUser && excludeUserMessages) {
+                continue;
+            }
+            if (!content.trim()) {
+                continue;
+            }
+
+            const tagName = isUser ? userBlockTag : assistantBlockTag;
+            formattedBlocks.push(`<${tagName}>\n${content}\n</${tagName}>`);
+        }
+
+        messagesText = formattedBlocks.length > 0 ? formattedBlocks.join('\n\n') : '(无最新对话内容)';
+        worldbookScanText = worldbookScanParts.join('\n');
     } else {
-        messagesText += '(无最新对话内容)';
+        messagesText = '(无最新对话内容)';
+        worldbookScanText = '';
     }
     const conditionalSeedContent = conditionalSeedParts.join('\n');
-
-    const worldbookScanText = messagesText;
-    const excludeImportTaggedWorldbookEntries = options?.excludeImportTaggedWorldbookEntries === true;
     let entryStateSnapshot;
     let entryStateSnapshotSignature = '';
     try {
@@ -516,7 +546,6 @@ export function resolvePromptRowWindow_ACU(
         logWarn_ACU('[Worldbook] 无法读取 Agent 世界书接管快照，填表世界书将使用 live 状态。', error);
     }
     const worldbookOptions = {
-        excludeImportTaggedEntries: excludeImportTaggedWorldbookEntries,
         agentGreenlights: Array.isArray(options?.agentGreenlights) ? options.agentGreenlights : [],
         entryStateView: 'pre_takeover',
         entryStateSnapshot,

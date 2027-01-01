@@ -694,7 +694,6 @@ export function useManualUpdate(): ManualUpdateState {
         ) => executeCardUpdateCore_ACU(
           messagesToUse,
           saveTargetIndex,
-          false,
           updateMode,
           isSilentMode,
           targetSheetKeys,

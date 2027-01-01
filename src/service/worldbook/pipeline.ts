@@ -6,7 +6,6 @@ import { getCharLorebooks_ACU, getChatMessages_ACU } from '../../data/gateways/c
 import { getChatLength_ACU } from '../../data/gateways/chat-gateway';
 import { saveSettings_ACU } from '../settings/settings-service';
 import { getChatSheetGuideDataForIsolationKey_ACU, getSortedSheetKeys_ACU, materializeDataFromSheetGuide_ACU, reorderDataBySheetKeys_ACU } from '../template/chat-scope';
-import { getImportBatchPrefix_ACU, getImportStablePrefix_ACU } from '../../shared/constants';
 import { logDebug_ACU, logError_ACU, logWarn_ACU, parseTableTemplateJson_ACU } from '../../shared/utils';
 import { isEntryBlocked_ACU } from '../../shared/utils';
 import { classifyLorebookReadError_ACU, summarizeStrictLorebookReadError_ACU as sharedSummarizeStrictLorebookReadError_ACU } from '../../shared/lorebook-read-error';
@@ -23,24 +22,21 @@ export { substituteWorldbookMacros_ACU, substituteWorldbookMacrosAsync_ACU } fro
 // pipeline.ts
 // 从 05_core_tail.js 迁入
 
-export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, isImport = false, targetLorebookOverride: string | null = null, dataOverride: Record<string, any> | null = null) { // [外部导入] 添加 targetLorebookOverride 参数，避免临时修改 worldbookConfig 被兜底补齐逻辑覆盖
+export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, dataOverride: Record<string, any> | null = null) {
     // [健全性] 新对话开场白阶段：禁止自动创建/更新世界书条目
-    // - 仅影响非导入流程（isImport=false）
     // - 仅在“无任何用户消息”的开场白阶段生效
     // - 用户一旦开始对话，会自动解除抑制
-    if (!isImport) {
-        maybeLiftWorldbookSuppression_ACU();
-        if (shouldSuppressWorldbookInjection_ACU()) {
-            // 注意：这里必须“只抑制注入/创建”，但不能抑制“清理旧条目/回退导致的删除”。
-            // 因此在抑制期间，我们仍然执行一次清理，以确保新开对话会清除旧世界书条目。
-            try {
-                await deleteAllGeneratedEntries_ACU();
-                logDebug_ACU('[Worldbook] Greeting-stage suppression: cleanup-only (no create/update).');
-            } catch (e) {
-                logWarn_ACU('[Worldbook] Greeting-stage cleanup-only failed:', e);
-            }
-            return;
+    maybeLiftWorldbookSuppression_ACU();
+    if (shouldSuppressWorldbookInjection_ACU()) {
+        // 注意：这里必须“只抑制注入/创建”，但不能抑制“清理旧条目/回退导致的删除”。
+        // 因此在抑制期间，我们仍然执行一次清理，以确保新开对话会清除旧世界书条目。
+        try {
+            await deleteAllGeneratedEntries_ACU();
+            logDebug_ACU('[Worldbook] Greeting-stage suppression: cleanup-only (no create/update).');
+        } catch (e) {
+            logWarn_ACU('[Worldbook] Greeting-stage cleanup-only failed:', e);
         }
+        return;
     }
 
     // [新增] 分别从最新的标准表和总结表数据源中拉取数据并合并
@@ -50,9 +46,6 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
         // 填表保存后调用方已经持有本轮权威快照，不需要再从聊天历史回放。
         mergedData = JSON.parse(JSON.stringify(dataOverride));
         _set_currentJsonTableData_ACU(mergedData);
-    } else if (isImport) {
-        // 外部导入时，直接使用 currentJsonTableData_ACU
-        mergedData = currentJsonTableData_ACU;
     } else {
         // 冷启动/切换聊天/显式刷新时，才使用全表合并逻辑从整段聊天记录恢复最新版本。
         await loadAllChatMessages_ACU();
@@ -72,9 +65,9 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
         return;
     }
 
-    // [表格快照缓存] 启用 Epoch 锁存快照与增量召回后，暂停 ACU 自身世界书条目实时写入（仅同步内存数据；外部导入仍照常写入）。
+    // [表格快照缓存] 启用 Epoch 锁存快照与增量召回后，暂停 ACU 自身世界书条目实时写入（仅同步内存数据）。
     const vecCfg = (settings_ACU as any)?.vectorMemoryConfig;
-    if (!isImport && vecCfg?.dynamicContextWindowEnabled === true && vecCfg?.dynamicContextWindowTableSnapshotEnabled === true) {
+    if (vecCfg?.dynamicContextWindowEnabled === true && vecCfg?.dynamicContextWindowTableSnapshotEnabled === true) {
         logDebug_ACU('[Worldbook] Table snapshot cache mode active: skipped worldbook entry writes (memory table data synced).');
         return;
     }
@@ -117,52 +110,36 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
     };
 
     const hasNonEmptyCellData_ACU = hasAnyNonEmptyCell_ACU(mergedData);
-    const hasReadableContent_ACU = !!(readableText && readableText.trim() !== '' && !readableText.includes('数据库为空。'));
     let isDatabaseEmpty = false;
-    if (isImport) {
-        // [修复] 该判空放宽逻辑仅对“外部导入”生效：
-        // - 外部导入可能只选择“单独导出到世界书”的表格，此时 readableText 会故意为空；
-        // - 重要人物表 / 总结表 / 总体大纲也会被 formatJsonToReadable_ACU 排除在 readableText 之外。
-        // 只要 mergedData 里仍有非空单元格，就必须继续走世界书条目创建链路。
-        isDatabaseEmpty = !hasNonEmptyCellData_ACU;
-        if (!hasReadableContent_ACU && hasNonEmptyCellData_ACU) {
-            logDebug_ACU('[Worldbook][Import] readableText 为空，但 mergedData 仍有有效单元格；按“数据库非空”继续创建世界书条目。');
-        }
-    } else {
-        if (!readableText || readableText.trim() === '' || readableText.includes('数据库为空。')) {
-            isDatabaseEmpty = true;
-        } else if (!hasNonEmptyCellData_ACU) {
-            isDatabaseEmpty = true;
-        }
+    if (!readableText || readableText.trim() === '' || readableText.includes('数据库为空。')) {
+        isDatabaseEmpty = true;
+    } else if (!hasNonEmptyCellData_ACU) {
+        isDatabaseEmpty = true;
     }
 
     // Call all the individual entry updaters
-    await updateImportantPersonsRelatedEntries_ACU(importantPersonsTable, isImport, targetLorebookOverride);
-    await updateSummaryTableEntries_ACU(summaryTable, isImport, targetLorebookOverride);
-    await updateOutlineTableEntry_ACU(outlineTable, isImport, targetLorebookOverride);
+    await updateImportantPersonsRelatedEntries_ACU(importantPersonsTable);
+    await updateSummaryTableEntries_ACU(summaryTable);
+    await updateOutlineTableEntry_ACU(outlineTable);
 
     // [修复] 自定义导出/按行拆分条目是否需要注入，应以 mergedData 中是否存在真实单元格数据为准，
     // 不能再依赖 readableText 判空。
     // 否则当所有表格都开启“按行拆分”后，readableText 会为空，进而误判为“数据库为空”，
     // 导致本应创建的拆分世界书条目被整体跳过。
     if (hasNonEmptyCellData_ACU) {
-        await updateCustomTableExports_ACU(mergedData, isImport, targetLorebookOverride);
+        await updateCustomTableExports_ACU(mergedData);
     } else {
-        await updateCustomTableExports_ACU(null, isImport, targetLorebookOverride); // 仅清理旧自定义导出条目，不创建新条目
+        await updateCustomTableExports_ACU(null); // 仅清理旧自定义导出条目，不创建新条目
     }
 
-    // [修复] 外部导入时优先使用 targetLorebookOverride 参数，避免临时修改 worldbookConfig 被兜底补齐逻辑覆盖
-    const primaryLorebookName = targetLorebookOverride || await getInjectionTargetLorebook_ACU();
+    const primaryLorebookName = await getInjectionTargetLorebook_ACU();
     if (primaryLorebookName) {
         try {
-            const IMPORT_PREFIX = getImportBatchPrefix_ACU();
             // [修改] 加入隔离标识前缀
             const isoPrefix = getIsolationPrefix_ACU();
-            const baseReadableComment = isImport ? `${IMPORT_PREFIX}TavernDB-ACU-ReadableDataTable` : 'TavernDB-ACU-ReadableDataTable';
-            const READABLE_LOREBOOK_COMMENT = isoPrefix + baseReadableComment;
-            // [修复] 外部导入的包裹条目必须带外部导入前缀，避免被 deleteAllGeneratedEntries_ACU 当作“本体注入条目”清理
-            const WRAPPER_START_COMMENT = isoPrefix + (isImport ? `${IMPORT_PREFIX}TavernDB-ACU-WrapperStart` : 'TavernDB-ACU-WrapperStart');
-            const WRAPPER_END_COMMENT = isoPrefix + (isImport ? `${IMPORT_PREFIX}TavernDB-ACU-WrapperEnd` : 'TavernDB-ACU-WrapperEnd');
+            const READABLE_LOREBOOK_COMMENT = isoPrefix + 'TavernDB-ACU-ReadableDataTable';
+            const WRAPPER_START_COMMENT = isoPrefix + 'TavernDB-ACU-WrapperStart';
+            const WRAPPER_END_COMMENT = isoPrefix + 'TavernDB-ACU-WrapperEnd';
             
             const entries = await gwGetLorebookEntries_ACU(primaryLorebookName);
             const usedOrders = buildUsedOrderSet_ACU(entries);
@@ -196,8 +173,8 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
 
                 const wrapperStartOld = entries.find(e => e.comment === WRAPPER_START_COMMENT);
                 const wrapperEndOld = entries.find(e => e.comment === WRAPPER_END_COMMENT);
-                const memoryStartOld = entries.find(e => e.comment === (isoPrefix + (isImport ? `${IMPORT_PREFIX}TavernDB-ACU-MemoryStart` : 'TavernDB-ACU-MemoryStart')));
-                const memoryEndOld = entries.find(e => e.comment === (isoPrefix + (isImport ? `${IMPORT_PREFIX}TavernDB-ACU-MemoryEnd` : 'TavernDB-ACU-MemoryEnd')));
+                const memoryStartOld = entries.find(e => e.comment === (isoPrefix + 'TavernDB-ACU-MemoryStart'));
+                const memoryEndOld = entries.find(e => e.comment === (isoPrefix + 'TavernDB-ACU-MemoryEnd'));
                 if (wrapperStartOld) toDelete.push(wrapperStartOld.uid);
                 if (wrapperEndOld) toDelete.push(wrapperEndOld.uid);
                 if (memoryStartOld) toDelete.push(memoryStartOld.uid);
@@ -310,8 +287,8 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
             }
 
             // [新增] 创建或更新 MemoryStart 条目（整合总结表表头）
-            const MEMORY_START_COMMENT = isoPrefix + (isImport ? `${IMPORT_PREFIX}TavernDB-ACU-MemoryStart` : 'TavernDB-ACU-MemoryStart');
-            const MEMORY_END_COMMENT = isoPrefix + (isImport ? `${IMPORT_PREFIX}TavernDB-ACU-MemoryEnd` : 'TavernDB-ACU-MemoryEnd');
+            const MEMORY_START_COMMENT = isoPrefix + 'TavernDB-ACU-MemoryStart';
+            const MEMORY_END_COMMENT = isoPrefix + 'TavernDB-ACU-MemoryEnd';
             const memoryStartEntry = entries.find(e => e.comment === MEMORY_START_COMMENT);
             const memoryEndEntry = entries.find(e => e.comment === MEMORY_END_COMMENT);
 
@@ -349,10 +326,8 @@ export   async function updateReadableLorebookEntry_ACU(createIfNeeded = false, 
                 // - MemoryStart / 总结行条目 / MemoryEnd 只占用连续 3 个 order(深度)
                 // - 这 3 个深度不能与任何已有条目重合，且必须紧挨在一起
                 // =========================
-                const baseSummaryPrefix2 = isImport ? `${IMPORT_PREFIX}总结条目` : '总结条目';
-                const baseSmallSummaryPrefix2 = isImport ? `${IMPORT_PREFIX}小总结条目` : '小总结条目';
-                const SUMMARY_ENTRY_PREFIX2 = isoPrefix + baseSummaryPrefix2;
-                const SMALL_SUMMARY_PREFIX2 = isoPrefix + baseSmallSummaryPrefix2;
+                const SUMMARY_ENTRY_PREFIX2 = isoPrefix + '总结条目';
+                const SMALL_SUMMARY_PREFIX2 = isoPrefix + '小总结条目';
                 const summaryOrderBlockBase = allocConsecutiveOrderBlock_ACU(usedOrders, 3, Math.max(1, summaryFixedEntryPlacement.order - 1), 1, 99999);
                 const memoryStartOrder = summaryOrderBlockBase;
                 const summaryDataOrder = summaryOrderBlockBase + 1;
@@ -521,20 +496,9 @@ export   async function deleteAllGeneratedEntries_ACU(targetLorebook: string | n
                  }
              });
         }
-        const importPrefix = getImportStablePrefix_ACU();
-
         const uidsToDelete = allEntries
             .filter(entry => {
                 if (!entry.comment) return false;
-
-                // [严重问题修复] 外部导入生成的条目一律不参与“自动清理”
-                // 说明：切回脚本/读不到聊天表格数据时，可能会触发 deleteAllGeneratedEntries_ACU 清理旧条目；
-                // 但外部导入条目应被视为第三方条目，只允许用户手动清理/删除。
-                if (settings_ACU.dataIsolationEnabled) {
-                    if (isolationPrefix && entry.comment.startsWith(isolationPrefix + importPrefix)) return false;
-                } else {
-                    if (entry.comment.startsWith(importPrefix)) return false;
-                }
                 
                 if (settings_ACU.dataIsolationEnabled) {
                     // 隔离模式：只删除匹配当前标识前缀的
@@ -752,7 +716,7 @@ export async function refreshMergedDataAndNotify_ACU(options: { canonicalData?: 
           
     // 更新世界书
     try {
-        await updateReadableLorebookEntry_ACU(true, false, null, mergedData);
+        await updateReadableLorebookEntry_ACU(true, mergedData);
         logDebug_ACU('Updated worldbook entries with merged data.');
     } catch (error) {
         degraded = true;
@@ -1111,18 +1075,9 @@ export   async function getWorldBooks_ACU() {
   }
 
 
-export   function isImportTaggedLorebookEntry_ACU(entry: Record<string, any>) {
-    const rawComment = String(entry?.comment || entry?.name || '').trim();
-    if (!rawComment) return false;
-    const normalizedComment = rawComment.replace(/^ACU-\[[^\]]+\]-/, '');
-    return normalizedComment.startsWith(getImportStablePrefix_ACU());
-  }
-
-
 export   function getWorldbookCommentInfo_ACU(entry: Record<string, any>) {
       const rawComment = String(entry?.comment || entry?.name || '').trim();
-      let normalizedComment = rawComment.replace(/^ACU-\[[^\]]+\]-/, '');
-      normalizedComment = normalizedComment.replace(/^外部导入-(?:[^-]+-)?/, '');
+      const normalizedComment = rawComment.replace(/^ACU-\[[^\]]+\]-/, '');
       return { rawComment, normalizedComment };
   }
 
@@ -1575,7 +1530,6 @@ export   async function buildCombinedWorldbookContentByStrategy_ACU(options: any
 export   async function getCombinedWorldbookContent_ACU(initialScanTextOverride = '', options: any = {}) {
     logDebug_ACU('Starting to get combined worldbook content with advanced logic...');
     const worldbookConfig = getCurrentWorldbookConfig_ACU();
-    const excludeImportTaggedEntries = options?.excludeImportTaggedEntries === true;
     const includeGeneratedEntries = options?.includeGeneratedEntries === true;
     const agentGreenlightKeySet = new Set((Array.isArray(options?.agentGreenlights) ? options.agentGreenlights : [])
         .map((ref: any) => `${String(ref?.bookName || '').trim()}\u0000${String(ref?.uid || '').trim()}`)
@@ -1628,7 +1582,6 @@ export   async function getCombinedWorldbookContent_ACU(initialScanTextOverride 
                 if (!includeGeneratedEntries && comment.startsWith('TavernDB-ACU-')) return false;
                 if (!includeGeneratedEntries && comment.startsWith('重要人物条目')) return false;
                 if (!includeGeneratedEntries && comment.startsWith('总结条目')) return false;
-                if (excludeImportTaggedEntries && isImportTaggedLorebookEntry_ACU(entry)) return false;
                 if (isEntryBlocked_ACU(entry)) return false;
                 return true;
             },
@@ -1643,11 +1596,6 @@ export   async function getCombinedWorldbookContent_ACU(initialScanTextOverride 
             },
             forceIncludeEntry: (entry: any) => {
                 return agentGreenlightKeySet.has(`${String(entry.bookName || '').trim()}\u0000${String(entry.uid || '').trim()}`);
-            },
-            onEntriesFiltered: (entries: any[]) => {
-                if (excludeImportTaggedEntries) {
-                    logDebug_ACU(`[Worldbook][Import] Import prompt exclusion enabled. Remaining entries after excluding import-tagged lorebook items: ${entries.length}`);
-                }
             },
         });
 

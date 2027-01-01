@@ -907,7 +907,7 @@ describe('FormFillPage · 手动填表面板', () => {
     const { mount, orchestrate, executeCore } = await mountFormFillPage();
     let releaseCore = () => {};
     executeCore.mockImplementation(async (...args: any[]) => {
-      const onProgress = args[9] as ((event: any) => void) | undefined;
+      const onProgress = args[8] as ((event: any) => void) | undefined;
       expect(onProgress).toEqual(expect.any(Function));
       onProgress?.({
         phase: 'calling_ai',

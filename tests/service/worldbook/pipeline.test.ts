@@ -247,7 +247,6 @@ vi.mock('../../../src/service/worldbook/injection-engine', () => ({
 }));
 
 import {
-  isImportTaggedLorebookEntry_ACU,
   getWorldbookCommentInfo_ACU,
   getWorldbookEntryKeywords_ACU,
   normalizeWorldbookRawKeyList_ACU,
@@ -303,33 +302,6 @@ beforeEach(() => {
 // 纯函数测试
 // ═══════════════════════════════════════════════════
 
-describe('isImportTaggedLorebookEntry_ACU', () => {
-  it('识别外部导入标记的条目', () => {
-    mockGetImportStablePrefix.mockReturnValue('外部导入-');
-    expect(isImportTaggedLorebookEntry_ACU({ comment: '外部导入-表格A' })).toBe(true);
-  });
-
-  it('识别带隔离前缀的外部导入条目', () => {
-    mockGetImportStablePrefix.mockReturnValue('外部导入-');
-    expect(isImportTaggedLorebookEntry_ACU({ comment: 'ACU-[test]-外部导入-表格A' })).toBe(true);
-  });
-
-  it('非导入条目返回 false', () => {
-    mockGetImportStablePrefix.mockReturnValue('外部导入-');
-    expect(isImportTaggedLorebookEntry_ACU({ comment: 'TavernDB-ACU-ReadableDataTable' })).toBe(false);
-  });
-
-  it('空 comment 返回 false', () => {
-    expect(isImportTaggedLorebookEntry_ACU({ comment: '' })).toBe(false);
-    expect(isImportTaggedLorebookEntry_ACU({})).toBe(false);
-  });
-
-  it('使用 name 字段作为后备', () => {
-    mockGetImportStablePrefix.mockReturnValue('外部导入-');
-    expect(isImportTaggedLorebookEntry_ACU({ name: '外部导入-表格B' })).toBe(true);
-  });
-});
-
 describe('getWorldbookCommentInfo_ACU', () => {
   it('返回原始和规范化的 comment', () => {
     const result = getWorldbookCommentInfo_ACU({ comment: '测试条目' });
@@ -338,8 +310,8 @@ describe('getWorldbookCommentInfo_ACU', () => {
   });
 
   it('去除隔离前缀', () => {
-    const result = getWorldbookCommentInfo_ACU({ comment: 'ACU-[test]-外部导入-batch1-内容' });
-    expect(result.rawComment).toBe('ACU-[test]-外部导入-batch1-内容');
+    const result = getWorldbookCommentInfo_ACU({ comment: 'ACU-[test]-内容' });
+    expect(result.rawComment).toBe('ACU-[test]-内容');
     expect(result.normalizedComment).toBe('内容');
   });
 
@@ -1432,17 +1404,6 @@ describe('deleteAllGeneratedEntries_ACU', () => {
     expect(mockGwDeleteLorebookEntries).toHaveBeenCalledWith('test-lorebook', [3]);
   });
 
-  it('使用稳定导入前缀保护非默认前缀的已知自定义条目', async () => {
-    mockGetImportStablePrefix.mockReturnValue('Imported-');
-    mockSettings.knownCustomEntryNames = ['Imported-TavernDB-ACU-CustomExport-表A'];
-    mockGwGetLorebookEntries.mockResolvedValue([
-      { uid: 1, comment: 'Imported-TavernDB-ACU-CustomExport-表A' },
-      { uid: 2, comment: 'TavernDB-ACU-ReadableDataTable' },
-    ]);
-    await deleteAllGeneratedEntries_ACU();
-    expect(mockGwDeleteLorebookEntries).toHaveBeenCalledWith('test-lorebook', [2]);
-  });
-
   it('无 lorebook 时直接返回', async () => {
     mockGetInjectionTargetLorebook.mockResolvedValue(null);
     await deleteAllGeneratedEntries_ACU();
@@ -1737,7 +1698,7 @@ describe('refreshMergedDataAndNotify_ACU', () => {
 describe('updateReadableLorebookEntry_ACU', () => {
   it('抑制期间只执行清理', async () => {
     mockShouldSuppressWorldbookInjection.mockReturnValue(true);
-    await updateReadableLorebookEntry_ACU(false, false);
+    await updateReadableLorebookEntry_ACU(false);
     // 应该调用 deleteAllGeneratedEntries 但不调用 formatJsonToReadable
     expect(mockFormatJsonToReadable).not.toHaveBeenCalled();
   });
@@ -1752,7 +1713,7 @@ describe('updateReadableLorebookEntry_ACU', () => {
       sheet_0: { name: '旧历史', content: [['row_id', '名称'], [null, '脏行']] },
     });
 
-    await updateReadableLorebookEntry_ACU(false, false, null, dataOverride);
+    await updateReadableLorebookEntry_ACU(false, dataOverride);
 
     const [storedSnapshot] = mockSetCurrentJsonTableData.mock.calls[0];
     expect(mockMergeAllIndependentTables).not.toHaveBeenCalled();
@@ -1764,26 +1725,10 @@ describe('updateReadableLorebookEntry_ACU', () => {
     expect(mockFormatJsonToReadable).toHaveBeenCalledWith(storedSnapshot);
   });
 
-  it('外部导入模式不检查抑制', async () => {
-    mockShouldSuppressWorldbookInjection.mockReturnValue(true);
-    mockCurrentJsonTableData.value = {
-      sheet_0: { name: '测试', content: [['', '列1'], ['', '值1']] },
-    };
-    mockFormatJsonToReadable.mockReturnValue({
-      readableText: '测试文本',
-      importantPersonsTable: null,
-      summaryTable: null,
-      outlineTable: null,
-    });
-    await updateReadableLorebookEntry_ACU(false, true);
-    // 外部导入模式应该继续执行
-    expect(mockFormatJsonToReadable).toHaveBeenCalled();
-  });
-
   it('无数据时中止', async () => {
     mockMergeAllIndependentTables.mockResolvedValue(null);
     mockCurrentJsonTableData.value = null;
-    await updateReadableLorebookEntry_ACU(false, false);
+    await updateReadableLorebookEntry_ACU(false);
     expect(mockLogWarn).toHaveBeenCalledWith(expect.stringContaining('no data available'));
   });
 
@@ -1799,31 +1744,11 @@ describe('updateReadableLorebookEntry_ACU', () => {
       outlineTable: { name: '总体大纲', content: [['', '大纲列'], ['', '内容']] },
     });
 
-    await updateReadableLorebookEntry_ACU(true, false);
+    await updateReadableLorebookEntry_ACU(true);
     expect(mockUpdateImportantPersonsRelatedEntries).toHaveBeenCalled();
     expect(mockUpdateSummaryTableEntries).toHaveBeenCalled();
     expect(mockUpdateOutlineTableEntry).toHaveBeenCalled();
     expect(mockUpdateCustomTableExports).toHaveBeenCalled();
-  });
-
-  it('外部导入模式把目标世界书传给所有派生条目生成器', async () => {
-    mockCurrentJsonTableData.value = {
-      sheet_0: { name: '测试', content: [['', '列1'], ['', '值1']] },
-    };
-    mockFormatJsonToReadable.mockReturnValue({
-      readableText: '测试可读文本',
-      importantPersonsTable: { name: '重要人物表', content: [['', '姓名'], ['', '角色A']] },
-      summaryTable: { name: '总结表', content: [['', '编码索引'], ['', 'AM0001']] },
-      outlineTable: { name: '总体大纲', content: [['', '大纲列'], ['', '内容']] },
-    });
-
-    await updateReadableLorebookEntry_ACU(true, true, 'target-book');
-
-    expect(mockUpdateImportantPersonsRelatedEntries).toHaveBeenCalledWith(expect.any(Object), true, 'target-book');
-    expect(mockUpdateSummaryTableEntries).toHaveBeenCalledWith(expect.any(Object), true, 'target-book');
-    expect(mockUpdateOutlineTableEntry).toHaveBeenCalledWith(expect.any(Object), true, 'target-book');
-    expect(mockUpdateCustomTableExports).toHaveBeenCalledWith(expect.any(Object), true, 'target-book');
-    expect(mockGwGetLorebookEntries).toHaveBeenCalledWith('target-book');
   });
 
   it('总结表仅有隐藏列数据时删除 MemoryStart/MemoryEnd，而不创建空壳记忆条目', async () => {
@@ -1851,7 +1776,7 @@ describe('updateReadableLorebookEntry_ACU', () => {
       { uid: 102, comment: 'TavernDB-ACU-MemoryEnd' },
     ]);
 
-    await updateReadableLorebookEntry_ACU(true, false);
+    await updateReadableLorebookEntry_ACU(true);
 
     expect(mockGwDeleteLorebookEntries).toHaveBeenCalledWith('test-lorebook', [101, 102]);
     expect(mockGwCreateLorebookEntries).not.toHaveBeenCalledWith(
@@ -1883,10 +1808,10 @@ describe('updateReadableLorebookEntry_ACU', () => {
       { uid: 203, comment: 'TavernDB-ACU-MemoryStart' },
     ]);
 
-    await updateReadableLorebookEntry_ACU(true, false);
+    await updateReadableLorebookEntry_ACU(true);
 
     expect(mockGwDeleteLorebookEntries).toHaveBeenCalledWith('test-lorebook', [201, 202, 203]);
-    expect(mockUpdateCustomTableExports).toHaveBeenCalledWith(null, false, null);
+    expect(mockUpdateCustomTableExports).toHaveBeenCalledWith(null);
   });
 
   it('ReadableDataTable 使用 readableEntryPlacement，包裹条目独立使用 wrapperPlacement', async () => {
@@ -1909,7 +1834,7 @@ describe('updateReadableLorebookEntry_ACU', () => {
       outlineTable: null,
     });
 
-    await updateReadableLorebookEntry_ACU(true, false);
+    await updateReadableLorebookEntry_ACU(true);
 
     const createdPayloads = mockGwCreateLorebookEntries.mock.calls.flatMap(call => call[1]);
     const readableEntry = createdPayloads.find((e: any) => e.comment === 'TavernDB-ACU-ReadableDataTable');
@@ -1949,7 +1874,7 @@ describe('updateReadableLorebookEntry_ACU', () => {
       outlineTable: null,
     });
 
-    await updateReadableLorebookEntry_ACU(true, false);
+    await updateReadableLorebookEntry_ACU(true);
 
     const createdPayloads = mockGwCreateLorebookEntries.mock.calls.flatMap(call => call[1]);
     const wrapperStart = createdPayloads.find((e: any) => e.comment === 'TavernDB-ACU-WrapperStart');
@@ -1973,7 +1898,7 @@ describe('updateReadableLorebookEntry_ACU', () => {
       { uid: 12, comment: 'TavernDB-ACU-WrapperEnd', content: '</自定义数据>', enabled: true, type: 'constant', prevent_recursion: true, order: 102 },
     ]);
 
-    await updateReadableLorebookEntry_ACU(true, false);
+    await updateReadableLorebookEntry_ACU(true);
 
     const deletedUids = mockGwDeleteLorebookEntries.mock.calls.flatMap(call => call[1]);
     expect(deletedUids).toEqual(expect.arrayContaining([11, 12]));

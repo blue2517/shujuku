@@ -117,7 +117,6 @@
       </fieldset>
 
       <PlotMatchReplaceFields
-        v-if="showAdvancedRates"
         :rate-main="rates.rateMain"
         :rate-personal="rates.ratePersonal"
         :rate-erotic="rates.rateErotic"
@@ -216,7 +215,6 @@ const props = defineProps<{
   apiPresetOptions: Array<{ name: string }>;
   taskEditing: any;
   currentTaskApiOverride: string;
-  showAdvancedRates: boolean;
   rates: {
     rateMain: number;
     ratePersonal: number;

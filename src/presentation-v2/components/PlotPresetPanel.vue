@@ -257,7 +257,6 @@
       :api-preset-options="apiPresetOptions"
       :task-editing="management.taskEditing"
       :current-task-api-override="currentTaskApiOverride"
-      :show-advanced-rates="devOptions.plotAdvanced.value"
       :rates="management.draftRates"
       :direct-recall-when-below-threshold="management.directRecallWhenBelowThreshold.value"
       :before-close="() => management.confirmIfDirty()"
@@ -282,7 +281,6 @@
 <script setup lang="ts">
 import { computed, onMounted, watch } from "vue";
 import { useChatChangedTick } from "../composables/useChatChangedListener";
-import { useDevOptions } from "../composables/useDevOptions";
 import { useApiPresetSelectOptions } from "../composables/useApiPresetSelectOptions";
 import { useDynamicContextWindowConfig } from "../composables/useDynamicContextWindowConfig";
 import { usePlotPresetManagement } from "../composables/usePlotPresetManagement";
@@ -330,7 +328,6 @@ const {
 const management = usePlotPresetManagement();
 const recentExclude = useRecentFixedExcludeConfig();
 const dynamicWindow = useDynamicContextWindowConfig();
-const devOptions = useDevOptions();
 
 const presetDropdownItems = computed<PresetDropdownItem[]>(() => [
   {

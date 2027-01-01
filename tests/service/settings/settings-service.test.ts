@@ -216,7 +216,7 @@ vi.mock('../../../src/data/storage/config-storage', () => ({
   persistSettingsToStorage_ACU: mockPersistSettingsToStorage,
 }));
 
-vi.mock('../../../src/shared/idb-import-temp', () => ({
+vi.mock('../../../src/shared/idb-utils', () => ({
   isIndexedDbAvailable_ACU: mockIsIndexedDbAvailable,
 }));
 

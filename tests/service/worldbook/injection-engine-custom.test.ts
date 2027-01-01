@@ -231,14 +231,6 @@ describe('updateCustomTableExports_ACU', () => {
       await updateCustomTableExports_ACU(null);
       expect(mockDeleteLorebookEntries).toHaveBeenCalledWith('test-lorebook', [1]);
     });
-
-    it('导入模式不删除旧条目', async () => {
-      mockGetLorebookEntries.mockResolvedValue([
-        { uid: 1, comment: 'TavernDB-ACU-CustomExport-表A' },
-      ]);
-      await updateCustomTableExports_ACU(null, true);
-      expect(mockDeleteLorebookEntries).not.toHaveBeenCalled();
-    });
   });
 
   // ═══ 整表导出 ═══
@@ -616,102 +608,6 @@ describe('updateCustomTableExports_ACU', () => {
       // 条目名称应包含隔离前缀
       const hasIsoPrefix = createArgs[1].some((e: any) => e.comment && e.comment.startsWith('ACU-[test]-'));
       expect(hasIsoPrefix).toBe(true);
-    });
-  });
-
-  // ═══ 外部导入模式 ═══
-  describe('外部导入模式', () => {
-    it('不更新 knownCustomEntryNames', async () => {
-      const mergedData: any = {
-        sheet_0: {
-          name: '导入表',
-          content: [['', '列1'], ['', '值A']],
-          exportConfig: { enabled: true, entryName: '导入表', entryType: 'constant' },
-        },
-      };
-      mockGetSortedSheetKeys.mockReturnValue(['sheet_0']);
-      mockEnsureExportConfigDefaults.mockReturnValue({
-        enabled: true,
-        splitByRow: false,
-        entryName: '导入表',
-        entryType: 'constant',
-        keywords: '',
-        preventRecursion: true,
-        injectionTemplate: '',
-        extraIndexEnabled: false,
-        extraIndexColumns: [],
-        extraIndexColumnModes: {},
-        entryPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
-        extraIndexPlacement: { position: 'at_depth_as_system', depth: 2, order: 10010 },
-      });
-      await updateCustomTableExports_ACU(mergedData, true);
-      // 外部导入模式不应保存 knownNames
-      expect(mockSaveSettings).not.toHaveBeenCalled();
-    });
-
-    it('条目名称使用导入前缀', async () => {
-      const mergedData: any = {
-        sheet_0: {
-          name: '导入表',
-          content: [['', '列1'], ['', '值A']],
-          exportConfig: { enabled: true, entryName: '导入表', entryType: 'constant' },
-        },
-      };
-      mockGetSortedSheetKeys.mockReturnValue(['sheet_0']);
-      mockEnsureExportConfigDefaults.mockReturnValue({
-        enabled: true,
-        splitByRow: false,
-        entryName: '导入表',
-        entryType: 'constant',
-        keywords: '',
-        preventRecursion: true,
-        injectionTemplate: '',
-        extraIndexEnabled: false,
-        extraIndexColumns: [],
-        extraIndexColumnModes: {},
-        entryPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
-        extraIndexPlacement: { position: 'at_depth_as_system', depth: 2, order: 10010 },
-      });
-      await updateCustomTableExports_ACU(mergedData, true);
-      if (mockCreateLorebookEntries.mock.calls.length > 0) {
-        const createArgs = mockCreateLorebookEntries.mock.calls[0];
-        const hasImportPrefix = createArgs[1].some((e: any) => e.comment && e.comment.includes('外部导入-'));
-        expect(hasImportPrefix).toBe(true);
-        expect(createArgs[1]).toEqual(expect.arrayContaining([
-          expect.objectContaining({
-            comment: expect.stringContaining('ACU_CUSTOM_TABLE_EXPORT_V1'),
-          }),
-        ]));
-      }
-    });
-
-    it('条目写入指定目标世界书', async () => {
-      const mergedData: any = {
-        sheet_0: {
-          name: '导入表',
-          content: [['', '列1'], ['', '值A']],
-          exportConfig: { enabled: true, entryName: '导入表', entryType: 'constant' },
-        },
-      };
-      mockGetSortedSheetKeys.mockReturnValue(['sheet_0']);
-      mockEnsureExportConfigDefaults.mockReturnValue({
-        enabled: true,
-        splitByRow: false,
-        entryName: '导入表',
-        entryType: 'constant',
-        keywords: '',
-        preventRecursion: true,
-        injectionTemplate: '',
-        extraIndexEnabled: false,
-        extraIndexColumns: [],
-        extraIndexColumnModes: {},
-        entryPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
-        extraIndexPlacement: { position: 'at_depth_as_system', depth: 2, order: 10010 },
-      });
-      await updateCustomTableExports_ACU(mergedData, true, 'target-book');
-      expect(mockGetInjectionTargetLorebook).not.toHaveBeenCalled();
-      expect(mockGetLorebookEntries).toHaveBeenCalledWith('target-book');
-      expect(mockCreateLorebookEntries).toHaveBeenCalledWith('target-book', expect.any(Array));
     });
   });
 

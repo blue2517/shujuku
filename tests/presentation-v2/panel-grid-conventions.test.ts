@@ -5,13 +5,10 @@ import { describe, expect, it } from 'vitest';
 const panelGridPages = [
   'AdvancedToolsPage.vue',
   'ApiPage.vue',
-  'BasicConfigPage.vue',
   'ContentReplacePage.vue',
   'DataMgmtPage.vue',
   'DashboardPage.vue',
-  'DeveloperPage.vue',
   'FormFillPage.vue',
-  'ImportPage.vue',
   'PlotPage.vue',
   'TablePage.vue',
   'VectorIndexPage.vue',

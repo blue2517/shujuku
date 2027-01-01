@@ -35,7 +35,7 @@ vi.mock('../../../src/shared/constants', () => ({
   DEBUG_MODE_ACU: false,
 }));
 
-vi.mock('../../../src/shared/idb-import-temp', () => ({
+vi.mock('../../../src/shared/idb-utils', () => ({
   idbRequestToPromise_ACU: mockIdbRequestToPromise,
   isIndexedDbAvailable_ACU: mockIsIndexedDbAvailable,
 }));

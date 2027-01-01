@@ -46,11 +46,6 @@ export function parseExternalCustomTableExportMarker_ACU(comment: unknown): Exte
   }
 }
 
-export function isExternalImportLorebookEntry_ACU(entry: Record<string, any>): boolean {
-  const raw = String(entry?.comment || entry?.name || '').trim().replace(/^ACU-\[[^\]]+\]-/, '');
-  return raw.startsWith('外部导入-');
-}
-
 function normalizeInternalComment_ACU(entry: Record<string, any>): string {
   return String(entry?.comment || entry?.name || '')
     .replace(MARKER_PATTERN_ACU, '')
@@ -59,7 +54,6 @@ function normalizeInternalComment_ACU(entry: Record<string, any>): string {
 }
 
 export function isDatabaseGeneratedLorebookEntry_ACU(entry: Record<string, any>): boolean {
-  if (isExternalImportLorebookEntry_ACU(entry)) return false;
   const comment = normalizeInternalComment_ACU(entry);
   if (!comment || comment.startsWith('TavernDB-ACU-AgentGreenlight')) return false;
   if (['TavernDB-ACU-AgentWorldbookConfig', 'TavernDB-ACU-AgentWorldbookSnapshot', 'TavernDB-ACU-AgentFinalGenerationGreenlights'].some(prefix => comment.startsWith(prefix))) return true;
@@ -128,7 +122,6 @@ export function resolveGeneratedEntriesForTable_ACU(entries: Record<string, any>
   return (entries || []).filter(entry => {
     const marker = parseExternalCustomTableExportMarker_ACU(entry?.comment || entry?.name);
     if (marker) return marker.sheetKey === sheetKey && marker.tableName === table.name && marker.entryName === entryName;
-    if (isExternalImportLorebookEntry_ACU(entry)) return false;
     const comment = normalizeInternalComment_ACU(entry);
     return mainCommentPattern.test(comment) || !!indexCommentPattern?.test(comment);
   });

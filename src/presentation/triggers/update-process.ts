@@ -183,7 +183,6 @@ export async function proceedWithCardUpdate_ACU(
     messagesToUse: any[],
     batchToastMessage = '正在填表，请稍候...',
     saveTargetIndex = -1,
-    isImportMode = false,
     updateMode = 'standard',
     isSilentMode = false,
     targetSheetKeys: string[] | null = null,
@@ -231,7 +230,6 @@ export async function proceedWithCardUpdate_ACU(
         const result = await executeCardUpdateCore_ACU(
             messagesToUse,
             saveTargetIndex,
-            isImportMode,
             updateMode,
             isSilentMode,
             targetSheetKeys,
@@ -278,7 +276,7 @@ export async function processUpdates_ACU(indicesToUpdate: number[], mode = 'auto
             requestOptions: Record<string, any> | null,
             progressContext: BatchUpdateProgressContext
         ): Promise<CardUpdateResult> => {
-            return proceedWithCardUpdate_ACU(messagesToUse, '', saveTargetIndex, false, updateMode, isSilentMode, targetSheetKeys, requestOptions, progressContext, false);
+            return proceedWithCardUpdate_ACU(messagesToUse, '', saveTargetIndex, updateMode, isSilentMode, targetSheetKeys, requestOptions, progressContext, false);
         }
     );
 

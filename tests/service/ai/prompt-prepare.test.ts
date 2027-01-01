@@ -10,6 +10,10 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 // Mock 设置
 // ═══════════════════════════════════════════════════════════════
 
+const { mockGetCombinedWorldbookContent } = vi.hoisted(() => ({
+  mockGetCombinedWorldbookContent: vi.fn().mockResolvedValue(''),
+}));
+
 const mockGetEffectiveSeedRows = vi.fn(() => []);
 const mockEnsureChatSheetGuideSeeded = vi.fn().mockResolvedValue(null);
 const mockAttachSeedRows = vi.fn();
@@ -78,7 +82,7 @@ vi.mock('../../../src/data/gateways/host-state-gateway', () => ({
 }));
 
 vi.mock('../../../src/service/worldbook/pipeline', () => ({
-  getCombinedWorldbookContent_ACU: vi.fn().mockResolvedValue(''),
+  getCombinedWorldbookContent_ACU: mockGetCombinedWorldbookContent,
   getWorldBooks_ACU: (...args: any[]) => mockGetWorldBooks(...args),
 }));
 
@@ -569,7 +573,84 @@ describe('prepareAIInput_ACU — 显式 tableData 模式', () => {
     const result = await prepareAIInput_ACU([], 'standard', null, { tableData: explicitTableData });
 
     expect(result?.conditionalSeedContent).toBe('');
-    expect(result?.messagesText).toContain('(无最新对话内容)');
+    expect(result?.messagesText).toBe('(无最新对话内容)');
+  });
+
+  it('$1 默认使用 <用户输入>/<助手回复> 块级标签包装、不带名称前缀且不输出 floor 属性', async () => {
+    const explicitTableData = {
+      sheet_0: {
+        uid: 'sheet_0',
+        name: '显式表',
+        content: [['row_id', 'name']],
+        updateConfig: {},
+      },
+    };
+    const messages = [
+      { is_user: true, name: '徐羽', mes: '怎么获得从者？' },
+      { is_user: false, name: 'FateStayNight', mes: '<observation>\n思考\n</observation>\n正文内容' },
+    ];
+
+    const result = await prepareAIInput_ACU(messages, 'standard', null, { tableData: explicitTableData });
+
+    expect(result?.messagesText).toBe(
+      '<用户输入>\n怎么获得从者？\n</用户输入>\n\n<助手回复>\n<observation>\n思考\n</observation>\n正文内容\n</助手回复>',
+    );
+    expect(result?.messagesText).not.toContain('当前最新对话内容:');
+    expect(result?.messagesText).not.toContain('徐羽:');
+    expect(result?.messagesText).not.toContain('FateStayNight:');
+    expect(result?.messagesText).not.toContain('floor=');
+  });
+
+  it('$1 支持自定义用户与助手块级标签（自动剥离尖括号并在留空时回退默认）', async () => {
+    const explicitTableData = {
+      sheet_0: {
+        uid: 'sheet_0',
+        name: '显式表',
+        content: [['row_id', 'name']],
+        updateConfig: {},
+      },
+    };
+    mockSettings.tableContextUserTag = '<导演指令>';
+    mockSettings.tableContextAssistantTag = '剧情正文';
+    const messages = [
+      { is_user: true, mes: '推进到次日' },
+      { is_user: false, mes: '次日清晨到来' },
+    ];
+
+    const result = await prepareAIInput_ACU(messages, 'standard', null, { tableData: explicitTableData });
+    expect(result?.messagesText).toBe('<导演指令>\n推进到次日\n</导演指令>\n\n<剧情正文>\n次日清晨到来\n</剧情正文>');
+
+    mockSettings.tableContextUserTag = '   ';
+    mockSettings.tableContextAssistantTag = '<>';
+    const fallbackResult = await prepareAIInput_ACU(messages, 'standard', null, { tableData: explicitTableData });
+    expect(fallbackResult?.messagesText).toBe('<用户输入>\n推进到次日\n</用户输入>\n\n<助手回复>\n次日清晨到来\n</助手回复>');
+  });
+
+  it('开启 tableContextExcludeUserMessages 后 $1 仅保留助手回复，但世界书扫描仍保留用户消息原文', async () => {
+    const explicitTableData = {
+      sheet_0: {
+        uid: 'sheet_0',
+        name: '显式表',
+        content: [['row_id', 'name']],
+        updateConfig: {},
+      },
+    };
+    mockSettings.tableContextExcludeUserMessages = true;
+    const messages = [
+      { is_user: true, mes: '仅用于触发世界书的圣杯关键词' },
+      { is_user: false, mes: '冬木市的雨夜悄然降临。' },
+    ];
+
+    const result = await prepareAIInput_ACU(messages, 'standard', null, { tableData: explicitTableData });
+
+    expect(result?.messagesText).toBe('<助手回复>\n冬木市的雨夜悄然降临。\n</助手回复>');
+    expect(result?.messagesText).not.toContain('圣杯关键词');
+    expect(mockGetCombinedWorldbookContent).toHaveBeenCalled();
+    const scanText = mockGetCombinedWorldbookContent.mock.calls[0]?.[0];
+    expect(scanText).toContain('仅用于触发世界书的圣杯关键词');
+    expect(scanText).toContain('冬木市的雨夜悄然降临。');
+    expect(scanText).not.toContain('<用户输入>');
+    expect(scanText).not.toContain('<助手回复>');
   });
 
 

@@ -6,16 +6,6 @@
 import { getLorebookEntries_ACU, deleteLorebookEntries_ACU, isWorldbookApiAvailable_ACU } from './worldbook-service';
 import { getInjectionTargetLorebook_ACU, getIsolationPrefix_ACU } from './injection-engine';
 import { logDebug_ACU, logError_ACU } from '../../shared/utils';
-import { getImportStablePrefix_ACU } from '../../shared/constants';
-
-function isImportProtectedComment_ACU(comment: unknown, isolationPrefix: string): boolean {
-    const importPrefix = getImportStablePrefix_ACU();
-    const rawComment = String(comment || '');
-    const normalized = isolationPrefix && rawComment.startsWith(isolationPrefix)
-        ? rawComment.slice(isolationPrefix.length)
-        : rawComment;
-    return normalized.startsWith(importPrefix);
-}
 
 /**
  * 删除聊天数据后清理世界书中的 Wrapper、PersonsHeader、Memory 条目
@@ -36,8 +26,7 @@ export async function cleanupWorldbookEntriesAfterDataDeletion_ACU(): Promise<nu
             const allEntries = await getLorebookEntries_ACU(primaryLorebookName);
             const wrapperUidsToDelete = allEntries
                 .filter(e =>
-                    !isImportProtectedComment_ACU(e.comment, isoPrefix) &&
-                    (e.comment === WRAPPER_START_COMMENT || e.comment === WRAPPER_END_COMMENT),
+                    e.comment === WRAPPER_START_COMMENT || e.comment === WRAPPER_END_COMMENT,
                 )
                 .map(e => e.uid);
 
@@ -63,10 +52,9 @@ export async function cleanupWorldbookEntriesAfterDataDeletion_ACU(): Promise<nu
             const allEntries2 = await getLorebookEntries_ACU(primaryLorebookName2);
             const headerUidsToDelete = allEntries2
                 .filter(e =>
-                    !isImportProtectedComment_ACU(e.comment, isoPrefix2) &&
-                    (e.comment === PERSONS_HEADER_COMMENT ||
+                    e.comment === PERSONS_HEADER_COMMENT ||
                     e.comment === MEMORY_START_COMMENT ||
-                    e.comment === MEMORY_END_COMMENT),
+                    e.comment === MEMORY_END_COMMENT,
                 )
                 .map(e => e.uid);
 
